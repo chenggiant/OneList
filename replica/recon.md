@@ -90,7 +90,8 @@ The sandbox root is `[SANDBOX] Workflowy Spec Probe` at `https://workflowy.com/#
 |---|---|---|
 | Node content | text with inline marks, note text, completed state, layout mode, timestamps | [VERIFIED] text, note, completion and Board behavior |
 | Placement | parent placement, node reference, rank, collapsed state | [INFERRED] independent placement state is required for mirrors and the observed per-location tree |
-| Mirror edge | source node and target placement | [VERIFIED] mirror marker and live-copy workflow, [INFERRED] normalized edge storage |
+| Mirror edge | source node and target placement | [VERIFIED] mirror marker, live-copy behavior, and mirror panel, [INFERRED] normalized edge storage |
+| Mirror removal | linked mirror placement can use Detach Mirror to become a regular independent bullet. Mirror panel offers Delete Original and Linked copies for all locations. | [VERIFIED] Workflowy mirror panel and mirror documentation |
 | Internal link | source node and target node, display text and offsets | [VERIFIED] `[[...]]` selection and destination link, [INFERRED] normalized backlink index |
 | Search projection | query, match ranges, visible ancestor path | [DOCS] operators, [INFERRED] projection implementation |
 | Operation | forward and inverse commands plus cursor snapshots | [INFERRED] required for application-level undo and redo |
@@ -123,6 +124,8 @@ The matrix uses the engineering tuple `(ViewMode, NodeState, CaretPos, KeyCombo)
 | Hover backlink count | Any, linked target, any, hover -> backlinks | Destination link rendered and target navigation worked | [VERIFIED] |
 
 The five `[INFERRED]` caret boundaries above are the remaining manual recheck list before treating the matrix as a regression oracle. The current session could not invoke the external Codex skill because its CLI account is not authenticated.
+
+The sandbox export panel exposes Formatted, Markdown, Plain Text, and OPML. The current sandbox export attempt failed with a Workflowy `RangeError: Maximum call stack size exceeded` while the mirror fixture was active, so the clone treats OPML as the full-fidelity format and plain text as visible hierarchy and text only until a clean export probe succeeds. [VERIFIED] export panel and documentation, [INCONCLUSIVE] sandbox export output
 
 ## Search semantics
 

@@ -14,13 +14,13 @@ LoomTree is a personal local-first outliner. It runs as a single local process w
 
 ## Non-negotiable invariants
 
-### 1. Node and placement are separate
+### 1. Nodes, child edges, and placements are separate
 
-`nodes` stores content entities. `placements` stores each attachment in the tree. A mirror creates another placement that points to the same node. `is_collapsed` is on the placement so each mirror location can collapse independently.
+`nodes` stores content entities. `child_edges` stores the logical child order for each node. `placements` stores each visible occurrence in a specific parent occurrence. A mirror creates another placement that points to the same node. Every occurrence materializes the same child edges, so content and child changes stay synchronized while `is_collapsed`, focus, zoom, and breadcrumbs remain local to the placement.
 
-`placements.rank` is a LexoRank-style text key. Inserting between two siblings creates a new fractional key. No integer renumbering pass is allowed.
+The root placement is a protected singleton with a null parent. Every other placement has a parent placement. `placements.rank` orders materialized occurrences. `child_edges.rank` orders the logical children. Inserting between siblings creates a new fractional key. No integer renumbering pass is allowed.
 
-Before `Move` or `CreateMirror`, the transaction checks that `parent_node_id` is not the same as `node_id` and is not a descendant of `node_id`. A violation rolls back and returns HTTP 400.
+Before `Move`, `CreateMirror`, or `DetachMirror`, the transaction checks the node-level descendant closure. A violation rolls back and returns HTTP 400. Detach deep-copies the node and its logical child subtree. Deleting one mirror removes one occurrence. The mirror panel's delete-all command removes every occurrence for the node.
 
 `backlinks` indexes parsed `[[node_id]]` references for reverse lookup.
 
@@ -48,14 +48,14 @@ Browser contenteditable undo is never used as the source of truth. Each atomic c
 
 | area | API shape | transaction rule |
 |---|---|---|
-| Tree CRUD | `GET/POST/PATCH/DELETE /api/nodes`, `POST /api/placements/move` | Validate parent and rank in one transaction |
-| Notes and completion | `PATCH /api/nodes/{id}` | Record an inverse operation |
+| Tree commands | `GET /api/workspace`, `POST /api/commands` | Validate node closure, edge rank, and placement parent in one transaction |
+| Notes and completion | `POST /api/commands` | Record an inverse operation |
 | Search | `GET /api/search?q=` | Read-only projection over placements |
 | Zoom | Frontend URL state with `rootPlacementId` | No data mutation |
-| Mirrors | `POST /api/mirrors` | DAG check, create placement and record inverse |
-| Links | `POST /api/links/rebuild`, `GET /api/nodes/{id}/backlinks` | Parse and replace links atomically |
-| Board | Same node and placement endpoints | Layout is a node field, card movement is placement move |
-| Import and export | `POST /api/import/opml`, `POST /api/import/plain`, `GET /api/export/{format}` | Entire import is one explicit transaction |
+| Mirrors | `POST /api/commands` | Create, detach, or delete placements with DAG checks |
+| Links | `POST /api/commands`, `GET /api/nodes/{id}/backlinks` | Parse and replace links atomically |
+| Board | Same command endpoint | Layout is a node field, card movement changes a child edge |
+| Import and export | `POST /api/import/{format}`, `GET /api/export/{format}` | Entire import is one explicit transaction |
 | History | `POST /api/history/undo`, `POST /api/history/redo` | Apply inverse or forward ops and restore cursor |
 
 No route accepts an owner, tenant or auth token because LoomTree is single-user local software.
