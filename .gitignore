@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+*.zip
+.venv/
+data/
+test-results/
+playwright-report/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.audit/
+tests/backend/*-test.sqlite3*

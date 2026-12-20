@@ -1,0 +1,31 @@
+feature,area,priority,original,clone,notes
+Infinite hierarchy,tree,must,yes,no,Arbitrary nesting with stable placement identity
+Collapse and expand,tree,must,yes,no,Collapsed state belongs to placement
+Zoom and breadcrumbs,navigation,must,yes,no,URL or state drives root placement
+Enter split behavior,keyboard,must,yes,no,State-machine command with caret restore
+Tab and Shift+Tab,keyboard,must,yes,no,Indent and outdent placement subtree
+Arrow caret navigation,keyboard,must,yes,no,Visible-node traversal with horizontal goal
+Note editing,editor,must,yes,no,Shift+Enter toggles note editor
+Completion state,editor,must,yes,no,Cmd/Ctrl+Enter and visibility toggle
+Inline bold italic underline,rich-text,must,yes,no,Restricted inline AST or HTML
+Inline links,rich-text,must,yes,no,Selection toolbar with URL field
+Tags and mentions,search,should,yes,no,Autocomplete and filter pills
+Search tree pruning,search,must,yes,no,Keep hits and complete ancestor paths
+Search exclusion,search,should,yes,no,-keyword projection
+Drag reorder,tree,must,yes,no,Rank update without full-table renumber
+Cross-level move,tree,must,yes,no,DAG cycle guard
+Mirror placements,mirrors,must,yes,no,One node entity with multiple placements
+Internal links,links,must,yes,no,[[target]] syntax
+Backlinks,links,must,yes,no,Indexed reverse lookup
+Board view,board,must,yes,no,Direct children are columns and grandchildren are cards
+OPML import and export,interchange,must,yes,no,Notes marks completion and collapse state
+Plain-text import and export,interchange,should,yes,no,Indent-based fallback
+Application undo redo,history,must,yes,no,Forward inverse and cursor snapshots
+IME composition guard,keyboard,must,yes,no,Do not intercept composing Enter Backspace or triggers
+Collaboration,excluded,skip,no,no,Out of scope for local-first LoomTree
+Auth and OAuth,excluded,skip,no,no,Out of scope for local-first LoomTree
+Billing and payments,excluded,skip,no,no,Out of scope for local-first LoomTree
+Cloud sync conflict resolution,excluded,skip,no,no,Out of scope for local-first LoomTree
+Uploads,excluded,skip,no,no,Out of scope for local-first LoomTree
+AI writing assistant,excluded,skip,no,no,Out of scope for local-first LoomTree
+Mobile apps,excluded,skip,no,no,Out of scope for local-first LoomTree
