@@ -91,7 +91,7 @@ Hard gate
 
 ### M3. Search and tree pruning
 
-Deliver tag, mention, `is:completed` and `-keyword` parsing, ancestor retention, match highlights and in-place editing in filtered mode.
+Deliver `#tag`, `@mention`, `is:complete` / `is:completed`, `-keyword` / `-#tag` / `-@mention` exclusions, all-caps `OR` union parsing, direct click-to-filter/toggle on inline tags (in text, notes, and board cards), frequency-ordered `#`/`@` autocomplete, URL `?q=` sync, bottom match summary pill, ancestor retention, inline match highlights, and in-place editing in filtered mode.
 
 Hard gate
 

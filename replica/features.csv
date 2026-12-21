@@ -9,9 +9,9 @@ Note editing,editor,must,yes,yes,Shift+Enter toggles note editor and edits use h
 Completion state,editor,must,yes,yes,Cmd/Ctrl+Enter toggles completion and visibility filtering
 Inline bold italic underline,rich-text,must,yes,yes,Restricted inline document marks with selection toolbar
 Inline links,rich-text,must,yes,yes,External link mark with URL dialog and restored selection
-Tags and mentions,search,should,yes,yes,Typed #tag and @mention tokens with autocomplete
-Search tree pruning,search,must,yes,yes,Pure projection keeps hits and complete ancestor placement paths
-Search exclusion,search,should,yes,yes,-keyword exclusion with typed query parsing
+Tags and mentions,search,should,yes,yes,Inline clickable #tag and @mention tokens (non-underlined sigil) in text/notes/cards with click-to-toggle filter, frequency-ordered #/@ autocomplete, and yellow match highlight
+Search tree pruning,search,must,yes,yes,Pure projection keeps hits, complete ancestor paths, inline board matches, URL ?q= sync, and bottom match summary pill
+Search exclusion,search,should,yes,yes,-keyword/-#tag/-@mention exclusions, all-caps OR union, and is:complete/is:completed operators
 Drag reorder,tree,must,yes,yes,Rank update moves placement without renumbering unrelated siblings
 Cross-level move,tree,must,yes,yes,Node closure and placement DAG cycle guard in one transaction
 Mirror placements,mirrors,must,yes,yes,One node with independent placement collapse rank and breadcrumb path

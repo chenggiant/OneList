@@ -21,6 +21,8 @@ The implementation target is LoomTree. The original product name, logo, copy, an
 | [Boards](https://community.workflowy.com/t/boards/1670) | [DOCS] First child level becomes columns and second child level becomes cards |
 | [Exporting](https://community.workflowy.com/t/exporting/1679) | [DOCS] Formatted text, Markdown, plain text and OPML export options |
 | [OPML announcement](https://blog.workflowy.com/workflowy-now-supports-opml-import-and-export/) | [DOCS] Historical clipboard OPML parsing behavior |
+| [Tags & Mentions guide](https://workflowy.com/features/tags/) / Help Center | [DOCS] `#` and `@` tag syntax, click-to-filter/toggle, multi-tag AND, autocomplete, `@` collaborator mentions |
+| [Search operators guide](https://workflowy.com/features/search/) / Help Center | [DOCS] `-` exclusion, all-caps `OR` union, exact `"..."` phrase match, `is:complete` / `has:note` filters |
 | User-owned sandbox at `https://workflowy.com/#/c45b21684884` | [VERIFIED] Controlled browser probe in the userforgemini profile |
 
 ## Screen inventory as SPA modes
@@ -129,9 +131,50 @@ The sandbox export panel exposes Formatted, Markdown, Plain Text, and OPML. The 
 
 ## Search semantics
 
-The clone keeps a pure projection over placements. A match keeps the hit node and every ancestor placement needed to reach it. Unrelated branches are pruned. Matching spans are highlighted. Editing remains enabled in the projected tree. [INFERRED]
+The clone keeps a pure projection over placements. A match keeps the hit node and every ancestor placement needed to reach it. Unrelated branches are pruned. Matching spans are highlighted. Editing remains enabled in the projected tree. [VERIFIED]
 
-The first operator set is `#tag`, `@mention`, `is:completed`, and `-keyword`. Additional documented operators such as `is:mirror`, `is:backlink`, `has:note`, and `in:note` can be added after the core loop. [DOCS]
+The operator set supports `#tag`, `@mention`, `is:completed` / `is:complete`, `is:incomplete`, `-keyword` / `-#tag` / `-@mention` / `-is:completed` exclusions, exact `"quoted phrases"`, and all-caps `OR` union clauses (e.g., `#p1 OR #p2`, `@alice OR @bob`). Additional documented operators such as `is:mirror`, `is:backlink`, `has:note`, and `>` nested search can be layered on top of the same parser. [VERIFIED] and [DOCS]
+
+## Tag (`#`) and Mention (`@`) Behavior Specification
+
+Verified interactively against `[SANDBOX] Workflowy Spec Probe` (`https://workflowy.com/#/c45b21684884`) and Workflowy official documentation.
+
+### 1. Syntax & Tokenization
+- Both `#` (tags) and `@` (mentions) are functional inline tokens anywhere in node main text or node notes (`#p1`, `#note-tag`, `@alice`, `@bob`, Unicode `#今天`, `#café`). [VERIFIED]
+- Allowed token body characters: Unicode letters, numbers, combining marks, underscores (`_`), and hyphens (`-`, e.g. `#note-tag`). [VERIFIED]
+- Preceding boundary guard ignores false positives inside URLs (`https://example.com/#p1`), email addresses (`bob@example.com`), inline code spans (`` `#p1` ``), or mid-word characters. [VERIFIED]
+- Matching is exact on full token (no prefix match: `#今` does not match `#今天`) and case-insensitive (`#P1` matches `#p1`). [VERIFIED]
+
+### 2. Visual Rendering & Hover States
+- `#tag` and `@mention` use identical inline styling across list rows, completed items, notes, and board cards: tertiary muted text (`#868C90`), `padding: 0 1px; margin: 0 -1px; border-radius: 3px; cursor: pointer`. [VERIFIED]
+- **Sigil vs. text underline**: Only the token name after the prefix (`p1`, `alice`, `note-tag`) is underlined (`text-decoration: underline`); the `#` and `@` sigil characters are **not** underlined. [VERIFIED]
+- Inline tags neutralize surrounding bold/italic/underline weights inside the tag span itself, and inherit `.done` opacity (`0.37`) and `line-through` on completed items. [VERIFIED]
+- Hovering a tag shows a subtle tertiary background pill (`#DCE0E2`) and a tooltip `Filter #p1` / `Filter @alice`. [VERIFIED]
+- When matched by an active search query, the entire matched `#tag` or `@mention` (sigil + text) receives Workflowy's yellow match highlight (`#FFFF99`) inline in list rows, notes, and board cards. [VERIFIED]
+- **LoomTree DOM constraint**: Per `AGENTS.md`, `div[data-testid="node-content"]` remains pure uncontrolled plain text without decorative spans; styled clickable tags render in the sibling `RichPreview` overlay (and note preview overlay for `NoteEditor`). [POLICY]
+
+### 3. Direct Click-to-Filter & Toggle Semantics
+- Clicking any `#tag` or `@mention` directly in a list node, completed node, note, or board card immediately updates the search filter without moving focus to the search input: [VERIFIED]
+  - **Add (AND)**: If the token is not active in the search query, append it with a trailing space (`""` → `"#p1 "`, `"#p1 "` → `"#p1 @alice "`). [VERIFIED]
+  - **Toggle off (remove)**: Clicking an already-active token (case-insensitive match) removes it from the search query (`"#p1 @alice "` → clicking `#p1` leaves `"@alice "`; `"#p1 "` → `""`). [VERIFIED]
+- Active filter state synchronizes with the `?q=` URL query parameter (omitted when empty) while preserving hash zoom routing (`#/<placementId>`). [VERIFIED]
+- When a search filter is active, a floating bottom-center summary pill displays `N Match` / `N Matches` (plus `M completed` with a quick show/hide completed toggle when completed items match). [VERIFIED]
+- **Inline board preservation during filter**: When filtering a subtree that contains an expanded inline board (e.g. `07-Board View`), matching cards remain visible inside their board columns (empty columns are pruned or collapsed). [VERIFIED]
+- Modifier clicks (`Alt`, `Shift`) perform the same filter toggle; `Ctrl+click` does not toggle. (Workflowy's macOS `Cmd+click` delete-tag shortcut is omitted in favor of standard plain-text editing inside `node-content`.) [VERIFIED] / [POLICY]
+
+### 4. Search Operators & Query Semantics
+- **AND (default)**: Space-separated terms require all terms to match (`#p1 @alice` matches only items containing both). [VERIFIED]
+- **OR union**: All-caps `OR` separates disjunctive branches (`#p1 OR #p2` matches items containing `#p1` or `#p2`; lowercase `or` remains plain text). [VERIFIED] and [DOCS]
+- **Exclusion (`-`)**: `-#p1`, `-@bob`, `-keyword`, `-is:completed` / `-is:complete` exclude matching items. [VERIFIED] and [DOCS]
+- **Completion alias**: Both `is:complete` (Workflowy canonical) and `is:completed` (existing LoomTree contract) match completed nodes; `-is:complete` / `-is:completed` exclude them. [VERIFIED] and [DOCS]
+- **Search box chrome**: Active search highlights the search pill border in sky blue (`#49BAF2`) and exposes an inline clear (`×`) button. Pressing `Escape` first dismisses open autocomplete suggestions, and pressing `Escape` again clears and blurs the search input. [VERIFIED]
+
+### 5. Autocomplete (Search Box & Inline Editor)
+- **Immediate trigger**: Typing bare `#` or `@` (even before any letters) opens the suggestion dropdown in both the search box and the inline node editor; typing additional characters filters case-insensitively by prefix. [VERIFIED]
+- **Ordering**: Existing workspace tags/mentions are deduplicated case-insensitively and sorted by **usage frequency descending**, with alphabetical tie-breaking (matching Workflowy's `#p1` → `#note-tag` → `#p2` order on the sandbox). [VERIFIED]
+- **Search box autocomplete**: Anchored below the search pill; `ArrowUp`/`ArrowDown` moves selection, `Enter` (or click) inserts the token at caret with a trailing space when at end of input, `Escape` closes the dropdown. (Existing LoomTree M3 contract also supports `Tab` in search autocomplete.) [VERIFIED] and [POLICY]
+- **Inline editor autocomplete**: Anchored directly below the active text caret (`selectionRect()`); `ArrowUp`/`ArrowDown` navigates, `Enter`/`Tab`/click accepts, `Escape` dismisses without modifying text. (Per existing M3 test contract `m3-search-projection.spec.ts`, editor acceptance inserts the exact token without a forced trailing space; Workflowy appends a trailing space.) [VERIFIED] and [POLICY]
+- **Single-user scope**: Workflowy's `PEOPLE` section in `@` autocomplete lists shared collaborators; because LoomTree is single-user local-first software, `@` autocomplete lists all `@mention` tags in the workspace without account/collaborator sections. [POLICY]
 
 ## Size and hard parts
 
