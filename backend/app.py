@@ -152,7 +152,8 @@ def ensure_node(db: sqlite3.Connection, node_id: str | None = None, text: str = 
     if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone():
         timestamp = now()
         doc = json.dumps({"text": text, "marks": []})
-        db.execute("INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (node_id, doc, doc, timestamp, timestamp))
+        empty = json.dumps({"text": "", "marks": []})
+        db.execute("INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (node_id, doc, empty, timestamp, timestamp))
     return node_id
 
 
@@ -232,10 +233,22 @@ def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
         db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (node["id"], json.dumps(node["text"]), json.dumps(node["note"]), node.get("completedAt"), node.get("layoutMode", "list"), timestamp, timestamp))
     for edge in data.get("edges", []):
         db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge["id"], edge["parentNodeId"], edge["childNodeId"], edge["rank"], timestamp, timestamp))
-    for placement in data.get("placements", []):
-        if placement["kind"] == "root":
-            continue
-        db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (placement["id"], placement["parentPlacementId"], placement["nodeId"], placement.get("childEdgeId"), placement["kind"], placement["rank"], int(placement.get("collapsed", False)), timestamp, timestamp))
+    placements = list(data.get("placements", []))
+    inserted: set[str] = set()
+    while placements:
+        remaining = []
+        for placement in placements:
+            if placement["kind"] == "root":
+                continue
+            parent = placement.get("parentPlacementId")
+            if not parent or parent == ROOT_ID or parent in inserted:
+                db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (placement["id"], placement["parentPlacementId"], placement["nodeId"], placement.get("childEdgeId"), placement["kind"], placement["rank"], int(placement.get("collapsed", False)), timestamp, timestamp))
+                inserted.add(placement["id"])
+            else:
+                remaining.append(placement)
+        if len(remaining) == len(placements):
+            raise HTTPException(500, "History contains a placement cycle")
+        placements = remaining
 
 
 def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[str, Any]:
@@ -283,6 +296,15 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
         if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
             raise HTTPException(400, "Unknown node")
         db.execute("UPDATE nodes SET text_json = ?, updated_at = ? WHERE id = ?", (json.dumps(command["text"]), now(), command["nodeId"]))
+    elif op == "editNote":
+        if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
+            raise HTTPException(400, "Unknown node")
+        db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (json.dumps(command["note"]), now(), command["nodeId"]))
+    elif op == "toggleCompleted":
+        row = db.execute("SELECT completed_at FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone()
+        if not row:
+            raise HTTPException(400, "Unknown node")
+        db.execute("UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?", (None if row["completed_at"] else now(), now(), command["nodeId"]))
     elif op == "setCollapsed":
         db.execute("UPDATE placements SET is_collapsed = ?, updated_at = ? WHERE id = ?", (int(bool(command["value"])), now(), placement_id))
     elif op == "movePlacement":

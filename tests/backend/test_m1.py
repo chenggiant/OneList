@@ -79,3 +79,24 @@ def test_history_roundtrip_restores_data_cursor_and_redo():
         redone = client.post("/api/history/redo").json()
         assert next(n for n in redone["snapshot"]["nodes"] if n["id"] == node_id)["text"]["text"] == "abcdef"
         assert redone["cursor"] == {"placementId": placement_id, "start": 6, "end": 6}
+
+
+def test_note_and_completion_commands_are_history_backed():
+    with TestClient(app) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [{"key": "task", "text": "Task"}]}).json()
+        placement_id = ids["placementIds"]["task"]
+        node_id = ids["nodeIds"]["task"]
+        assert client.post("/api/commands", json={
+            "op": "editNote", "nodeId": node_id,
+            "note": {"text": "Line 1\nLine 2", "marks": []},
+            "placementId": placement_id,
+        }).is_success
+        assert client.post("/api/commands", json={"op": "toggleCompleted", "nodeId": node_id}).is_success
+        node = next(n for n in client.get("/api/workspace").json()["nodes"] if n["id"] == node_id)
+        assert node["note"]["text"] == "Line 1\nLine 2"
+        assert node["completedAt"] is not None
+        client.post("/api/history/undo")
+        node = next(n for n in client.get("/api/workspace").json()["nodes"] if n["id"] == node_id)
+        assert node["completedAt"] is None
+        assert node["note"]["text"] == "Line 1\nLine 2"

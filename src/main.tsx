@@ -24,6 +24,19 @@ function PlainTextEditor({ node, onChange, onCommand }: { node: Node; onChange: 
     onKeyDown={e => onCommand(e, composing.current)} />
 }
 
+function RichPreview({ node }: { node: Node }) {
+  const marks = node.text.marks
+  return <div className="rich-preview" aria-label="Formatted preview">
+    {marks.length ? marks.map((mark, index) => {
+      const before = node.text.text.slice(0, mark.start)
+      const value = node.text.text.slice(mark.start, mark.end)
+      const after = node.text.text.slice(mark.end)
+      const content = mark.kind === 'bold' ? <b>{value}</b> : mark.kind === 'italic' ? <i>{value}</i> : mark.kind === 'underline' ? <u>{value}</u> : mark.kind === 'link' ? <a href={mark.href}>{value}</a> : value
+      return <span key={index}>{before}{content}{after}</span>
+    }) : node.text.text}
+  </div>
+}
+
 function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [workspace, setWorkspace] = useState<Workspace>(db.initial)
   const current = useRef(workspace)
@@ -31,6 +44,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [rootId, setRootId] = useState<PlacementId>(getRoute())
   const [pendingCaret, setPendingCaret] = useState<{ placementId: PlacementId; start?: number; end?: number } | null>(null)
   const [error, setError] = useState('')
+  const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
   const nodes = useMemo(() => nodeMap(workspace), [workspace])
   const root = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
   const rows = visible(workspace, root)
@@ -61,6 +75,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     restoreCaret(pendingCaret.placementId, pendingCaret.start, pendingCaret.end)
   }, [workspace, pendingCaret])
 
+  useLayoutEffect(() => {
+    const note = document.querySelector<HTMLTextAreaElement>(`[data-testid="node-note"][data-note-placement-id="${Array.from(openNotes).at(-1) ?? ''}"]`)
+    if (note && document.activeElement !== note) note.focus()
+  }, [openNotes])
+
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return
@@ -89,6 +108,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setRootId(id)
   }
 
+  function editNote(node: Node, text: string) {
+    const placementId = workspace.placements.find(p => p.nodeId === node.id)?.id
+    void commit({ op: 'editNote', nodeId: node.id, note: { ...node.note, text }, placementId }, placementId ? { placementId, start: text.length, end: text.length } : undefined)
+  }
+
   function editText(node: Node, text: string) {
     const placementId = workspace.placements.find(p => p.nodeId === node.id)?.id
     const caret = placementId ? { placementId, start: selectionOffset().end, end: selectionOffset().end } : undefined
@@ -104,6 +128,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return
     const { placement, node } = row
     const selection = selectionOffset()
+    if ((e.metaKey || e.ctrlKey) && ['b', 'i', 'u'].includes(e.key.toLowerCase())) {
+      e.preventDefault()
+      if (selection.start === selection.end) return
+      const kind = e.key.toLowerCase() === 'b' ? 'bold' : e.key.toLowerCase() === 'i' ? 'italic' : 'underline'
+      const marks = [...node.text.marks, { kind, start: selection.start, end: selection.end } as const]
+      void commit({ op: 'editText', nodeId: node.id, text: { ...node.text, marks }, placementId: placement.id }, { placementId: placement.id, start: selection.start, end: selection.end })
+      return
+    }
+    if (e.key === 'Enter' && e.shiftKey) {
+      e.preventDefault()
+      setOpenNotes(previous => new Set(previous).add(placement.id))
+      document.querySelector<HTMLTextAreaElement>(`[data-testid="node-note"][data-note-placement-id="${placement.id}"]`)?.focus()
+      return
+    }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      void commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start })
+      return
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       const offset = selection.start
@@ -179,7 +222,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             <div className="line" style={{ marginLeft: row.depth * 30 }}>
               {children(workspace, row.placement.id).length ? <button className="expand" data-testid="node-toggle" aria-label="Toggle collapse" onClick={() => void commit({ op: 'setCollapsed', placementId: row.placement.id, value: !row.placement.collapsed })}><Icon name={row.placement.collapsed ? 'right' : 'down'} size={14} /></button> : <span className="expand" />}
               <a className="dot" href={'#/' + row.placement.id} data-testid="node-bullet" aria-label="Zoom" onClick={e => { e.preventDefault(); go(row.placement.id) }}><i /></a>
-              <div className="body"><PlainTextEditor node={row.node} onChange={text => editText(row.node, text)} onCommand={(e, composing) => rowCommand(e, row, composing)} /></div>
+              <div className="body"><PlainTextEditor node={row.node} onChange={text => editText(row.node, text)} onCommand={(e, composing) => rowCommand(e, row, composing)} />
+                {(row.node.note.text || openNotes.has(row.placement.id)) && <textarea data-testid="node-note" data-note-placement-id={row.placement.id} aria-label="Edit note" value={row.node.note.text} onChange={e => editNote(row.node, e.target.value)} />}
+                {row.node.text.marks.length > 0 && <RichPreview node={row.node} />}
+              </div>
             </div>
           </div>)}
         </div>

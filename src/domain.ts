@@ -32,6 +32,8 @@ export type Command =
   | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
   | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
   | { op: 'editText'; nodeId: NodeId; text: RichText; placementId?: PlacementId }
+  | { op: 'editNote'; nodeId: NodeId; note: RichText; placementId?: PlacementId }
+  | { op: 'toggleCompleted'; nodeId: NodeId }
   | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
   | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
   | { op: 'deletePlacement'; placementId: PlacementId }
