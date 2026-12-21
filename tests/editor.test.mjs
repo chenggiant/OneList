@@ -7,6 +7,7 @@ import {
   insertReference,
   reconcileReferences,
   safeHref,
+  splitRichText,
   toggleFormat,
 } from '../src/editor/richText.ts'
 import { TYPING_IDLE_MS, TypingGroupTracker } from '../src/editor/typing.ts'
@@ -72,6 +73,18 @@ test('references cover raw delimiters with stable target ids and shift with edit
   assert.deepEqual(shifted.marks, [{ kind: 'reference', start: 8, end: 18, target: 'n_target' }])
   const broken = applyTextEdit(inserted.doc, 'See [[Target')
   assert.deepEqual(broken.marks, [])
+})
+
+test('splitRichText slices text and clips marks into both sides', () => {
+  const doc = { text: 'Hello World', marks: [{ kind: 'bold', start: 0, end: 8 }, { kind: 'italic', start: 6, end: 11 }] }
+  const [left, right] = splitRichText(doc, 5)
+  assert.equal(left.text, 'Hello')
+  assert.equal(right.text, ' World')
+  assert.deepEqual(left.marks, [{ kind: 'bold', start: 0, end: 5 }])
+  assert.deepEqual(right.marks, [
+    { kind: 'bold', start: 0, end: 3 },
+    { kind: 'italic', start: 1, end: 6 },
+  ])
 })
 
 test('text diff reports UTF-16 offsets', () => {

@@ -104,35 +104,59 @@ test.describe('frontend review fixes', () => {
     await expectCaretAt(page, { placementId: ids.empty, offset: 0, text: '' })
   })
 
-  test('failed split leaves no ghost and immediate Enter during an in-flight save keeps focus', async ({ outlinerPage: page, seedTree }) => {
+  test('split rolls back on 500 and survives an in-flight save without dropping focus', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const ids = await seedTree([{ key: 'source', text: 'Hello' }])
+    const sawSplitFailure = Promise.withResolvers<void>()
+    const releaseSplitFailure = Promise.withResolvers<void>()
+    let delayedFailure = false
     await page.route('**/api/commands', async route => {
       const body = route.request().postDataJSON() as { op?: string }
-      if (body.op === 'splitPlacement') {
+      if (body.op === 'splitPlacement' && !delayedFailure) {
+        delayedFailure = true
+        sawSplitFailure.resolve()
+        await releaseSplitFailure.promise
         await route.fulfill({ status: 500, contentType: 'text/plain', body: 'Split failed' })
         return
       }
       await route.continue()
     })
-    await setCaret(page, ids.source, 2)
-    await page.keyboard.press('Enter')
-    await expect(page.getByRole('alert')).toHaveText('Split failed')
-    await expect.poll(async () => (await getVisibleTree(page)).map(row => [row.placementId, row.text])).toEqual([
-      [ids.source, 'Hello'],
-    ])
-    await expectCaretAt(page, { placementId: ids.source, offset: 2, text: 'Hello' })
-    await page.unroute('**/api/commands')
+    try {
+      await setCaret(page, ids.source, 2)
+      await page.keyboard.press('Enter')
+      await expect.poll(async () => (await getVisibleTree(page)).map(row => row.text)).toEqual(['He', 'llo'])
+      const optimisticRows = await getVisibleTree(page)
+      await expectCaretAt(page, { placementId: optimisticRows[1].placementId, offset: 0, text: 'llo' })
+      await sawSplitFailure.promise
+      releaseSplitFailure.resolve()
+      await expect(page.getByRole('alert')).toHaveText('Split failed')
+      await expect.poll(async () => (await getVisibleTree(page)).map(row => [row.placementId, row.text])).toEqual([
+        [ids.source, 'Hello'],
+      ])
+      await expectCaretAt(page, { placementId: ids.source, offset: 2, text: 'Hello' })
+    } finally {
+      releaseSplitFailure.resolve()
+      await page.unroute('**/api/commands')
+    }
+    await reloadAndWait()
+    await expect.poll(async () => (await getVisibleTree(page)).map(row => row.text)).toEqual(['Hello'])
 
     const switched = await seedTree([{ key: 'source', text: 'Start' }])
     const sawSave = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    let delayed = false
+    const releaseSave = Promise.withResolvers<void>()
+    const sawSplitSuccess = Promise.withResolvers<void>()
+    const releaseSplitSuccess = Promise.withResolvers<void>()
+    let delayedSave = false
+    let delayedSplit = false
     await page.route('**/api/commands', async route => {
       const body = route.request().postDataJSON() as { op?: string }
-      if (body.op === 'editText' && !delayed) {
-        delayed = true
+      if (body.op === 'editText' && !delayedSave) {
+        delayedSave = true
         sawSave.resolve()
-        await release.promise
+        await releaseSave.promise
+      } else if (body.op === 'splitPlacement' && !delayedSplit) {
+        delayedSplit = true
+        sawSplitSuccess.resolve()
+        await releaseSplitSuccess.promise
       }
       await route.continue()
     })
@@ -141,13 +165,24 @@ test.describe('frontend review fixes', () => {
       await page.keyboard.type(' more')
       await sawSave.promise
       await page.keyboard.press('Enter')
-      await expect(nodeContent(page, switched.source)).toBeFocused()
+      await expect.poll(async () => (await getVisibleTree(page)).map(row => row.text)).toEqual(['Start more', ''])
+      let rows = await getVisibleTree(page)
+      await expectCaretAt(page, { placementId: rows[1].placementId, offset: 0, text: '' })
+      releaseSave.resolve()
+      await sawSplitSuccess.promise
+      expect((await getVisibleTree(page)).map(row => row.text)).toEqual(['Start more', ''])
+      rows = await getVisibleTree(page)
+      await expectCaretAt(page, { placementId: rows[1].placementId, offset: 0, text: '' })
+      releaseSplitSuccess.resolve()
+      await expect.poll(async () => (await getVisibleTree(page)).map(row => row.text)).toEqual(['Start more', ''])
+      await expectCaretAt(page, { placementId: rows[1].placementId, offset: 0, text: '' })
     } finally {
-      release.resolve()
+      releaseSave.resolve()
+      releaseSplitSuccess.resolve()
+      await page.unroute('**/api/commands')
     }
+    await reloadAndWait()
     await expect.poll(async () => (await getVisibleTree(page)).map(row => row.text)).toEqual(['Start more', ''])
-    const rows = await getVisibleTree(page)
-    await expectCaretAt(page, { placementId: rows[1].placementId, offset: 0, text: '' })
   })
 
   test('editing a search hit keeps the row mounted and focused until blur', async ({ outlinerPage: page, seedTree }) => {

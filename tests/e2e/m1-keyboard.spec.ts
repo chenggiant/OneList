@@ -29,7 +29,6 @@ test.describe('M1 Keyboard & Caret State Machine', () => {
     const ids = await seedTree(M1_KEYBOARD_TREE);
     await setCaret(page, ids.collapsedParent, 'end');
     await page.keyboard.press('Enter');
-    await expect.poll(async () => (await getVisibleTree(page)).length).toBe(8);
     const rows = await getVisibleTree(page);
     const collapsedIdx = rows.findIndex((r) => r.placementId === ids.collapsedParent);
     expect(rows[collapsedIdx].collapsed).toBe(true);

@@ -29,6 +29,6 @@ test.describe('M3 search projection', () => {
     await setCaret(page, ids.leafAlpha, 'end')
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter')
     await page.getByTestId('search-input').fill('is:completed')
-    expect((await getVisibleTree(page)).some(row => row.placementId === ids.leafAlpha)).toBe(true)
+    await expect.poll(async () => (await getVisibleTree(page)).some(row => row.placementId === ids.leafAlpha)).toBe(true)
   })
 })
