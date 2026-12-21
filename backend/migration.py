@@ -8,6 +8,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from backend.backlinks import rebuild_all_backlinks
 from backend.graph import (
     ROOT_ID,
     VERSION,
@@ -491,6 +492,7 @@ def _migrate_legacy(db: sqlite3.Connection, tables: set[str]) -> None:
     if missing_edges:
         raise RuntimeError("Legacy placement is unreachable from the root")
     validate_graph(db)
+    rebuild_all_backlinks(db)
     _record_version(db)
 
 
@@ -502,6 +504,7 @@ def _migrate(db: sqlite3.Connection) -> None:
     else:
         _create_schema(db)
         _ensure_root(db)
+        rebuild_all_backlinks(db)
         _record_version(db)
 
 

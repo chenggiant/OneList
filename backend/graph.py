@@ -846,9 +846,49 @@ def clone_node_subtree(
     return root_clone, node_map, edge_map
 
 
+def _remap_reference_marks(document: dict[str, Any], node_map: dict[str, str]) -> bool:
+    changed = False
+    marks = document.get("marks")
+    if not isinstance(marks, list):
+        return False
+    for mark in marks:
+        if not isinstance(mark, dict) or mark.get("kind") != "reference":
+            continue
+        target = mark.get("target")
+        if isinstance(target, str) and target in node_map:
+            replacement = node_map[target]
+            if replacement != target:
+                mark["target"] = replacement
+                changed = True
+    return changed
+
+
+def _remap_node_references(
+    db: sqlite3.Connection, node_map: dict[str, str], timestamp: str
+) -> None:
+    for new_id in node_map.values():
+        row = db.execute(
+            "SELECT text_json, note_json FROM nodes WHERE id = ?", (new_id,)
+        ).fetchone()
+        if not row:
+            continue
+        for column in ("text_json", "note_json"):
+            document = json.loads(row[column])
+            if not _remap_reference_marks(document, node_map):
+                continue
+            payload = json.dumps(
+                document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+            db.execute(
+                f"UPDATE nodes SET {column} = ?, updated_at = ? WHERE id = ?",
+                (payload, timestamp, new_id),
+            )
+
+
 def _remap_detached_subtree(
     db: sqlite3.Connection,
     root_placement_id: str,
+    node_map: dict[str, str],
     edge_map: dict[str, str],
     timestamp: str,
 ) -> None:
@@ -860,58 +900,63 @@ def _remap_detached_subtree(
             continue
         seen.add(placement_id)
         children = db.execute(
-            "SELECT id, child_edge_id, kind FROM placements WHERE parent_placement_id = ?",
+            "SELECT id, node_id, child_edge_id, kind FROM placements "
+            "WHERE parent_placement_id = ?",
             (placement_id,),
         ).fetchall()
         for child in children:
-            if child["kind"] != "edge" or child["child_edge_id"] not in edge_map:
-                continue
-            new_edge_id = edge_map[child["child_edge_id"]]
-            edge_row = db.execute(
-                "SELECT child_node_id FROM child_edges WHERE id = ?", (new_edge_id,)
-            ).fetchone()
-            if not edge_row:
-                continue
-            db.execute(
-                "UPDATE placements SET child_edge_id = ?, node_id = ?, updated_at = ? WHERE id = ?",
-                (new_edge_id, edge_row["child_node_id"], timestamp, child["id"]),
-            )
+            if child["kind"] == "edge":
+                old_edge_id = child["child_edge_id"]
+                if old_edge_id in edge_map:
+                    new_edge_id = edge_map[old_edge_id]
+                    edge_row = db.execute(
+                        "SELECT child_node_id FROM child_edges WHERE id = ?",
+                        (new_edge_id,),
+                    ).fetchone()
+                    if edge_row:
+                        db.execute(
+                            "UPDATE placements SET child_edge_id = ?, node_id = ?, "
+                            "updated_at = ? WHERE id = ?",
+                            (new_edge_id, edge_row["child_node_id"], timestamp, child["id"]),
+                        )
+            else:
+                old_node_id = child["node_id"]
+                if old_node_id in node_map:
+                    db.execute(
+                        "UPDATE placements SET node_id = ?, updated_at = ? WHERE id = ?",
+                        (node_map[old_node_id], timestamp, child["id"]),
+                    )
             stack.append(child["id"])
 
 
-def detach_placement(db: sqlite3.Connection, placement_id: str) -> str:
+def detach_placement(
+    db: sqlite3.Connection,
+    placement_id: str,
+    changed_nodes: set[str] | None = None,
+) -> str:
     row = get_placement(db, placement_id)
     if placement_id == ROOT_ID or row["kind"] == "root":
         raise HTTPException(400, "Cannot detach root placement")
     old_node_id = row["node_id"]
     if not old_node_id:
         raise HTTPException(400, "Placement has no node")
-    clone_root, _node_map, edge_map = clone_node_subtree(db, old_node_id)
+    clone_root, node_map, edge_map = clone_node_subtree(db, old_node_id)
     timestamp = now()
-    if row["kind"] == "mirror":
+    _remap_node_references(db, node_map, timestamp)
+    if row["kind"] == "mirror" or row["kind"] == "edge":
+        if row["kind"] == "edge" and not row["child_edge_id"]:
+            raise HTTPException(400, "Cannot detach this placement")
         db.execute(
-            "UPDATE placements SET node_id = ?, updated_at = ? WHERE id = ?",
+            "UPDATE placements SET node_id = ?, kind = 'mirror', child_edge_id = NULL, "
+            "updated_at = ? WHERE id = ?",
             (clone_root, timestamp, placement_id),
         )
-        _remap_detached_subtree(db, placement_id, edge_map, timestamp)
-    elif row["kind"] == "edge" and row["child_edge_id"]:
-        edge_id = row["child_edge_id"]
-        db.execute(
-            "UPDATE child_edges SET child_node_id = ?, updated_at = ? WHERE id = ?",
-            (clone_root, timestamp, edge_id),
-        )
-        occurrences = db.execute(
-            "SELECT id FROM placements WHERE child_edge_id = ?", (edge_id,)
-        ).fetchall()
-        for occurrence in occurrences:
-            db.execute(
-                "UPDATE placements SET node_id = ?, updated_at = ? WHERE id = ?",
-                (clone_root, timestamp, occurrence["id"]),
-            )
-            _remap_detached_subtree(db, occurrence["id"], edge_map, timestamp)
+        _remap_detached_subtree(db, placement_id, node_map, edge_map, timestamp)
     else:
         raise HTTPException(400, "Cannot detach this placement")
     cleanup_unreachable(db)
+    if changed_nodes is not None:
+        changed_nodes.update(node_map.values())
     return placement_id
 
 
@@ -921,6 +966,10 @@ def _chunks(values: list[str], size: int = 500) -> Iterable[list[str]]:
 
 
 def cleanup_unreachable(db: sqlite3.Connection) -> None:
+    db.execute(
+        "DELETE FROM child_edges WHERE id NOT IN "
+        "(SELECT child_edge_id FROM placements WHERE child_edge_id IS NOT NULL)"
+    )
     db.execute(
         "DELETE FROM child_edges WHERE parent_node_id NOT IN "
         "(SELECT DISTINCT node_id FROM placements WHERE node_id IS NOT NULL)"
@@ -972,11 +1021,10 @@ def delete_placement(
             db.execute(f"DELETE FROM nodes WHERE id IN ({placeholders})", params)
         cleanup_unreachable(db)
         return
-    if row["kind"] == "edge" and row["child_edge_id"]:
-        db.execute("DELETE FROM child_edges WHERE id = ?", (row["child_edge_id"],))
-        cleanup_unreachable(db)
-        return
-    db.execute("DELETE FROM placements WHERE id = ?", (placement_id,))
+    removed = {placement_id} | placement_descendants(db, placement_id)
+    for chunk in _chunks(list(removed)):
+        placeholders = ",".join("?" * len(chunk))
+        db.execute(f"DELETE FROM placements WHERE id IN ({placeholders})", tuple(chunk))
     cleanup_unreachable(db)
 
 
@@ -1113,8 +1161,8 @@ def validate_graph(db: sqlite3.Connection) -> None:
         for child in child_edges_by_placement.get(placement["id"], []):
             if child["kind"] == "edge":
                 actual.setdefault(child["child_edge_id"], []).append(child)
-        if set(actual) != expected:
-            raise RuntimeError("Placement does not materialize the logical child edges")
+        if not set(actual) <= expected:
+            raise RuntimeError("Placement materializes a non-child logical edge")
         for edge_id, children in actual.items():
             if len(children) != 1:
                 raise RuntimeError("Logical child edge is materialized more than once")

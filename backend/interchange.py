@@ -6,17 +6,21 @@ OPML is the full-fidelity interchange format.  Native LoomTree exports keep
 LoomTree metadata in underscore attributes on standard OPML ``outline``
 elements.  For a lossless round trip each visible placement is emitted,
 including all materialized child occurrences, so shared node IDs, child edges,
-placement IDs, ranks, collapse state, notes, rich-text marks, completion and
-board mode are restored exactly.  Foreign OPML documents only need standard
-nested ``outline`` elements; missing LoomTree metadata produces fresh IDs and
+placement IDs, ranks, collapse state, notes, rich-text marks, completion,
+board mode and resolved backlink rows are restored exactly.  Foreign OPML
+documents only need standard nested ``outline`` elements; missing LoomTree metadata produces fresh IDs and
 plain text fields.  Standard Workflowy-style ``_note``, ``_complete`` and
 ``_collapse`` attributes are also accepted on foreign outlines.
 
 Plain text is an indented hierarchy of node text only.  Two spaces represent
 one exported level; import accepts spaces or tabs and normalizes indentation,
-line endings, blank lines and trailing whitespace.  Unsupported node metadata
-(notes, marks, completion, board mode, mirrors and collapse state) normalizes
-to defaults and every imported occurrence becomes an independent list node.
+line endings, and trailing whitespace on non-blank content.  Every source line
+is a node, including blank or indentation-only lines, which represent empty
+nodes at that indentation, so empty structural nodes and top-level empty nodes
+survive a round trip.  A single trailing newline terminates the final line.
+Unsupported node metadata (notes, marks, completion, board mode, mirrors and
+collapse state) normalizes to defaults and every imported occurrence becomes
+an independent list node.
 
 Both importers parse and validate the complete document before opening a
 single SQLite transaction.  Imports are only accepted into a clean workspace,
@@ -34,7 +38,7 @@ from xml.etree import ElementTree
 
 from fastapi import HTTPException
 
-from backend.documents import DocumentError, parse_rich_text
+from backend.documents import DocumentError, parse_rich_text, validate_cursor
 
 # Native OPML metadata attributes.  They are ordinary XML attributes so any
 # standards-compliant OPML reader can ignore them.
@@ -50,6 +54,7 @@ LAYOUT_ATTR = "_loomtree_layout_mode"
 TEXT_MARKS_ATTR = "_loomtree_text_marks"
 NOTE_ATTR = "_loomtree_note"
 NOTE_MARKS_ATTR = "_loomtree_note_marks"
+BACKLINKS_ATTR = "_loomtree_backlinks"
 
 MARK_KINDS = {"bold", "italic", "underline", "link", "tag", "mention", "reference"}
 LAYOUT_MODES = {"list", "board"}
@@ -60,6 +65,7 @@ class ImportPlan:
     nodes: list[dict[str, Any]]
     edges: list[dict[str, Any]]
     placements: list[dict[str, Any]]
+    backlinks: dict[str, list[dict[str, Any]]] | None = None
 
 
 def _now() -> str:
@@ -165,18 +171,14 @@ def parse_plain(text: str, root_id: str = "home") -> ImportPlan:
         raise HTTPException(422, "Plain text is required")
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     items: list[tuple[int, str]] = []
-    for raw_line in normalized.split("\n"):
-        stripped = raw_line.rstrip(" \t")
-        if not stripped.strip(" \t"):
-            continue
+    for raw_line in normalized.splitlines():
         index = 0
         width = 0
-        while index < len(stripped) and stripped[index] in " \t":
-            width += 2 if stripped[index] == "\t" else 1
+        while index < len(raw_line) and raw_line[index] in " \t":
+            width += 2 if raw_line[index] == "\t" else 1
             index += 1
-        content = stripped[index:]
-        if content:
-            items.append((width, content))
+        content = raw_line[index:].rstrip(" \t")
+        items.append((width, content))
     if not items:
         return ImportPlan([], [], [])
 
@@ -282,6 +284,9 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
     placement_ids: set[str] = set()
     placement_ranks: set[tuple[str | None, str]] = set()
     node_conflicts: list[str] = []
+    backlink_values: dict[str, str | None] = {}
+    backlink_conflicts: list[str] = []
+    backlinks_by_source: dict[str, list[dict[str, Any]]] = {}
 
     # Iterative preorder traversal keeps 10k-deep OPML documents safe from
     # Python's recursion limit.  Each child inherits its parent's IDs.
@@ -357,6 +362,21 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
         else:
             nodes_by_id[node_id] = node
             node_order.append(node_id)
+
+        raw_backlinks = attrs.get(BACKLINKS_ATTR)
+        if node_id in backlink_values:
+            if backlink_values[node_id] != raw_backlinks:
+                backlink_conflicts.append(node_id)
+        else:
+            backlink_values[node_id] = raw_backlinks
+        if raw_backlinks is not None:
+            try:
+                parsed_backlinks = json.loads(raw_backlinks)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(422, "Invalid backlink metadata") from error
+            if not isinstance(parsed_backlinks, list):
+                raise HTTPException(422, "Invalid backlink metadata")
+            backlinks_by_source[node_id] = parsed_backlinks
 
         placement_id = attrs.get(PLACEMENT_ATTR)
         if placement_id is None:
@@ -451,11 +471,24 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
         [nodes_by_id[node_id] for node_id in node_order],
         edge_order,
         placements,
+        backlinks_by_source if backlinks_by_source else None,
     )
     _validate_plan(plan, root_id)
     if node_conflicts:
         raise HTTPException(422, f"Conflicting metadata for node {node_conflicts[0]}")
+    if backlink_conflicts:
+        raise HTTPException(
+            422, f"Conflicting backlink metadata for node {backlink_conflicts[0]}"
+        )
     return plan
+
+
+def _valid_rank(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(33 <= ord(char) <= 126 for char in value)
+    )
 
 
 def _validate_plan(plan: ImportPlan, root_id: str) -> None:
@@ -488,6 +521,8 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
         edge_id = edge["id"]
         if not isinstance(edge_id, str) or not edge_id or edge_id in edges:
             raise HTTPException(422, "Invalid or duplicate child edge ID")
+        if not _valid_rank(edge["rank"]):
+            raise HTTPException(422, "Invalid child edge rank")
         parent_id = edge["parentNodeId"]
         child_id = edge["childNodeId"]
         if parent_id not in nodes or child_id not in nodes:
@@ -534,7 +569,7 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
             raise HTTPException(422, "Placement references an unknown node")
         if placement["kind"] not in {"edge", "mirror"}:
             raise HTTPException(422, "Invalid placement kind")
-        if not isinstance(placement["rank"], str) or not placement["rank"].strip():
+        if not _valid_rank(placement["rank"]):
             raise HTTPException(422, "Invalid placement rank")
         rank_key = (placement["parentPlacementId"], placement["rank"])
         if rank_key in ranking_keys:
@@ -559,10 +594,79 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
                 if not edge_id or edge_id not in edges:
                     raise HTTPException(422, "Edge placement references an unknown child edge")
                 edge = edges[edge_id]
-                if parent["nodeId"] != edge["parentNodeId"] or placement["nodeId"] != edge["childNodeId"]:
+                if (
+                    parent["nodeId"] != edge["parentNodeId"]
+                    or placement["nodeId"] != edge["childNodeId"]
+                    or placement["rank"] != edge["rank"]
+                ):
                     raise HTTPException(422, "Child edge does not match its placement")
             elif placement["childEdgeId"] is not None:
                 raise HTTPException(422, "Mirror placement cannot reference a child edge")
+
+    edges_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for edge in plan.edges:
+        edges_by_parent.setdefault(edge["parentNodeId"], []).append(edge)
+    child_placements: dict[str, list[dict[str, Any]]] = {}
+    for placement in plan.placements:
+        parent_id = placement["parentPlacementId"]
+        if parent_id is not None:
+            child_placements.setdefault(parent_id, []).append(placement)
+    materialized_edges: set[str] = set()
+    for placement in plan.placements:
+        expected = {edge["id"] for edge in edges_by_parent.get(placement["nodeId"], [])}
+        actual: dict[str, list[dict[str, Any]]] = {}
+        for child in child_placements.get(placement["id"], []):
+            if child["kind"] == "edge":
+                actual.setdefault(child["childEdgeId"], []).append(child)
+        if not set(actual) <= expected:
+            raise HTTPException(422, "Placement materializes a non-child logical edge")
+        if any(len(children) != 1 for children in actual.values()):
+            raise HTTPException(422, "Logical child edge is materialized more than once")
+        materialized_edges.update(actual)
+    if materialized_edges != set(edges):
+        raise HTTPException(422, "Logical child edge is not materialized")
+
+    if plan.backlinks is not None:
+        seen_backlinks: set[tuple[str, str, int]] = set()
+        for source_id, entries in plan.backlinks.items():
+            if source_id not in nodes:
+                raise HTTPException(422, "Backlink references an unknown source node")
+            source_text = nodes[source_id]["text"]["text"]
+            for entry in entries:
+                if (
+                    not isinstance(entry, dict)
+                    or set(entry.keys())
+                    != {"target_node_id", "start_offset", "end_offset", "display_text"}
+                ):
+                    raise HTTPException(422, "Invalid backlink metadata")
+                target_id = entry["target_node_id"]
+                if not isinstance(target_id, str) or target_id not in nodes:
+                    raise HTTPException(422, "Backlink references an unknown target node")
+                start = entry["start_offset"]
+                end = entry["end_offset"]
+                if (
+                    not isinstance(start, int)
+                    or isinstance(start, bool)
+                    or not isinstance(end, int)
+                    or isinstance(end, bool)
+                    or start < 0
+                    or end <= start
+                ):
+                    raise HTTPException(422, "Invalid backlink range")
+                if not isinstance(entry["display_text"], str):
+                    raise HTTPException(422, "Invalid backlink display text")
+                try:
+                    validate_cursor(
+                        {"placementId": None, "start": start, "end": end},
+                        source_text,
+                        "backlink range",
+                    )
+                except DocumentError as error:
+                    raise HTTPException(422, str(error)) from error
+                key = (source_id, target_id, start)
+                if key in seen_backlinks:
+                    raise HTTPException(422, "Duplicate backlink")
+                seen_backlinks.add(key)
 
     # Reject placement parent cycles too, although nested OPML cannot create one.
     placement_adjacency: dict[str, list[str]] = {placement_id: [] for placement_id in placements}
@@ -621,10 +725,20 @@ def export_plain(data: dict[str, Any]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def export_opml(data: dict[str, Any]) -> str:
+def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = None) -> str:
     """Export native LoomTree OPML with all metadata in outline attributes."""
     children, nodes = _children_map(data)
     edges = {edge["id"]: edge for edge in data.get("edges", [])}
+    links_by_source: dict[str, list[dict[str, Any]]] = {}
+    for row in backlinks or []:
+        links_by_source.setdefault(row["source_node_id"], []).append(
+            {
+                "target_node_id": row["target_node_id"],
+                "start_offset": row["start_offset"],
+                "end_offset": row["end_offset"],
+                "display_text": row["display_text"],
+            }
+        )
     root_id = data["rootPlacementId"]
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -679,6 +793,12 @@ def export_opml(data: dict[str, Any]) -> str:
         note_marks = note.get("marks", [])
         if note_marks:
             attrs += _xml_attr(NOTE_MARKS_ATTR, json.dumps(note_marks, ensure_ascii=False, separators=(",", ":")))
+        source_backlinks = links_by_source.get(node["id"])
+        if source_backlinks:
+            attrs += _xml_attr(
+                BACKLINKS_ATTR,
+                json.dumps(source_backlinks, ensure_ascii=False, separators=(",", ":")),
+            )
 
         kids = children.get(placement_id, [])
         if kids:
@@ -766,9 +886,28 @@ def _execute_import(
         )
         db.execute("DELETE FROM backlinks")
         for node in plan.nodes:
-            text = node["text"]["text"]
-            if "[[" in text or any(mark.get("kind") == "reference" for mark in node["text"]["marks"]):
-                rebuild_backlinks(db, node["id"])
+            node_id = node["id"]
+            if plan.backlinks is not None and node_id in plan.backlinks:
+                db.executemany(
+                    "INSERT INTO backlinks(source_node_id, target_node_id, start_offset, "
+                    "end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (
+                            node_id,
+                            entry["target_node_id"],
+                            entry["start_offset"],
+                            entry["end_offset"],
+                            entry["display_text"],
+                        )
+                        for entry in plan.backlinks[node_id]
+                    ],
+                )
+            else:
+                text = node["text"]["text"]
+                if "[[" in text or any(
+                    mark.get("kind") == "reference" for mark in node["text"]["marks"]
+                ):
+                    rebuild_backlinks(db, node_id)
 
         after_snapshot = snapshot(db)
         # Keep forward placements parent-first so history restore inserts a

@@ -539,7 +539,7 @@ def test_delete_location_and_all_mirrors_keep_shared_graph_consistent(monkeypatc
         assert client.get("/api/workspace").json() == before
 
 
-def test_delete_location_of_logical_edge_removes_it_from_every_occurrence(monkeypatch, tmp_path):
+def test_delete_location_of_logical_edge_is_occurrence_local_and_removes_last_edge(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:
         assert client.post("/api/test/reset").is_success
         ids = seed(client, [{
@@ -549,19 +549,33 @@ def test_delete_location_of_logical_edge_removes_it_from_every_occurrence(monkey
         }])
         a_pid = ids["placementIds"]["a"]
         b_pid = ids["placementIds"]["b"]
+        b_node = ids["nodeIds"]["b"]
+        c_node = ids["nodeIds"]["c"]
         a_node = ids["nodeIds"]["a"]
         mirror = command(client, {
             "op": "createMirror", "nodeId": a_node,
             "parentPlacementId": ROOT_ID, "rank": "z",
         })["snapshot"]
         mirror_a_pid = next(p["id"] for p in placements_for_node(mirror, a_node) if p["id"] != a_pid)
-        assert len(children_of(mirror, mirror_a_pid)) == 1
+        mirror_b_pid = children_of(mirror, mirror_a_pid)[0]["id"]
+        assert mirror_b_pid != b_pid
         deleted = command(client, {"op": "deletePlacement", "placementId": b_pid})["snapshot"]
         assert len(children_of(deleted, a_pid)) == 0
-        assert len(children_of(deleted, mirror_a_pid)) == 0
+        remaining_mirror_children = children_of(deleted, mirror_a_pid)
+        assert len(remaining_mirror_children) == 1
+        assert remaining_mirror_children[0]["id"] == mirror_b_pid
+        assert remaining_mirror_children[0]["nodeId"] == b_node
+        assert any(e["parentNodeId"] == a_node and e["childNodeId"] == b_node for e in deleted["edges"])
         remaining = {n["id"] for n in deleted["nodes"]}
-        assert ids["nodeIds"]["b"] not in remaining
-        assert ids["nodeIds"]["c"] not in remaining
+        assert {b_node, c_node, a_node} <= remaining
+        validate_graph(workspace_db(tmp_path))
+
+        removed_last = command(client, {"op": "deletePlacement", "placementId": mirror_b_pid})["snapshot"]
+        assert len(children_of(removed_last, mirror_a_pid)) == 0
+        assert not any(e["parentNodeId"] == a_node and e["childNodeId"] == b_node for e in removed_last["edges"])
+        remaining = {n["id"] for n in removed_last["nodes"]}
+        assert b_node not in remaining
+        assert c_node not in remaining
         assert a_node in remaining
         validate_graph(workspace_db(tmp_path))
 
@@ -918,7 +932,7 @@ def test_clean_database_migration_is_idempotent_and_protects_root(tmp_path):
     second.close()
 
 
-def test_detach_edge_placement_keeps_logical_invariants_when_node_is_linked_elsewhere(monkeypatch, tmp_path):
+def test_detach_edge_placement_replaces_only_clicked_occurrence_with_clone(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:
         assert client.post("/api/test/reset").is_success
         ids = seed(client, [{
@@ -930,6 +944,7 @@ def test_detach_edge_placement_keeps_logical_invariants_when_node_is_linked_else
         child_pid = ids["placementIds"]["child"]
         child_node = ids["nodeIds"]["child"]
         grand_pid = ids["placementIds"]["grand"]
+        grand_node = ids["nodeIds"]["grand"]
         mirror = command(client, {
             "op": "createMirror", "nodeId": child_node,
             "parentPlacementId": ROOT_ID, "rank": "z",
@@ -938,11 +953,13 @@ def test_detach_edge_placement_keeps_logical_invariants_when_node_is_linked_else
             p["id"] for p in placements_for_node(mirror, child_node) if p["id"] != child_pid
         )
         detached = command(client, {"op": "detachMirror", "placementId": child_pid})["snapshot"]
-        assert placement(detached, child_pid)["kind"] == "edge"
-        assert placement(detached, child_pid)["nodeId"] != child_node
-        assert placement(detached, child_pid)["parentPlacementId"] == parent_pid
+        clicked = placement(detached, child_pid)
+        assert clicked["kind"] == "mirror"
+        assert clicked["childEdgeId"] is None
+        assert clicked["nodeId"] != child_node
+        assert clicked["parentPlacementId"] == parent_pid
         assert placement(detached, grand_pid)["parentPlacementId"] == child_pid
         assert placement(detached, mirror_child_pid)["nodeId"] == child_node
-        assert children_of(detached, mirror_child_pid)[0]["nodeId"] == ids["nodeIds"]["grand"]
-        assert children_of(detached, child_pid)[0]["nodeId"] != ids["nodeIds"]["grand"]
+        assert children_of(detached, mirror_child_pid)[0]["nodeId"] == grand_node
+        assert children_of(detached, child_pid)[0]["nodeId"] != grand_node
         validate_graph(workspace_db(tmp_path))

@@ -14,12 +14,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
+from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
 from backend.documents import (
     DocumentError,
-    backlink_entries,
     parse_rich_text,
     serialize_rich_text,
     split_rich_text,
+    utf16_length,
     validate_cursor,
 )
 from backend.graph import (
@@ -91,37 +92,6 @@ def load_node_document(db: sqlite3.Connection, node_id: str, column: str) -> dic
         return parse_rich_text(json.loads(row[column]))
     except (DocumentError, TypeError, ValueError) as error:
         raise HTTPException(400, "Stored document is invalid") from error
-
-
-def rebuild_backlinks(db: sqlite3.Connection, source_node_id: str) -> None:
-    db.execute("DELETE FROM backlinks WHERE source_node_id = ?", (source_node_id,))
-    source = db.execute("SELECT text_json FROM nodes WHERE id = ?", (source_node_id,)).fetchone()
-    if not source:
-        return
-    try:
-        document = parse_rich_text(json.loads(source["text_json"]))
-    except (DocumentError, TypeError, ValueError):
-        return
-    existing: set[str] = set()
-    titles: dict[str, str] = {}
-    for row in db.execute("SELECT id, text_json FROM nodes ORDER BY rowid").fetchall():
-        existing.add(row["id"])
-        try:
-            title = json.loads(row["text_json"]).get("text")
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if isinstance(title, str):
-            titles.setdefault(title.casefold(), row["id"])
-    entries = backlink_entries(
-        document,
-        target_exists=existing.__contains__,
-        resolve_title=lambda title: titles.get(title.casefold()),
-    )
-    for entry in entries:
-        db.execute(
-            "INSERT OR REPLACE INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
-            (source_node_id, entry["target_node_id"], entry["start_offset"], entry["end_offset"], entry["display_text"]),
-        )
 
 
 def history_payload(db: sqlite3.Connection, workspace: dict[str, Any]) -> str:
@@ -243,9 +213,12 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
                 validate_cursor(before_cursor, document["text"], "beforeCursor")
             if raw_cursor is not None:
                 validate_cursor(after_cursor, document["text"], "cursor")
-            left_document, right_document = split_rich_text(document, command.get("offset"))
+            offset = command.get("offset")
+            left_document, right_document = split_rich_text(document, offset)
         except (DocumentError, TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
+        if raw_before_cursor is None:
+            before_cursor = {"placementId": command["placementId"], "start": offset, "end": offset}
         store_text_document(db, row["node_id"], left_document)
         child_id = ensure_node(db, command.get("newNodeId"), text=right_document["text"])
         store_text_document(db, child_id, right_document)
@@ -274,6 +247,7 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
             placement_id=command.get("newPlacementId"),
             collapsed=bool(command.get("collapsed", False)),
         )
+        rebuild_backlinks(db, node_id)
     elif op == "editText":
         node_id = command.get("nodeId")
         old_document = load_node_document(db, node_id, "text_json")
@@ -285,6 +259,9 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
                 validate_cursor(after_cursor, new_document["text"], "cursor")
         except DocumentError as error:
             raise HTTPException(400, str(error)) from error
+        if raw_before_cursor is None:
+            old_length = utf16_length(old_document["text"])
+            before_cursor = {"placementId": placement_id, "start": old_length, "end": old_length}
         store_text_document(db, node_id, new_document)
         rebuild_backlinks(db, node_id)
     elif op == "editNote":
@@ -298,6 +275,9 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
                 validate_cursor(after_cursor, new_note["text"], "cursor")
         except DocumentError as error:
             raise HTTPException(400, str(error)) from error
+        if raw_before_cursor is None:
+            old_length = utf16_length(old_note["text"])
+            before_cursor = {"placementId": placement_id, "start": old_length, "end": old_length}
         payload = serialize_rich_text(new_note)
         db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
     elif op == "toggleCompleted":
@@ -317,11 +297,12 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
             command["rank"],
         )
     elif op == "detachMirror":
-        existing_nodes = {row["id"] for row in db.execute("SELECT id FROM nodes").fetchall()}
-        placement_id = detach_placement(db, command["placementId"])
-        for row in db.execute("SELECT id FROM nodes").fetchall():
-            if row["id"] not in existing_nodes:
-                rebuild_backlinks(db, row["id"])
+        changed_nodes: set[str] = set()
+        placement_id = detach_placement(
+            db, command["placementId"], changed_nodes=changed_nodes
+        )
+        for node_id in changed_nodes:
+            rebuild_backlinks(db, node_id)
     elif op == "rebuildBacklinks":
         rebuild_backlinks(db, command["nodeId"])
     elif op == "setCollapsed":
@@ -462,7 +443,14 @@ def export_opml() -> str:
 
     with transaction() as db:
         data = snapshot(db)
-    return interchange.export_opml(data)
+        links = [
+            dict(row)
+            for row in db.execute(
+                "SELECT source_node_id, target_node_id, start_offset, end_offset, display_text "
+                "FROM backlinks ORDER BY source_node_id, target_node_id, start_offset"
+            ).fetchall()
+        ]
+    return interchange.export_opml(data, links)
 
 
 @app.post("/api/commands")
@@ -520,4 +508,6 @@ if TESTING:
     @app.post("/api/test/seed")
     def seed(request: SeedRequest) -> dict[str, dict[str, str]]:
         with transaction() as db:
-            return seed_tree(db, request.nodes)
+            result = seed_tree(db, request.nodes)
+            rebuild_backlinks_many(db, result["nodeIds"].values())
+            return result

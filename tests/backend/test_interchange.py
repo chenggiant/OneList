@@ -166,7 +166,7 @@ def test_plain_export_and_import_normalize_hierarchy_and_history(monkeypatch, tm
         assert "\\n" not in plain.text
 
         assert client.post("/api/test/reset").is_success
-        normalized = "\ufeffRoot & <x>  \r\n\t Child  \r\n\r\n\t\t Grand  \r\n\t Sibling\r\nOther\r\n"
+        normalized = "\ufeffRoot & <x>  \r\n\t Child  \r\n\t\t Grand  \r\n\t Sibling\r\nOther\r\n"
         imported = client.post("/api/import/plain", json={"text": normalized})
         assert imported.status_code == 200, imported.text
         exported = client.get("/api/export/plain").text
