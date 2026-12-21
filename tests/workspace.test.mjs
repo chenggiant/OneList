@@ -113,8 +113,10 @@ test('children order by rank and rankBetween inserts between neighbors', () => {
   const w = workspace()
   w.placements.push(makePlacement('p-c', 'root', 'n-a', 'c'))
   assert.deepEqual(children(w, 'root').map(p => p.id), ['p-a', 'p-b', 'p-c'])
-  w.placements.find(p => p.id === 'p-b').rank = '0'
-  assert.deepEqual(children(w, 'root').map(p => p.id), ['p-b', 'p-a', 'p-c'])
+  const reordered = workspace()
+  reordered.placements.push(makePlacement('p-c', 'root', 'n-a', 'c'))
+  reordered.placements.find(p => p.id === 'p-b').rank = '0'
+  assert.deepEqual(children(reordered, 'root').map(p => p.id), ['p-b', 'p-a', 'p-c'])
   const middle = rankBetween('a', 'b')
   assert.ok('a'.localeCompare(middle) < 0)
   assert.ok(middle.localeCompare('b') < 0)
@@ -133,8 +135,13 @@ test('search retains ancestor paths, matches mirrors, and traverses collapsed pl
   assert.deepEqual([...hits].sort(), ['p-hit', 'p-mirror', 'p-other'])
   assert.deepEqual(rows.map(row => row.placement.id), ['p-group', 'p-hit', 'p-mirror', 'p-other'])
   assert.deepEqual(rows.map(row => row.depth), [0, 1, 0, 0])
-  assert.deepEqual(parseQuery('Alpha #idea @sam is:completed -draft'), {
-    text: ['alpha'], tags: ['idea'], mentions: ['sam'], completed: true, excluded: ['draft'],
-  })
-  assert.deepEqual(highlight('Alpha beta', 'alpha'), [{ text: 'Alpha', hit: true }, { text: ' beta', hit: false }])
+  const query = parseQuery('Alpha #idea @sam is:completed -draft')
+  assert.deepEqual(query.text, ['alpha'])
+  assert.deepEqual(query.tags, ['idea'])
+  assert.deepEqual(query.mentions, ['sam'])
+  assert.deepEqual(query.completion, ['completed'])
+  assert.deepEqual(query.excluded, ['draft'])
+  assert.deepEqual(highlight('Alpha beta', 'alpha').map(({ text, hit }) => ({ text, hit })), [
+    { text: 'Alpha', hit: true }, { text: ' beta', hit: false },
+  ])
 })
