@@ -88,6 +88,12 @@ def test_search_api_prunes_collapsed_ancestors_and_matches_notes_exclusions_and_
         explicit_hidden = client.get("/api/search", params={"q": "#p1 is:completed", "showCompleted": "false"}).json()
         assert placement_ids["done"] in explicit_hidden["hits"]
 
+        alias_complete = client.get("/api/search", params={"q": "is:complete", "showCompleted": "false"}).json()
+        assert alias_complete["hits"] == [placement_ids["done"]]
+
+        union_or = client.get("/api/search", params={"q": "#other OR @alice"}).json()
+        assert union_or["hits"] == [placement_ids["alpha"], placement_ids["sibling"]]
+
 
 def test_search_api_orders_binary_ranks_and_keeps_both_mirror_placements(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:

@@ -7,6 +7,7 @@ import {
   parseQuery,
   searchRows,
   suggestionsFor,
+  toggleQueryToken,
   trailingToken,
   removeQueryToken,
   replaceTokenAtCaret,
@@ -236,4 +237,35 @@ test('benchmark projection over 10,000 nodes with 1,000 matches stays within bud
   const p95 = timings[Math.floor(timings.length * 0.95)]
   console.log(`search projection 10k+1k p95: ${p95.toFixed(2)}ms`)
   assert.ok(p95 < 750, `search projection p95 ${p95.toFixed(2)}ms exceeded 750ms budget`)
+})
+
+test('OR union, is:complete alias, frequency-ordered suggestions, and toggleQueryToken match Workflowy', () => {
+  const nodes = [
+    makeNode('a', 'Alpha #p1 @alice', 'note #note-tag'),
+    makeNode('b', 'Beta #p1', '', '2026-12-21T00:00:00Z'),
+    makeNode('c', 'Gamma #p2 @bob'),
+    makeNode('d', 'Card #p1'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('pa', 'home', 'a', 'a'),
+    makePlacement('pb', 'home', 'b', 'b'),
+    makePlacement('pc', 'home', 'c', 'c'),
+    makePlacement('pd', 'home', 'd', 'd'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+
+  assert.deepEqual([...searchRows(workspace, 'home', '#p1 OR #p2').hits], ['pa', 'pb', 'pc', 'pd'])
+  assert.deepEqual([...searchRows(workspace, 'home', '@alice OR @bob').hits], ['pa', 'pc'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'is:complete').hits], ['pb'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-is:complete').hits], ['pa', 'pc', 'pd'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-#p1').hits], ['pc'])
+  assert.deepEqual(suggestionsFor(workspace, 'tag', ''), ['#p1', '#note-tag', '#p2'])
+  assert.deepEqual(suggestionsFor(workspace, 'mention', ''), ['@alice', '@bob'])
+
+  assert.equal(toggleQueryToken('', '#p1'), '#p1 ')
+  assert.equal(toggleQueryToken('#p1 ', '@alice'), '#p1 @alice ')
+  assert.equal(toggleQueryToken('#p1 @alice ', '#p1'), '@alice ')
+  assert.equal(toggleQueryToken('#P1 @alice ', '#p1'), '@alice ')
+  assert.equal(toggleQueryToken('@alice ', '@alice'), '')
 })
