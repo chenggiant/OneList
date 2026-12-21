@@ -25,6 +25,7 @@ export type NodeRowChrome = {
 export type RowSuggestions = {
   items: string[]
   activeIndex: number
+  rect?: { left: number; bottom: number }
   onPick: (placementId: PlacementId, item: string) => void
   onHover: (placementId: PlacementId, index: number) => void
 }
@@ -56,6 +57,7 @@ type Props = {
   onRowFocus: (placementId: PlacementId) => void
   onRowBlur: (placementId: PlacementId) => void
   onFilterToken: (token: string) => void
+  onToggleTag: (token: string) => void
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNavigate: (nodeId: NodeId) => void
@@ -100,6 +102,7 @@ function sameSuggestions(a: RowSuggestions | undefined, b: RowSuggestions | unde
   if (a === b) return true
   if (!a || !b) return false
   if (a.activeIndex !== b.activeIndex || a.onPick !== b.onPick || a.onHover !== b.onHover) return false
+  if (a.rect?.left !== b.rect?.left || a.rect?.bottom !== b.rect?.bottom) return false
   if (a.items === b.items) return true
   if (a.items.length !== b.items.length) return false
   for (let index = 0; index < a.items.length; index++) {
@@ -154,6 +157,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onRowFocus === next.onRowFocus
     && prev.onRowBlur === next.onRowBlur
     && prev.onFilterToken === next.onFilterToken
+    && prev.onToggleTag === next.onToggleTag
     && prev.onNoteChange === next.onNoteChange
     && prev.onNoteExit === next.onNoteExit
     && prev.onNavigate === next.onNavigate
@@ -187,13 +191,14 @@ export const NodeRow = memo(function NodeRow({
   onRowFocus,
   onRowBlur,
   onFilterToken,
+  onToggleTag,
   onNoteChange,
   onNoteExit,
   onNavigate,
   onDragStart,
 }: Props) {
   const { placement, node } = row
-  const hasPreview = displayDoc.marks.length > 0
+  const hasPreview = displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0)
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
@@ -298,20 +303,31 @@ export const NodeRow = memo(function NodeRow({
               onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
               onBlur={() => onTextBlur(placement.id)}
             />
-            {hasPreview && <RichPreview doc={displayDoc} nodes={nodes} onNavigate={onNavigate} />}
+            {hasPreview && (
+              <RichPreview
+                doc={displayDoc}
+                nodes={nodes}
+                searchQuery={searchHit ? searchQuery : undefined}
+                onNavigate={onNavigate}
+                onToggleTag={onToggleTag}
+              />
+            )}
           </div>
           {noteVisible && (
             <NoteEditor
               placementId={placement.id}
               text={node.note.text}
+              searchQuery={searchHit ? searchQuery : undefined}
               onChange={(value, after) => onNoteChange(placement.id, node, value, after)}
               onExit={reason => onNoteExit(placement.id, node, reason)}
+              onToggleTag={onToggleTag}
             />
           )}
           {searchHit && <SearchPreview node={node} query={searchQuery} onFilter={onFilterToken} />}
           {suggestions && <EditorSuggestions
             items={suggestions.items}
             activeIndex={suggestions.activeIndex}
+            rect={suggestions.rect}
             onPick={item => suggestions.onPick(placement.id, item)}
             onHover={index => suggestions.onHover(placement.id, index)}
           />}

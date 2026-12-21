@@ -609,21 +609,72 @@ button.expand:hover {
   text-decoration: line-through;
 }
 
-/* Tags & Mentions (Workflowy understated inline style) */
+/* Tags & Mentions (Workflowy inline style: non-underlined sigil, underlined name) */
 .tag,
 .mention {
   color: var(--wf-text-tertiary);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  word-break: normal;
   padding: 0 1px;
   margin: 0 -1px;
   border-radius: 3px;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.tag b,
+.mention b {
+  font-weight: inherit;
+}
+
+.tag i,
+.mention i {
+  font-style: inherit;
+}
+
+.tag u,
+.mention u {
+  text-decoration: none;
+}
+
+.tag .tag-sigil,
+.mention .tag-sigil {
+  text-decoration: none;
+}
+
+.tag .tag-text,
+.mention .tag-text {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .tag:hover,
 .mention:hover {
   background: var(--wf-gray-300);
   color: var(--wf-text-secondary);
+}
+
+.tag.tag-match,
+.mention.tag-match,
+.wf-inline-match {
+  background: var(--wf-bg-found);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.tag.tag-match:hover,
+.mention.tag-match:hover {
+  background: #f5f57a;
+}
+
+.done .tag,
+.done .mention {
+  text-decoration: line-through;
+}
+
+.done .tag .tag-text,
+.done .mention .tag-text {
+  text-decoration: underline line-through;
 }
 
 /* Bottom '+' Add Child Button */

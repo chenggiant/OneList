@@ -83,9 +83,14 @@ export function SearchControls({
     setCaret(element.selectionStart ?? element.value.length)
   }
 
+  const hasValue = value.trim().length > 0
+  const filterTokens = query.tokens
+    .map((token, index) => ({ token, index }))
+    .filter(({ token }) => token.kind !== 'or')
+
   return (
     <div className="search-controls" data-testid="search-controls">
-      <div className="search-field">
+      <div className={'search-field' + (hasValue ? ' active' : '')}>
         <Icon name="search" size={14} />
         <input
           ref={input}
@@ -103,20 +108,39 @@ export function SearchControls({
           onClick={(event) => syncCaret(event.currentTarget)}
           onFocus={(event) => syncCaret(event.currentTarget)}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229 || !open) return
-            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-              event.preventDefault()
-              const step = event.key === 'ArrowDown' ? 1 : -1
-              setActiveIndex((active + step + suggestions.length) % suggestions.length)
-            } else if (event.key === 'Enter' || event.key === 'Tab') {
-              event.preventDefault()
-              choose(suggestions[active])
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return
+            if (open) {
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault()
+                const step = event.key === 'ArrowDown' ? 1 : -1
+                setActiveIndex((active + step + suggestions.length) % suggestions.length)
+              } else if (event.key === 'Enter' || event.key === 'Tab') {
+                event.preventDefault()
+                choose(suggestions[active])
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                setDismissedValue(value)
+              }
             } else if (event.key === 'Escape') {
               event.preventDefault()
-              setDismissedValue(value)
+              if (value) update('')
+              event.currentTarget.blur()
             }
           }}
         />
+        {value.length > 0 && (
+          <button
+            type="button"
+            className="search-clear"
+            data-testid="search-clear"
+            aria-label="Clear search"
+            title="Clear search"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => update('')}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
       </div>
       <button
         type="button"
@@ -149,9 +173,9 @@ export function SearchControls({
           ))}
         </div>
       )}
-      {query.tokens.length > 0 && (
+      {filterTokens.length > 0 && (
         <div className="search-filters" data-testid="search-filters" aria-label="Active search filters">
-          {query.tokens.map((token, index) => (
+          {filterTokens.map(({ token, index }) => (
             <button
               type="button"
               className={'filter-pill query-pill ' + token.kind}
@@ -253,14 +277,28 @@ export function SearchPreview({ node, query, onFilter }: SearchPreviewProps) {
 type EditorSuggestionsProps = {
   items: string[]
   activeIndex: number
+  rect?: { left: number; bottom: number }
   onPick: (item: string) => void
   onHover: (index: number) => void
 }
 
-export function EditorSuggestions({ items, activeIndex, onPick, onHover }: EditorSuggestionsProps) {
+export function EditorSuggestions({ items, activeIndex, rect, onPick, onHover }: EditorSuggestionsProps) {
   if (!items.length) return null
+  const style = rect
+    ? {
+        position: 'fixed' as const,
+        left: `${Math.max(12, Math.min(rect.left, window.innerWidth - 200))}px`,
+        top: `${Math.min(rect.bottom + 6, window.innerHeight - 160)}px`,
+      }
+    : undefined
   return (
-    <div className="editor-suggestions" role="listbox" aria-label="Tag and mention suggestions" data-testid="editor-suggestions">
+    <div
+      className="editor-suggestions"
+      style={style}
+      role="listbox"
+      aria-label="Tag and mention suggestions"
+      data-testid="editor-suggestions"
+    >
       {items.map((item, index) => (
         <button
           type="button"

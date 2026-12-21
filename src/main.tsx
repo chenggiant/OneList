@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset } from './caret'
+import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import { type Command, type CommandResult, type Cursor, type Node, type NodeId, type Placement, type PlacementId, type RichText, type Workspace } from './domain'
 import { children, loadShowCompleted, path, saveShowCompleted, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
-import { parseQuery, searchRows, suggestionsFor, trailingToken } from './search'
+import { parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken } from './search'
 import { CrumbChevron, ExpandTriangle, Icon } from './icons'
 import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
 import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
@@ -24,6 +24,16 @@ import './board.css'
 import './editor/editor.css'
 
 const getRoute = () => (location.hash.slice(2) || 'root-placement') as PlacementId
+const getInitialQuery = () => new URLSearchParams(location.search).get('q') ?? ''
+
+function syncUrlQuery(next: string) {
+  const url = new URL(location.href)
+  if (next) url.searchParams.set('q', next)
+  else url.searchParams.delete('q')
+  const updated = url.pathname + url.search + url.hash
+  const currentHref = location.pathname + location.search + location.hash
+  if (updated !== currentHref) history.replaceState(null, '', updated)
+}
 
 type PendingField = { version: number; doc: RichText }
 type PendingNode = { text?: PendingField; note?: PendingField }
@@ -34,7 +44,14 @@ type PickerState = Omit<LinkQueryState, 'placementId' | 'nodeId'> & {
   nodeId: NodeId
   active: number
 }
-type EditorSuggestion = { placementId: PlacementId; start: number; end: number; items: string[]; index: number }
+type EditorSuggestion = {
+  placementId: PlacementId
+  start: number
+  end: number
+  items: string[]
+  index: number
+  rect?: { left: number; bottom: number }
+}
 type QueueMeta = {
   upTo?: number
   restore?: boolean
@@ -80,6 +97,7 @@ type RowHandlers = {
   onRowFocus: (placementId: PlacementId) => void
   onRowBlur: (placementId: PlacementId) => void
   onFilterToken: (token: string) => void
+  onToggleTag: (token: string) => void
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNavigate: (nodeId: NodeId) => void
@@ -105,6 +123,7 @@ type AppActions = {
   rowFocus: (placementId: PlacementId) => void
   rowBlur: (placementId: PlacementId) => void
   filterToken: (token: string) => void
+  toggleTag: (token: string) => void
   noteChange: RowHandlers['onNoteChange']
   noteExit: (placementId: PlacementId, node: Node) => void
   navigate: (nodeId: NodeId) => void
@@ -264,7 +283,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null)
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState<string>(() => getInitialQuery())
   const [editingPlacementId, setEditingPlacementId] = useState<PlacementId | null>(null)
   const [showCompleted, setShowCompleted] = useState<boolean>(() => loadShowCompleted())
   const [picker, setPicker] = useState<PickerState | null>(null)
@@ -298,6 +317,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onRowFocus: placementId => actionsRef.current!.rowFocus(placementId),
     onRowBlur: placementId => actionsRef.current!.rowBlur(placementId),
     onFilterToken: token => actionsRef.current!.filterToken(token),
+    onToggleTag: token => actionsRef.current!.toggleTag(token),
     onNoteChange: (placementId, node, value, after) => actionsRef.current!.noteChange(placementId, node, value, after),
     onNoteExit: (placementId, node) => actionsRef.current!.noteExit(placementId, node),
     onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
@@ -337,7 +357,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     [effectiveWorkspace, root, query, showCompleted, editingPlacementId],
   )
   const displayRows = filtered ? filtered.rows : baseRows
-  const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board' && !query.trim())
+  const filteredIncludedIds = useMemo(
+    () => (filtered ? new Set(filtered.rows.map(row => row.placement.id)) : undefined),
+    [filtered],
+  )
+  const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board')
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
   const activePickerIndex = picker && pickerCandidates.length ? Math.min(picker.active, pickerCandidates.length - 1) : 0
   const boardView = useMemo<BoardRowView>(() => ({
@@ -568,20 +592,32 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [workspace, pending, pendingFocus, openNotes, rootId, query, showCompleted, displayRows, editingPlacementId])
 
   useEffect(() => {
-    const sync = () => {
+    const syncHash = () => {
       typing.current.boundary()
       setRootId(getRoute())
       setPicker(null)
       setEditorSuggestions(null)
       setMirrorMenuFor(null)
     }
-    window.addEventListener('hashchange', sync)
-    window.addEventListener('popstate', sync)
+    const syncPop = () => {
+      syncHash()
+      setQuery(getInitialQuery())
+    }
+    window.addEventListener('hashchange', syncHash)
+    window.addEventListener('popstate', syncPop)
     return () => {
-      window.removeEventListener('hashchange', sync)
-      window.removeEventListener('popstate', sync)
+      window.removeEventListener('hashchange', syncHash)
+      window.removeEventListener('popstate', syncPop)
     }
   }, [])
+
+  function updateQuery(next: string | ((previous: string) => string)) {
+    setQuery(previous => {
+      const resolved = typeof next === 'function' ? next(previous) : next
+      syncUrlQuery(resolved)
+      return resolved
+    })
+  }
 
   useEffect(() => {
     if (!mirrorMenuFor) return
@@ -637,7 +673,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const latest = current.current
     const target = effectiveNodeById(nodeId)
     const offset = target?.text.text.length ?? 0
-    if (query.trim()) setQuery('')
+    if (query.trim()) updateQuery('')
     if (target?.completedAt && !showCompleted) {
       setShowCompleted(true)
       saveShowCompleted(true)
@@ -670,7 +706,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setMirrorPicker(null)
     setConfirmDelete(null)
     setOpenNotes(new Set())
-    setQuery('')
+    updateQuery('')
     setEditingPlacementId(null)
     setRootId(imported.rootPlacementId)
     setError('')
@@ -846,13 +882,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
       return
     }
+    const rect = selectionRect()
+    const anchor = rect ? { left: rect.left, bottom: rect.bottom } : undefined
     setEditorSuggestions(previous => {
       if (previous
         && previous.placementId === placementId
         && previous.start === token.start
         && previous.end === token.end
-        && previous.items.join('\0') === items.join('\0')) return previous
-      return { placementId, start: token.start, end: token.end, items, index: 0 }
+        && previous.items.join('\0') === items.join('\0')) {
+        return anchor ? { ...previous, rect: anchor } : previous
+      }
+      return { placementId, start: token.start, end: token.end, items, index: 0, rect: anchor }
     })
   }
 
@@ -890,7 +930,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   function addFilterToken(token: string) {
-    setQuery(previous => {
+    updateQuery(previous => {
       const trimmed = previous.trim()
       if (!trimmed) return token
       const tokens = trimmed.split(/\s+/)
@@ -898,6 +938,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return trimmed + ' ' + token
     })
     setEditorSuggestions(null)
+  }
+
+  function toggleTagFilter(token: string) {
+    updateQuery(previous => toggleQueryToken(previous, token))
+    setEditingPlacementId(null)
+    setEditorSuggestions(null)
+    setPicker(null)
+    setMirrorMenuFor(null)
   }
 
   function addChild(parentId: PlacementId) {
@@ -1221,6 +1269,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? {
           items: editorSuggestions.items,
           activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
+          rect: editorSuggestions.rect,
           onPick: suggestionHandlers.onPick,
           onHover: suggestionHandlers.onHover,
         }
@@ -1267,6 +1316,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     rowFocus: placementId => setEditingPlacementId(placementId),
     rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
     filterToken: addFilterToken,
+    toggleTag: toggleTagFilter,
     noteChange: handleNoteInput,
     noteExit: (placementId, node) => closeNote(placementId, node),
     navigate: navigateToNode,
@@ -1408,7 +1458,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           <SearchControls
             value={query}
             onChange={value => {
-              setQuery(value)
+              updateQuery(value)
               setEditingPlacementId(null)
               setEditorSuggestions(null)
               setPicker(null)
@@ -1441,20 +1491,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         {rootNode && <h1 className="wf-page-title">{rootNode.text.text || 'Untitled'}</h1>}
         {rootNode?.note.text && <p className="wf-page-note">{rootNode.note.text}</p>}
         <div className={isBoardRoot ? 'outline board' : 'outline'}>
-          {query.trim()
-            ? displayRows.map(row => renderNodeRow(row, {}))
-            : rootPlacement && <Board
-                derived={derived}
-                boardPlacement={rootPlacement}
-                baseDepth={0}
-                showCompleted={showCompleted}
-                mode={rootNode?.layoutMode === 'board' ? 'board' : 'list'}
-                renderRow={renderRowStable}
-                view={boardView}
-                onAddChild={addChildStable}
-              />}
+          {rootPlacement && <Board
+            derived={derived}
+            boardPlacement={rootPlacement}
+            baseDepth={0}
+            showCompleted={showCompleted}
+            includedIds={filteredIncludedIds}
+            mode={rootNode?.layoutMode === 'board' ? 'board' : 'list'}
+            renderRow={renderRowStable}
+            view={boardView}
+            onAddChild={addChildStable}
+          />}
         </div>
-        {!isBoardRoot && (
+        {!isBoardRoot && !filtered && (
           <button
             type="button"
             className="wf-add-child"
@@ -1467,6 +1516,33 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         )}
         {rootNode && <BacklinksPanel nodeId={rootNode.id} nodes={effectiveNodes} revision={workspace} onOpenSource={navigateToNode} />}
       </article>
+      {filtered && (() => {
+        const matchCount = filtered.hits.size
+        const completedMatches = filtered.rows.filter(
+          row => filtered.hits.has(row.placement.id) && Boolean(row.node.completedAt),
+        ).length
+        return (
+          <div className="wf-search-summary" data-testid="search-summary" aria-live="polite">
+            <span>{matchCount} {matchCount === 1 ? 'Match' : 'Matches'}</span>
+            {(completedMatches > 0 || !showCompleted) && (
+              <>
+                <span className="wf-summary-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="wf-summary-completed"
+                  onClick={() => {
+                    const next = !showCompleted
+                    setShowCompleted(next)
+                    saveShowCompleted(next)
+                  }}
+                >
+                  {showCompleted ? `${completedMatches} completed` : 'Show completed'}
+                </button>
+              </>
+            )}
+          </div>
+        )
+      })()}
       {picker && (
         <InternalLinkPicker
           query={picker}

@@ -12,10 +12,10 @@ export type QueryTokenKind =
   | 'excludedTag'
   | 'excludedMention'
   | 'excludedCompletion'
+  | 'or'
 
 export type QueryToken = { raw: string; value: string; kind: QueryTokenKind; start: number; end: number }
-export type Query = {
-  raw: string
+export type QueryClause = {
   text: string[]
   tags: string[]
   mentions: string[]
@@ -24,7 +24,11 @@ export type Query = {
   excluded: string[]
   excludedTags: string[]
   excludedMentions: string[]
+}
+export type Query = QueryClause & {
+  raw: string
   tokens: QueryToken[]
+  branches: QueryClause[]
 }
 
 export type RawQueryToken = { raw: string; value: string; start: number; end: number }
@@ -131,9 +135,8 @@ export function tokenizeQuery(raw: string): RawQueryToken[] {
   return tokens
 }
 
-export function parseQuery(raw: string): Query {
-  const query: Query = {
-    raw,
+function emptyClause(): QueryClause {
+  return {
     text: [],
     tags: [],
     mentions: [],
@@ -142,54 +145,120 @@ export function parseQuery(raw: string): Query {
     excluded: [],
     excludedTags: [],
     excludedMentions: [],
-    tokens: [],
   }
-  for (const token of tokenizeQuery(raw)) {
+}
+
+function clauseHasTerms(clause: QueryClause): boolean {
+  return (
+    clause.text.length > 0
+    || clause.tags.length > 0
+    || clause.mentions.length > 0
+    || clause.completion.length > 0
+    || clause.excludedCompletion.length > 0
+    || clause.excluded.length > 0
+    || clause.excludedTags.length > 0
+    || clause.excludedMentions.length > 0
+  )
+}
+
+function pushUnique<T>(list: T[], value: T) {
+  if (!list.includes(value)) list.push(value)
+}
+
+export function parseQuery(raw: string): Query {
+  const query: Query = {
+    raw,
+    ...emptyClause(),
+    tokens: [],
+    branches: [],
+  }
+  const rawTokens = tokenizeQuery(raw)
+  let current = emptyClause()
+  for (let index = 0; index < rawTokens.length; index++) {
+    const token = rawTokens[index]
     if (!token.value) continue
+    const isUnquotedOr = token.raw === 'OR' && token.value === 'OR'
+    const hasNextTerm = rawTokens.slice(index + 1).some((next) => next.value && !(next.raw === 'OR' && next.value === 'OR'))
+    if (isUnquotedOr && clauseHasTerms(current) && hasNextTerm) {
+      query.branches.push(current)
+      current = emptyClause()
+      query.tokens.push({ ...token, kind: 'or', value: 'OR' })
+      continue
+    }
     const lower = token.value.toLowerCase()
     let kind: QueryTokenKind = 'text'
     let value = token.value
-    if (lower === 'is:completed') {
+    if (lower === 'is:completed' || lower === 'is:complete') {
       kind = 'completed'
-      if (!query.completion.includes('completed')) query.completion.push('completed')
+      pushUnique(current.completion, 'completed')
+      pushUnique(query.completion, 'completed')
     } else if (lower === 'is:incomplete' || lower === 'is:open' || lower === 'is:todo') {
       kind = 'incomplete'
-      if (!query.completion.includes('incomplete')) query.completion.push('incomplete')
-    } else if (lower === '-is:completed') {
+      pushUnique(current.completion, 'incomplete')
+      pushUnique(query.completion, 'incomplete')
+    } else if (lower === '-is:completed' || lower === '-is:complete') {
       kind = 'excludedCompletion'
-      if (!query.excludedCompletion.includes('completed')) query.excludedCompletion.push('completed')
+      pushUnique(current.excludedCompletion, 'completed')
+      pushUnique(query.excludedCompletion, 'completed')
     } else if (lower === '-is:incomplete') {
       kind = 'excludedCompletion'
-      if (!query.excludedCompletion.includes('incomplete')) query.excludedCompletion.push('incomplete')
+      pushUnique(current.excludedCompletion, 'incomplete')
+      pushUnique(query.excludedCompletion, 'incomplete')
     } else if (token.value.startsWith('-') && token.value.length > 1) {
       const body = token.value.slice(1)
       if (body.startsWith('#') && body.length > 1) {
         kind = 'excludedTag'
         value = body.slice(1)
-        query.excludedTags.push(value.toLowerCase())
+        const normalized = value.toLowerCase()
+        current.excludedTags.push(normalized)
+        query.excludedTags.push(normalized)
       } else if (body.startsWith('@') && body.length > 1) {
         kind = 'excludedMention'
         value = body.slice(1)
-        query.excludedMentions.push(value.toLowerCase())
+        const normalized = value.toLowerCase()
+        current.excludedMentions.push(normalized)
+        query.excludedMentions.push(normalized)
       } else {
         kind = 'excluded'
         value = body
-        query.excluded.push(body.toLowerCase())
+        const normalized = body.toLowerCase()
+        current.excluded.push(normalized)
+        query.excluded.push(normalized)
       }
     } else if (token.value.startsWith('#') && token.value.length > 1) {
       kind = 'tag'
       value = token.value.slice(1)
-      query.tags.push(value.toLowerCase())
+      const normalized = value.toLowerCase()
+      current.tags.push(normalized)
+      query.tags.push(normalized)
     } else if (token.value.startsWith('@') && token.value.length > 1) {
       kind = 'mention'
       value = token.value.slice(1)
-      query.mentions.push(value.toLowerCase())
+      const normalized = value.toLowerCase()
+      current.mentions.push(normalized)
+      query.mentions.push(normalized)
     } else {
+      current.text.push(lower)
       query.text.push(lower)
     }
     query.tokens.push({ ...token, kind, value })
   }
+  if (clauseHasTerms(current)) query.branches.push(current)
   return query
+}
+
+export function toggleQueryToken(raw: string, token: string): string {
+  const target = token.trim()
+  if (!target) return raw
+  const normalizedTarget = target.toLowerCase()
+  const tokens = tokenizeQuery(raw)
+  const matching = tokens.filter((item) => item.value.toLowerCase() === normalizedTarget)
+  if (matching.length > 0) {
+    const remaining = tokens.filter((item) => item.value.toLowerCase() !== normalizedTarget).map((item) => item.raw)
+    return remaining.length ? remaining.join(' ') + ' ' : ''
+  }
+  const trimmed = raw.trim()
+  return trimmed ? `${trimmed} ${target} ` : `${target} `
 }
 
 export function hasPositiveTerms(query: Query): boolean {
@@ -303,28 +372,33 @@ function nodeDoc(node: Node): NodeDoc {
   return doc
 }
 
-function matchesCompletion(node: Node, query: Query): boolean {
+function matchesCompletion(node: Node, clause: QueryClause): boolean {
   const completed = Boolean(node.completedAt)
-  for (const op of query.completion) {
+  for (const op of clause.completion) {
     if (op === 'completed' && !completed) return false
     if (op === 'incomplete' && completed) return false
   }
-  for (const op of query.excludedCompletion) {
+  for (const op of clause.excludedCompletion) {
     if (op === 'completed' && completed) return false
     if (op === 'incomplete' && !completed) return false
   }
   return true
 }
 
-function matchesNode(node: Node, doc: NodeDoc, query: Query): boolean {
-  if (!matchesCompletion(node, query)) return false
-  if (query.tags.some((tag) => !doc.tags.has(tag))) return false
-  if (query.mentions.some((mention) => !doc.mentions.has(mention))) return false
-  if (query.text.some((term) => !doc.combinedLower.includes(term))) return false
-  if (query.excluded.some((term) => doc.combinedLower.includes(term))) return false
-  if (query.excludedTags.some((tag) => doc.tags.has(tag))) return false
-  if (query.excludedMentions.some((mention) => doc.mentions.has(mention))) return false
+function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause): boolean {
+  if (!matchesCompletion(node, clause)) return false
+  if (clause.tags.some((tag) => !doc.tags.has(tag))) return false
+  if (clause.mentions.some((mention) => !doc.mentions.has(mention))) return false
+  if (clause.text.some((term) => !doc.combinedLower.includes(term))) return false
+  if (clause.excluded.some((term) => doc.combinedLower.includes(term))) return false
+  if (clause.excludedTags.some((tag) => doc.tags.has(tag))) return false
+  if (clause.excludedMentions.some((mention) => doc.mentions.has(mention))) return false
   return true
+}
+
+function matchesNode(node: Node, doc: NodeDoc, query: Query): boolean {
+  if (!query.branches.length) return false
+  return query.branches.some((clause) => matchesClause(node, doc, clause))
 }
 
 function fieldHasMatch(doc: NodeDoc, field: 'text' | 'note', query: Query): boolean {
@@ -413,17 +487,22 @@ const vocabularies = new WeakMap<Workspace, { tags: string[]; mentions: string[]
 function vocabulary(workspace: Workspace): { tags: string[]; mentions: string[] } {
   const cached = vocabularies.get(workspace)
   if (cached) return cached
-  const tags = new Map<string, string>()
-  const mentions = new Map<string, string>()
+  const tags = new Map<string, { raw: string; count: number }>()
+  const mentions = new Map<string, { raw: string; count: number }>()
   for (const node of workspace.nodes) {
     const doc = nodeDoc(node)
     for (const token of [...doc.textTokens.tokens, ...doc.noteTokens.tokens]) {
       const target = token.kind === 'tag' ? tags : mentions
-      if (!target.has(token.normalized)) target.set(token.normalized, token.raw)
+      const existing = target.get(token.normalized)
+      if (existing) existing.count += 1
+      else target.set(token.normalized, { raw: token.raw, count: 1 })
     }
   }
-  const sortValues = (values: Iterable<string>) => Array.from(values).sort((a, b) => a.localeCompare(b))
-  const result = { tags: sortValues(tags.values()), mentions: sortValues(mentions.values()) }
+  const sortEntries = (entries: Iterable<{ raw: string; count: number }>) =>
+    Array.from(entries)
+      .sort((a, b) => b.count - a.count || a.raw.localeCompare(b.raw))
+      .map((entry) => entry.raw)
+  const result = { tags: sortEntries(tags.values()), mentions: sortEntries(mentions.values()) }
   vocabularies.set(workspace, result)
   return result
 }

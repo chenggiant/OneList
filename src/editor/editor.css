@@ -95,22 +95,53 @@
   text-decoration: line-through;
 }
 
-.row .note-editor {
+.row .note-wrap {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  margin: 1px 0 3px;
+}
+
+.row .note-editor,
+.row .note-preview {
+  grid-area: 1 / 1;
   display: block;
   width: 100%;
   min-height: 17px;
-  margin: 1px 0 3px;
+  margin: 0;
   padding: 0;
   font: 13px/17px var(--wf-font-family);
   color: var(--wf-text-tertiary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.row .note-editor {
   background: transparent;
   border: 0;
   border-radius: 0;
   outline: 0;
   resize: none;
   overflow: hidden;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+}
+
+.row .note-wrap.has-note-preview:not(:focus-within) > .note-editor {
+  color: transparent;
+  caret-color: transparent;
+}
+
+.row .note-preview {
+  pointer-events: none;
+  opacity: 1;
+}
+
+.row .note-wrap.has-note-preview:focus-within > .note-preview {
+  opacity: 0;
+}
+
+.row .note-wrap.has-note-preview:focus-within > .note-preview .inline-tag {
+  pointer-events: none;
 }
 
 .row .note-editor:focus {

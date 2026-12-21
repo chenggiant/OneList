@@ -95,9 +95,8 @@ def tokenize_query(raw: str) -> list[dict[str, Any]]:
     return tokens
 
 
-def parse_query(raw: str) -> dict[str, Any]:
-    query: dict[str, Any] = {
-        "raw": raw,
+def _empty_clause() -> dict[str, Any]:
+    return {
         "text": [],
         "tags": [],
         "mentions": [],
@@ -106,28 +105,72 @@ def parse_query(raw: str) -> dict[str, Any]:
         "excluded": [],
         "excludedTags": [],
         "excludedMentions": [],
-        "tokens": [],
     }
-    for token in tokenize_query(raw):
+
+
+def _clause_has_terms(clause: dict[str, Any]) -> bool:
+    return any(
+        clause[key]
+        for key in (
+            "text",
+            "tags",
+            "mentions",
+            "completion",
+            "excludedCompletion",
+            "excluded",
+            "excludedTags",
+            "excludedMentions",
+        )
+    )
+
+
+def parse_query(raw: str) -> dict[str, Any]:
+    query: dict[str, Any] = {
+        "raw": raw,
+        **_empty_clause(),
+        "tokens": [],
+        "branches": [],
+    }
+    raw_tokens = tokenize_query(raw)
+    current = _empty_clause()
+    for index, token in enumerate(raw_tokens):
         value = token["value"]
         if not value:
             continue
+        is_unquoted_or = token["raw"] == "OR" and value == "OR"
+        has_next_term = any(
+            nxt["value"] and not (nxt["raw"] == "OR" and nxt["value"] == "OR")
+            for nxt in raw_tokens[index + 1 :]
+        )
+        if is_unquoted_or and _clause_has_terms(current) and has_next_term:
+            query["branches"].append(current)
+            current = _empty_clause()
+            query["tokens"].append({**token, "kind": "or", "value": "OR"})
+            continue
         lower = value.lower()
         kind = "text"
-        if lower == "is:completed":
+        if lower in {"is:completed", "is:complete"}:
             kind = "completed"
+            if "completed" not in current["completion"]:
+                current["completion"].append("completed")
             if "completed" not in query["completion"]:
                 query["completion"].append("completed")
         elif lower in {"is:incomplete", "is:open", "is:todo"}:
             kind = "incomplete"
+            if "incomplete" not in current["completion"]:
+                current["completion"].append("incomplete")
             if "incomplete" not in query["completion"]:
                 query["completion"].append("incomplete")
-        elif lower == "-is:completed":
+        elif lower in {"-is:completed", "-is:complete"}:
             kind = "excludedCompletion"
+            if "completed" not in current["excludedCompletion"]:
+                current["excludedCompletion"].append("completed")
             if "completed" not in query["excludedCompletion"]:
                 query["excludedCompletion"].append("completed")
         elif lower == "-is:incomplete":
             kind = "excludedCompletion"
+            if "incomplete" not in current["excludedCompletion"]:
+                current["excludedCompletion"].append("incomplete")
             if "incomplete" not in query["excludedCompletion"]:
                 query["excludedCompletion"].append("incomplete")
         elif value.startswith("-") and len(value) > 1:
@@ -135,26 +178,34 @@ def parse_query(raw: str) -> dict[str, Any]:
             if body.startswith("#") and len(body) > 1:
                 kind = "excludedTag"
                 value = body[1:]
+                current["excludedTags"].append(value.lower())
                 query["excludedTags"].append(value.lower())
             elif body.startswith("@") and len(body) > 1:
                 kind = "excludedMention"
                 value = body[1:]
+                current["excludedMentions"].append(value.lower())
                 query["excludedMentions"].append(value.lower())
             else:
                 kind = "excluded"
                 value = body
+                current["excluded"].append(body.lower())
                 query["excluded"].append(body.lower())
         elif value.startswith("#") and len(value) > 1:
             kind = "tag"
             value = value[1:]
+            current["tags"].append(value.lower())
             query["tags"].append(value.lower())
         elif value.startswith("@") and len(value) > 1:
             kind = "mention"
             value = value[1:]
+            current["mentions"].append(value.lower())
             query["mentions"].append(value.lower())
         else:
+            current["text"].append(lower)
             query["text"].append(lower)
         query["tokens"].append({**token, "kind": kind, "value": value})
+    if _clause_has_terms(current):
+        query["branches"].append(current)
     return query
 
 
@@ -178,14 +229,14 @@ def _node_doc(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _matches_completion(node: dict[str, Any], query: dict[str, Any]) -> bool:
+def _matches_completion(node: dict[str, Any], clause: dict[str, Any]) -> bool:
     completed = node["completedAt"] is not None
-    for operator in query["completion"]:
+    for operator in clause["completion"]:
         if operator == "completed" and not completed:
             return False
         if operator == "incomplete" and completed:
             return False
-    for operator in query["excludedCompletion"]:
+    for operator in clause["excludedCompletion"]:
         if operator == "completed" and completed:
             return False
         if operator == "incomplete" and not completed:
@@ -193,22 +244,29 @@ def _matches_completion(node: dict[str, Any], query: dict[str, Any]) -> bool:
     return True
 
 
-def _matches_node(node: dict[str, Any], doc: dict[str, Any], query: dict[str, Any]) -> bool:
-    if not _matches_completion(node, query):
+def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str, Any]) -> bool:
+    if not _matches_completion(node, clause):
         return False
-    if any(tag not in doc["tags"] for tag in query["tags"]):
+    if any(tag not in doc["tags"] for tag in clause["tags"]):
         return False
-    if any(mention not in doc["mentions"] for mention in query["mentions"]):
+    if any(mention not in doc["mentions"] for mention in clause["mentions"]):
         return False
-    if any(term not in doc["combinedLower"] for term in query["text"]):
+    if any(term not in doc["combinedLower"] for term in clause["text"]):
         return False
-    if any(term in doc["combinedLower"] for term in query["excluded"]):
+    if any(term in doc["combinedLower"] for term in clause["excluded"]):
         return False
-    if any(tag in doc["tags"] for tag in query["excludedTags"]):
+    if any(tag in doc["tags"] for tag in clause["excludedTags"]):
         return False
-    if any(mention in doc["mentions"] for mention in query["excludedMentions"]):
+    if any(mention in doc["mentions"] for mention in clause["excludedMentions"]):
         return False
     return True
+
+
+def _matches_node(node: dict[str, Any], doc: dict[str, Any], query: dict[str, Any]) -> bool:
+    branches = query.get("branches") or []
+    if not branches:
+        return False
+    return any(_matches_clause(node, doc, clause) for clause in branches)
 
 
 def _field_has_match(doc: dict[str, Any], field: str, query: dict[str, Any]) -> bool:

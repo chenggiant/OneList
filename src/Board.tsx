@@ -22,6 +22,7 @@ export type BoardProps = {
   boardPlacement: Placement
   baseDepth: number
   showCompleted: boolean
+  includedIds?: ReadonlySet<PlacementId>
   inline?: boolean
   mode: BoardMode
   renderRow: RenderRow
@@ -34,12 +35,14 @@ function rowsFor(
   parentId: PlacementId,
   depth: number,
   showCompleted: boolean,
+  includedIds?: ReadonlySet<PlacementId>,
 ): Row[] {
   const placements = derived.index.childrenByParent.get(parentId) ?? []
   const rows: Row[] = []
   for (const placement of placements) {
+    if (includedIds && !includedIds.has(placement.id)) continue
     const node = placement.nodeId ? derived.index.nodes.get(placement.nodeId) : undefined
-    if (!node || (!showCompleted && node.completedAt)) continue
+    if (!node || (!includedIds && !showCompleted && node.completedAt)) continue
     rows.push({ placement, node, depth })
   }
   return rows
@@ -55,16 +58,17 @@ function renderNestedRows(
   depth: number,
   indent: number,
   showCompleted: boolean,
+  includedIds: ReadonlySet<PlacementId> | undefined,
   renderRow: RenderRow,
   view: BoardRowView,
   onAddChild: (parentId: PlacementId) => void,
   mode: BoardMode,
 ): ReactNode[] {
-  return rowsFor(derived, parentId, depth, showCompleted).flatMap(row => {
+  return rowsFor(derived, parentId, depth, showCompleted, includedIds).flatMap(row => {
     const rowElement = renderRow(row, mode === 'board'
       ? { className: 'board-nested-row', indent: 0, style: { paddingLeft: indent * 14 } }
       : listChrome(row))
-    if (row.placement.collapsed) return [rowElement]
+    if (row.placement.collapsed && !includedIds) return [rowElement]
     if (row.node.layoutMode === 'board') {
       return [
         rowElement,
@@ -74,6 +78,7 @@ function renderNestedRows(
           boardPlacement={row.placement}
           baseDepth={depth + 1}
           showCompleted={showCompleted}
+          includedIds={includedIds}
           inline
           mode="board"
           renderRow={renderRow}
@@ -84,7 +89,7 @@ function renderNestedRows(
     }
     return [
       rowElement,
-      ...renderNestedRows(derived, row.placement.id, depth + 1, indent + 1, showCompleted, renderRow, view, onAddChild, mode),
+      ...renderNestedRows(derived, row.placement.id, depth + 1, indent + 1, showCompleted, includedIds, renderRow, view, onAddChild, mode),
     ]
   })
 }
@@ -94,6 +99,7 @@ type CardProps = {
   derived: WorkspaceDerived
   depth: number
   showCompleted: boolean
+  includedIds?: ReadonlySet<PlacementId>
   mode: BoardMode
   renderRow: RenderRow
   view: BoardRowView
@@ -104,11 +110,12 @@ function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
   if (!sameRow(prev.row, next.row)
     || prev.depth !== next.depth
     || prev.showCompleted !== next.showCompleted
+    || prev.includedIds !== next.includedIds
     || prev.mode !== next.mode
     || prev.view !== next.view
     || prev.renderRow !== next.renderRow
     || prev.onAddChild !== next.onAddChild) return false
-  if (prev.row.placement.collapsed) return true
+  if (prev.row.placement.collapsed && !prev.includedIds) return true
   const nested = prev.row.node.layoutMode === 'board'
     || (prev.derived.childCounts.get(prev.row.placement.id) ?? 0) > 0
   return !nested || prev.derived === next.derived
@@ -119,6 +126,7 @@ const BoardCard = memo(function BoardCard({
   derived,
   depth,
   showCompleted,
+  includedIds,
   mode,
   renderRow,
   view,
@@ -126,6 +134,7 @@ const BoardCard = memo(function BoardCard({
 }: CardProps) {
   const { placement, node } = row
   const boardMode = mode === 'board'
+  const showChildren = !placement.collapsed || Boolean(includedIds)
   return (
     <div
       className={`${boardMode ? 'board-card' : 'projection-card'}${node.completedAt ? ' done' : ''}`}
@@ -137,13 +146,14 @@ const BoardCard = memo(function BoardCard({
       {renderRow(row, boardMode
         ? { className: 'board-card-row', indent: 0, handleKind: 'card', handleLabel: 'Drag card', boardRole: 'card' }
         : listChrome(row))}
-      {!placement.collapsed && (
+      {showChildren && (
         node.layoutMode === 'board' ? (
           <Board
             derived={derived}
             boardPlacement={placement}
             baseDepth={depth + 1}
             showCompleted={showCompleted}
+            includedIds={includedIds}
             inline
             mode="board"
             renderRow={renderRow}
@@ -152,7 +162,7 @@ const BoardCard = memo(function BoardCard({
           />
         ) : (
           <div className={boardMode ? 'board-card-children' : 'projection-children'}>
-            {renderNestedRows(derived, placement.id, depth + 1, 1, showCompleted, renderRow, view, onAddChild, mode)}
+            {renderNestedRows(derived, placement.id, depth + 1, 1, showCompleted, includedIds, renderRow, view, onAddChild, mode)}
           </div>
         )
       )}
@@ -166,6 +176,7 @@ type ColumnProps = {
   derived: WorkspaceDerived
   baseDepth: number
   showCompleted: boolean
+  includedIds?: ReadonlySet<PlacementId>
   mode: BoardMode
   renderRow: RenderRow
   view: BoardRowView
@@ -176,6 +187,7 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
   if (!sameRow(prev.column, next.column)
     || prev.baseDepth !== next.baseDepth
     || prev.showCompleted !== next.showCompleted
+    || prev.includedIds !== next.includedIds
     || prev.mode !== next.mode
     || prev.view !== next.view
     || prev.renderRow !== next.renderRow
@@ -184,9 +196,9 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
   for (let index = 0; index < prev.cards.length; index++) {
     if (!sameRow(prev.cards[index], next.cards[index])) return false
   }
-  if (prev.column.placement.collapsed) return true
+  if (prev.column.placement.collapsed && !prev.includedIds) return true
   const nested = (prev.mode === 'list' && prev.column.node.layoutMode === 'board')
-    || prev.cards.some(card => !card.placement.collapsed && (
+    || prev.cards.some(card => (!card.placement.collapsed || Boolean(prev.includedIds)) && (
       card.node.layoutMode === 'board'
       || (prev.derived.childCounts.get(card.placement.id) ?? 0) > 0
     ))
@@ -199,6 +211,7 @@ const BoardColumn = memo(function BoardColumn({
   derived,
   baseDepth,
   showCompleted,
+  includedIds,
   mode,
   renderRow,
   view,
@@ -206,6 +219,7 @@ const BoardColumn = memo(function BoardColumn({
 }: ColumnProps) {
   const { placement, node } = column
   const boardMode = mode === 'board'
+  const showChildren = !placement.collapsed || Boolean(includedIds)
   return (
     <div
       className={`${boardMode ? 'board-column' : 'projection-column'}${node.completedAt ? ' done' : ''}`}
@@ -217,7 +231,7 @@ const BoardColumn = memo(function BoardColumn({
       {renderRow(column, boardMode
         ? { className: 'board-column-row', indent: 0, boardRole: 'column' }
         : listChrome(column))}
-      {!placement.collapsed && (
+      {showChildren && (
         <div className={boardMode ? 'board-cards' : 'projection-cards'}>
           {!boardMode && node.layoutMode === 'board'
             ? <Board
@@ -225,6 +239,7 @@ const BoardColumn = memo(function BoardColumn({
                 boardPlacement={placement}
                 baseDepth={baseDepth + 1}
                 showCompleted={showCompleted}
+                includedIds={includedIds}
                 inline
                 mode="board"
                 renderRow={renderRow}
@@ -238,13 +253,14 @@ const BoardColumn = memo(function BoardColumn({
                   derived={derived}
                   depth={baseDepth + 1}
                   showCompleted={showCompleted}
+                  includedIds={includedIds}
                   mode={mode}
                   renderRow={renderRow}
                   view={view}
                   onAddChild={onAddChild}
                 />
               ))}
-          {boardMode && (
+          {boardMode && !includedIds && (
             <button
               type="button"
               className="board-add-card"
@@ -267,6 +283,7 @@ function boardPropsEqual(prev: BoardProps, next: BoardProps): boolean {
     && samePlacement(prev.boardPlacement, next.boardPlacement)
     && prev.baseDepth === next.baseDepth
     && prev.showCompleted === next.showCompleted
+    && prev.includedIds === next.includedIds
     && prev.inline === next.inline
     && prev.mode === next.mode
     && prev.view === next.view
@@ -279,6 +296,7 @@ export const Board = memo(function Board({
   boardPlacement,
   baseDepth,
   showCompleted,
+  includedIds,
   inline = false,
   mode,
   renderRow,
@@ -286,7 +304,7 @@ export const Board = memo(function Board({
   onAddChild,
 }: BoardProps) {
   const boardMode = mode === 'board'
-  const columns = rowsFor(derived, boardPlacement.id, baseDepth, showCompleted)
+  const columns = rowsFor(derived, boardPlacement.id, baseDepth, showCompleted, includedIds)
   return (
     <div
       className={inline ? (boardMode ? 'board inline-board' : 'projection inline-board') : (boardMode ? 'board' : 'projection')}
@@ -297,17 +315,18 @@ export const Board = memo(function Board({
         <BoardColumn
           key={column.placement.id}
           column={column}
-          cards={column.placement.collapsed ? [] : rowsFor(derived, column.placement.id, baseDepth + 1, showCompleted)}
+          cards={column.placement.collapsed && !includedIds ? [] : rowsFor(derived, column.placement.id, baseDepth + 1, showCompleted, includedIds)}
           derived={derived}
           baseDepth={baseDepth}
           showCompleted={showCompleted}
+          includedIds={includedIds}
           mode={mode}
           renderRow={renderRow}
           view={view}
           onAddChild={onAddChild}
         />
       ))}
-      {boardMode && (
+      {boardMode && !includedIds && (
         <button
           type="button"
           className="board-add-column"
