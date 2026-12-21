@@ -128,3 +128,11 @@ def test_detach_mirror_breaks_shared_content():
         placements = [p for p in detached.json()["snapshot"]["placements"] if p["id"] == mirror_id]
         assert placements[0]["nodeId"] != source_node
 
+
+def test_malformed_opml_rolls_back_workspace():
+    with TestClient(app) as client:
+        assert client.post("/api/test/reset").is_success
+        before = client.get("/api/workspace").json()
+        response = client.post("/api/import/opml", json={"opml": "<opml><body>"})
+        assert response.status_code == 422
+        assert client.get("/api/workspace").json() == before

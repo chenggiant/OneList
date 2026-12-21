@@ -436,6 +436,41 @@ def get_workspace() -> dict[str, Any]:
         return snapshot(db)
 
 
+@app.post("/api/import/plain")
+def import_plain(body: dict[str, Any]) -> dict[str, Any]:
+    lines = body.get("text")
+    if not isinstance(lines, str):
+        raise HTTPException(422, "Plain text is required")
+    with transaction() as db:
+        for line in lines.splitlines():
+            indent = len(line) - len(line.lstrip())
+            text = line.strip()
+            if text:
+                node_id = ensure_node(db, text=text)
+                insert_placement(db, node_id, ROOT_ID, f"i{indent:04d}-{uuid4().hex[:8]}")
+        return snapshot(db)
+
+
+@app.post("/api/import/opml")
+def import_opml(body: dict[str, Any]) -> dict[str, Any]:
+    from xml.etree import ElementTree
+    xml = body.get("opml")
+    if not isinstance(xml, str):
+        raise HTTPException(422, "OPML is required")
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError as error:
+        raise HTTPException(422, "Invalid OPML") from error
+    if root.tag != "opml":
+        raise HTTPException(422, "Expected OPML document")
+    with transaction() as db:
+        for outline in root.findall("./body/outline"):
+            text = outline.attrib.get("text", "")
+            node_id = ensure_node(db, text=text)
+            insert_placement(db, node_id, ROOT_ID, f"o-{uuid4().hex[:8]}")
+        return snapshot(db)
+
+
 @app.get("/api/export/plain", response_class=PlainTextResponse)
 def export_plain() -> str:
     with transaction() as db:
