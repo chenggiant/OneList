@@ -1,0 +1,133 @@
+.interchange-dialog {
+  width: min(580px, 94vw);
+  max-height: 88dvh;
+}
+
+.interchange-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 88dvh;
+  overflow-y: auto;
+}
+
+.interchange-sheet header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0;
+}
+
+.interchange-sheet header button {
+  font-size: 20px;
+  line-height: 1;
+  padding: 4px 8px;
+  color: var(--muted, #737a76);
+}
+
+.interchange-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line, #e9ebe8);
+}
+
+.interchange-section h3 {
+  font-size: 14px;
+  font-weight: 650;
+  color: #26322c;
+  margin: 0;
+}
+
+.interchange-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted, #737a76);
+}
+
+.interchange-sheet form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.interchange-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.interchange-field label {
+  margin-top: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: #526259;
+}
+
+.interchange-sheet select {
+  width: 100%;
+  border-radius: 7px;
+  padding: 9px 10px;
+  border: 1px solid #dfe4df;
+  background: white;
+}
+
+.interchange-sheet input[type='file'] {
+  padding: 8px;
+  font-size: 12px;
+}
+
+.interchange-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.interchange-actions .primary {
+  background: var(--green, #21785d);
+  color: white;
+  padding: 9px 16px;
+}
+
+.interchange-actions .primary:hover {
+  background: #17674e;
+}
+
+.interchange-export-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.interchange-export-grid button {
+  padding: 9px 12px;
+  border: 1px solid #dfe4df;
+  border-radius: 7px;
+  background: #f8faf8;
+  color: #34453d;
+  font-size: 13px;
+}
+
+.interchange-export-grid button:hover {
+  border-color: #acc8b9;
+  background: white;
+}
+
+.interchange-status {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--light, #e6f2ec);
+  color: #1d6d54;
+  font-size: 12px;
+}
+
+.interchange-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff0d1;
+  color: #7b4a12;
+  font-size: 12px;
+}

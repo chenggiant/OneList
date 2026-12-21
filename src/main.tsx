@@ -1,40 +1,110 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import { restoreCaret, selectionOffset } from './caret'
+import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
-import { type Node, type NodeId, type PlacementId, type Workspace } from './domain'
-import { children, nodeMap, path, visible, type Row } from './workspace'
+import { type Command, type CommandResult, type Cursor, type Node, type NodeId, type PlacementId, type RichText, type Workspace } from './domain'
+import { children, loadShowCompleted, nodeMap, path, saveShowCompleted, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
-import { highlight, searchRows } from './search'
-
+import { parseQuery, searchRows, suggestionsFor, trailingToken } from './search'
 import { Brand, Icon, Landscape } from './icons'
+import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
+import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
+import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
+import { BacklinksPanel } from './editor/BacklinksPanel'
+import { applyLink, applyTextEdit, diffText, insertReference, reconcileReferences, toggleFormat, type FormatKind } from './editor/richText'
+import { TypingGroupTracker } from './editor/typing'
+import { linkQuery, type LinkQueryState } from './editor/PlainTextEditor'
+import { Board } from './Board'
+import { beginPointerDrag, DragHandle, resolveDrop, type DragSelection } from './drag'
+import { SearchControls } from './SearchControls'
+import { Interchange } from './Interchange'
 import './board.css'
+import './editor/editor.css'
 
 const getRoute = () => (location.hash.slice(2) || 'root-placement') as PlacementId
-function PlainTextEditor({ node, onChange, onCommand }: { node: Node; onChange: (text: string) => void; onCommand: (e: KeyboardEvent<HTMLDivElement>, composing: boolean) => void }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const composing = useRef(false)
-  const text = node.text.text
-  useLayoutEffect(() => {
-    if (ref.current && !composing.current && ref.current.textContent !== text) ref.current.textContent = text
-  }, [text])
-  return <div ref={ref} className="plain-content" contentEditable role="textbox" aria-label={'Edit ' + (text || 'Untitled')} data-testid="node-content" suppressContentEditableWarning spellCheck={false}
-    onCompositionStart={() => { composing.current = true }}
-    onCompositionEnd={e => { composing.current = false; onChange(e.currentTarget.textContent ?? '') }}
-    onInput={e => onChange(e.currentTarget.textContent ?? '')}
-    onKeyDown={e => onCommand(e, composing.current)} />
+
+type PendingField = { version: number; doc: RichText }
+type PendingNode = { text?: PendingField; note?: PendingField }
+type PendingMap = Record<string, PendingNode>
+type PendingFocus = { placementId: PlacementId; start?: number; end?: number; target: 'content' | 'note' }
+type PickerState = Omit<LinkQueryState, 'placementId' | 'nodeId'> & {
+  placementId: PlacementId
+  nodeId: NodeId
+  active: number
+}
+type EditorSuggestion = { placementId: PlacementId; start: number; end: number; items: string[]; index: number }
+type QueueMeta = {
+  upTo?: number
+  restore?: boolean
+  target?: 'content' | 'note'
+  focusSelection?: { start?: number; end?: number }
+  preserveSelection?: boolean
+}
+type QueueJob = {
+  request: () => Promise<CommandResult>
+  meta: QueueMeta
+  coalesceKey?: string
+  command?: Command
+  cursor?: Cursor
+  epoch: number
+}
+type QueueJobInput = Omit<QueueJob, 'epoch'>
+
+function mergeNode(node: Node, pending: PendingMap): Node {
+  const entry = pending[node.id]
+  if (!entry) return node
+  return { ...node, text: entry.text?.doc ?? node.text, note: entry.note?.doc ?? node.note }
 }
 
-function RichPreview({ node }: { node: Node }) {
-  const marks = node.text.marks
-  return <div className="rich-preview" aria-label="Formatted preview">
-    {marks.length ? marks.map((mark, index) => {
-      const before = node.text.text.slice(0, mark.start)
-      const value = node.text.text.slice(mark.start, mark.end)
-      const after = node.text.text.slice(mark.end)
-      const content = mark.kind === 'bold' ? <b>{value}</b> : mark.kind === 'italic' ? <i>{value}</i> : mark.kind === 'underline' ? <u>{value}</u> : mark.kind === 'link' ? <a href={mark.href}>{value}</a> : value
-      return <span key={index}>{before}{content}{after}</span>
-    }) : node.text.text}
+function MirrorPicker({
+  source,
+  locations,
+  onChoose,
+  onClose,
+}: {
+  source: Row
+  locations: Array<{ id: PlacementId; label: string }>
+  onChoose: (destinationId: PlacementId) => void
+  onClose: () => void
+}) {
+  return <div className="modal-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="mirror-picker" role="dialog" aria-modal="true" aria-label="Choose mirror location" data-testid="mirror-picker">
+      <header>
+        <strong>Create mirror</strong>
+        <button type="button" aria-label="Close mirror location picker" onClick={onClose}>×</button>
+      </header>
+      <p className="picker-source">Choose where to show “{source.node.text.text || 'Untitled'}”.</p>
+      <div className="mirror-destinations">
+        {locations.map(location => <button
+          type="button"
+          key={location.id}
+          data-testid="mirror-destination"
+          data-placement-id={location.id}
+          onClick={() => onChoose(location.id)}
+        >{location.label}</button>)}
+      </div>
+    </div>
+  </div>
+}
+
+function ConfirmDelete({
+  row,
+  onCancel,
+  onConfirm,
+}: {
+  row: Row
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return <div className="modal-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) onCancel() }}>
+    <div className="confirm-dialog" role="alertdialog" aria-modal="true" aria-label="Delete all mirrors" data-testid="delete-mirrors-dialog">
+      <header><strong>Delete every location?</strong></header>
+      <p>This removes “{row.node.text.text || 'Untitled'}” everywhere, including its descendants.</p>
+      <footer>
+        <button type="button" onClick={onCancel}>Cancel</button>
+        <button type="button" className="danger" onClick={onConfirm}>Delete all mirrors</button>
+      </footer>
+    </div>
   </div>
 }
 
@@ -42,49 +112,228 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [workspace, setWorkspace] = useState<Workspace>(db.initial)
   const current = useRef(workspace)
   current.current = workspace
+  const [pending, setPending] = useState<PendingMap>({})
+  const pendingRef = useRef<PendingMap>({})
   const [rootId, setRootId] = useState<PlacementId>(getRoute())
-  const [pendingCaret, setPendingCaret] = useState<{ placementId: PlacementId; start?: number; end?: number } | null>(null)
+  const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null)
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
   const [query, setQuery] = useState('')
-  const nodes = useMemo(() => nodeMap(workspace), [workspace])
-  const root = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
-  const rows = visible(workspace, root)
-  const filtered = query.trim() ? searchRows(workspace, root, query) : { rows, hits: new Set<string>() }
-  const displayRows = query.trim() ? filtered.rows : rows
-  const rootNode = root === workspace.rootPlacementId ? null : nodes.get(workspace.placements.find(p => p.id === root)?.nodeId as NodeId)
+  const [showCompleted, setShowCompleted] = useState<boolean>(() => loadShowCompleted())
+  const [picker, setPicker] = useState<PickerState | null>(null)
+  const [editorSuggestions, setEditorSuggestions] = useState<EditorSuggestion | null>(null)
+  const [mirrorMenuFor, setMirrorMenuFor] = useState<PlacementId | null>(null)
+  const [mirrorPicker, setMirrorPicker] = useState<Row | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState<Row | null>(null)
+  const jobsRef = useRef<QueueJob[]>([])
+  const pumpingRef = useRef(false)
+  const localVersion = useRef(0)
+  const epochRef = useRef(0)
+  const typing = useRef(new TypingGroupTracker())
+  const noteReturn = useRef(new Map<PlacementId, number>())
 
-  const commandQueue = useRef(Promise.resolve())
+  const effectiveWorkspace = useMemo<Workspace>(() => {
+    if (!Object.keys(pending).length) return workspace
+    return { ...workspace, nodes: workspace.nodes.map(node => mergeNode(node, pending)) }
+  }, [workspace, pending])
+  const effectiveNodes = useMemo(() => nodeMap(effectiveWorkspace), [effectiveWorkspace])
+  const effectiveNodeList = effectiveWorkspace.nodes
+  const routedRoot = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
+  const root = routedRoot === workspace.rootPlacementId || workspace.placements.some(placement => placement.id === routedRoot)
+    ? routedRoot
+    : workspace.rootPlacementId
+  const rootPlacement = workspace.placements.find(placement => placement.id === root)
+  const rootNode = root === workspace.rootPlacementId || !rootPlacement?.nodeId
+    ? null
+    : effectiveNodes.get(rootPlacement.nodeId) ?? null
+  const parsedQuery = useMemo(() => parseQuery(query), [query])
+  const baseRows = useMemo(() => visible(effectiveWorkspace, root, { showCompleted }), [effectiveWorkspace, root, showCompleted])
+  const filtered = useMemo(
+    () => query.trim() ? searchRows(effectiveWorkspace, root, query, { showCompleted }) : null,
+    [effectiveWorkspace, root, query, showCompleted],
+  )
+  const displayRows = filtered ? filtered.rows : baseRows
+  const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board' && !query.trim())
+  const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
+  const activePickerIndex = picker && pickerCandidates.length ? Math.min(picker.active, pickerCandidates.length - 1) : 0
 
-  function enqueue(request: () => ReturnType<typeof saveCommand>) {
-    commandQueue.current = commandQueue.current.then(request).then(({ snapshot, cursor }) => {
-      current.current = snapshot
-      setWorkspace(snapshot)
-      if (cursor.placementId) setPendingCaret({ placementId: cursor.placementId, start: cursor.start, end: cursor.end })
-      setError('')
-    }).catch(e => {
-      setError(e instanceof Error ? e.message : 'Command failed')
+  function publishPending(next: PendingMap) {
+    pendingRef.current = next
+    setPending(next)
+  }
+
+  function setPendingField(nodeId: NodeId, field: 'text' | 'note', doc: RichText, version: number) {
+    const previous = pendingRef.current
+    const entry = previous[nodeId] ?? {}
+    publishPending({ ...previous, [nodeId]: { ...entry, [field]: { version, doc } } })
+  }
+
+  function clearPendingUpTo(version: number) {
+    let changed = false
+    const next: PendingMap = {}
+    for (const [id, entry] of Object.entries(pendingRef.current)) {
+      const kept: PendingNode = {}
+      if (entry.text && entry.text.version > version) kept.text = entry.text
+      else if (entry.text) changed = true
+      if (entry.note && entry.note.version > version) kept.note = entry.note
+      else if (entry.note) changed = true
+      if (kept.text || kept.note) next[id] = kept
+    }
+    if (changed) publishPending(next)
+  }
+
+  function effectiveNodeById(nodeId: NodeId) {
+    const base = current.current.nodes.find(node => node.id === nodeId)
+    return base ? mergeNode(base, pendingRef.current) : undefined
+  }
+
+  function currentNodeList() {
+    return current.current.nodes.map(node => mergeNode(node, pendingRef.current))
+  }
+
+  async function pump() {
+    if (pumpingRef.current) return
+    pumpingRef.current = true
+    try {
+      while (jobsRef.current.length) {
+        const job = jobsRef.current.shift()!
+        try {
+          const result = await job.request()
+          if (job.epoch !== epochRef.current) continue
+          current.current = result.snapshot
+          setWorkspace(result.snapshot)
+          if (job.meta.upTo !== undefined) clearPendingUpTo(job.meta.upTo)
+          if (job.meta.restore !== false && result.cursor.placementId) {
+            if (job.meta.upTo === undefined || localVersion.current <= job.meta.upTo) {
+              const wantStart = job.meta.focusSelection?.start ?? result.cursor.start
+              const wantEnd = job.meta.focusSelection?.end ?? result.cursor.end
+              let skipRestore = false
+              if (job.meta.preserveSelection) {
+                const active = document.activeElement
+                const content = active instanceof HTMLElement ? active.closest<HTMLElement>('[data-testid="node-content"]') : null
+                const activePlacement = content?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
+                if (content && activePlacement === result.cursor.placementId) {
+                  const live = selectionOffset()
+                  if (live.start !== wantStart || live.end !== wantEnd) skipRestore = true
+                }
+              }
+              if (!skipRestore) {
+                setPendingFocus({
+                  placementId: result.cursor.placementId,
+                  start: wantStart,
+                  end: wantEnd,
+                  target: job.meta.target ?? 'content',
+                })
+              }
+            }
+          }
+          setError('')
+        } catch (caught) {
+          if (job.epoch !== epochRef.current) continue
+          setError(caught instanceof Error ? caught.message : 'Command failed')
+          if (job.meta.upTo !== undefined) clearPendingUpTo(job.meta.upTo)
+        }
+      }
+    } finally {
+      pumpingRef.current = false
+      if (jobsRef.current.length) void pump()
+    }
+  }
+
+  function enqueueJob(job: QueueJobInput) {
+    const queued: QueueJob = { ...job, epoch: epochRef.current }
+    const queue = jobsRef.current
+    if (queued.coalesceKey && queued.command && queued.cursor) {
+      const last = queue.at(-1)
+      if (last && last.coalesceKey === queued.coalesceKey && last.command && last.cursor) {
+        const beforeCursor = (last.command.op === 'editText' || last.command.op === 'editNote')
+          ? last.command.beforeCursor
+          : undefined
+        const mergedCommand: Command = queued.command.op === 'editText' || queued.command.op === 'editNote'
+          ? { ...queued.command, beforeCursor }
+          : queued.command
+        queue[queue.length - 1] = {
+          ...queued,
+          command: mergedCommand,
+          request: () => saveCommand(mergedCommand, queued.cursor!),
+        }
+        return
+      }
+    }
+    queue.push(queued)
+    void pump()
+  }
+
+  function enqueue(request: () => Promise<CommandResult>, meta: QueueMeta = {}) {
+    enqueueJob({ request, meta })
+  }
+
+  function commit(
+    command: Command,
+    caret?: Cursor,
+    options: { restore?: boolean; target?: 'content' | 'note'; focusSelection?: { start?: number; end?: number }; preserveSelection?: boolean } = {},
+  ) {
+    typing.current.boundary()
+    const upTo = localVersion.current
+    enqueue(
+      () => saveCommand(command, caret ?? { placementId: null, start: 0, end: 0 }),
+      {
+        upTo,
+        restore: options.restore !== false,
+        target: options.target ?? 'content',
+        focusSelection: options.focusSelection,
+        preserveSelection: options.preserveSelection,
+      },
+    )
+  }
+
+  function commitTyping(nodeId: NodeId, field: 'text' | 'note', group: string, command: Command, caret: Cursor, version: number) {
+    enqueueJob({
+      request: () => saveCommand(command, caret),
+      meta: { upTo: version, restore: false },
+      coalesceKey: `typing:${nodeId}:${field}:${group}`,
+      command,
+      cursor: caret,
     })
   }
 
-  function commit(command: Parameters<typeof saveCommand>[0], caret?: { placementId: PlacementId; start?: number; end?: number }) {
-    enqueue(() => saveCommand(command, {
-      placementId: caret?.placementId ?? null,
-      start: caret?.start ?? 0,
-      end: caret?.end ?? caret?.start ?? 0,
-    }))
-  }
-
   useLayoutEffect(() => {
-    if (!pendingCaret) return
-    setPendingCaret(null)
-    restoreCaret(pendingCaret.placementId, pendingCaret.start, pendingCaret.end)
-  }, [workspace, pendingCaret])
+    if (!pendingFocus) return
+    const focus = pendingFocus
+    setPendingFocus(null)
+    if (focus.target === 'note' && noteFor(focus.placementId)) {
+      restoreNoteCaret(focus.placementId, focus.start, focus.end)
+      return
+    }
+    restoreCaret(focus.placementId, focus.start, focus.end)
+  }, [workspace, pending, pendingFocus, openNotes, rootId])
 
-  useLayoutEffect(() => {
-    const note = document.querySelector<HTMLTextAreaElement>(`[data-testid="node-note"][data-note-placement-id="${Array.from(openNotes).at(-1) ?? ''}"]`)
-    if (note && document.activeElement !== note) note.focus()
-  }, [openNotes])
+  useEffect(() => {
+    const sync = () => {
+      typing.current.boundary()
+      setRootId(getRoute())
+      setPicker(null)
+      setEditorSuggestions(null)
+      setMirrorMenuFor(null)
+    }
+    window.addEventListener('hashchange', sync)
+    window.addEventListener('popstate', sync)
+    return () => {
+      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', sync)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!mirrorMenuFor) return
+    const closeMenu = (event: globalThis.PointerEvent) => {
+      const target = event.target
+      if (target instanceof Element && target.closest('.mirror-controls')) return
+      setMirrorMenuFor(null)
+    }
+    document.addEventListener('pointerdown', closeMenu)
+    return () => document.removeEventListener('pointerdown', closeMenu)
+  }, [mirrorMenuFor])
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -94,123 +343,625 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (key !== 'z' && key !== 'y') return
       event.preventDefault()
       const redo = key === 'y' || event.shiftKey
-      enqueue(() => historyCommand(redo ? 'redo' : 'undo'))
+      const active = document.activeElement
+      const target = active instanceof HTMLTextAreaElement && active.dataset.testid === 'node-note' ? 'note' : 'content'
+      typing.current.boundary()
+      setPicker(null)
+      setEditorSuggestions(null)
+      setMirrorMenuFor(null)
+      enqueue(() => historyCommand(redo ? 'redo' : 'undo'), { upTo: localVersion.current, restore: true, target })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
   function go(id: PlacementId) {
-    location.hash = '/' + id
+    typing.current.boundary()
+    const next = '#/' + id
+    if (location.hash !== next) location.hash = next
     setRootId(id)
+    setPicker(null)
+    setEditorSuggestions(null)
+    setMirrorMenuFor(null)
   }
 
-  function editNote(node: Node, text: string) {
-    const placementId = workspace.placements.find(p => p.nodeId === node.id)?.id
-    void commit({ op: 'editNote', nodeId: node.id, note: { ...node.note, text }, placementId }, placementId ? { placementId, start: text.length, end: text.length } : undefined)
+  function navigateToNode(nodeId: NodeId) {
+    typing.current.boundary()
+    setPicker(null)
+    setEditorSuggestions(null)
+    setMirrorMenuFor(null)
+    const latest = current.current
+    const visibleMatch = visible(latest, root).find(row => row.placement.nodeId === nodeId)
+    const target = effectiveNodeById(nodeId)
+    const offset = target?.text.text.length ?? 0
+    if (visibleMatch) {
+      restoreCaret(visibleMatch.placement.id, offset)
+      return
+    }
+    const placement = latest.placements.find(candidate => candidate.nodeId === nodeId && candidate.kind !== 'root')
+    if (!placement) return
+    const parentId = placement.parentPlacementId ?? latest.rootPlacementId
+    if (parentId !== root) go(parentId)
+    setPendingFocus({ placementId: placement.id, start: offset, end: offset, target: 'content' })
   }
 
-  function editText(node: Node, text: string) {
-    const placementId = workspace.placements.find(p => p.nodeId === node.id)?.id
-    const caret = placementId ? { placementId, start: selectionOffset().end, end: selectionOffset().end } : undefined
-    void commit({ op: 'editText', nodeId: node.id, text: { ...node.text, text }, placementId }, caret)
+  function handleImported(imported: Workspace) {
+    epochRef.current += 1
+    jobsRef.current = []
+    typing.current.boundary()
+    localVersion.current += 1
+    current.current = imported
+    setWorkspace(imported)
+    publishPending({})
+    setPendingFocus(null)
+    setPicker(null)
+    setEditorSuggestions(null)
+    setMirrorMenuFor(null)
+    setMirrorPicker(null)
+    setConfirmDelete(null)
+    setOpenNotes(new Set())
+    setQuery('')
+    setRootId(imported.rootPlacementId)
+    setError('')
+    history.replaceState(null, '', '#/' + imported.rootPlacementId)
+  }
+
+  function handleLinkQuery(state: LinkQueryState | null) {
+    if (!state) {
+      setPicker(null)
+      return
+    }
+    setEditorSuggestions(previous => previous?.placementId === state.placementId ? null : previous)
+    setPicker(previous => ({
+      ...state,
+      placementId: state.placementId as PlacementId,
+      nodeId: state.nodeId as NodeId,
+      active: previous && previous.placementId === state.placementId && previous.query === state.query
+        ? previous.active
+        : 0,
+    }))
+  }
+
+  function chooseReference(target: Node) {
+    if (!picker) return
+    const sourceNode = effectiveNodeById(picker.nodeId)
+    if (!sourceNode) return
+    const end = Math.max(picker.tokenStart, Math.min(picker.tokenEnd, sourceNode.text.text.length))
+    const inserted = insertReference(sourceNode.text, picker.tokenStart, end, target.id, target.text.text || 'Untitled')
+    const doc = reconcileReferences(inserted.doc, currentNodeList())
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: picker.placementId, start: inserted.caret, end: inserted.caret }
+    setPicker(null)
+    setEditorSuggestions(null)
+    setPendingFocus({ placementId: picker.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId: picker.placementId,
+        beforeCursor: { placementId: picker.placementId, start: picker.tokenStart, end },
+      },
+      cursor,
+      { focusSelection: { start: inserted.caret, end: inserted.caret } },
+    )
+  }
+
+  function handleTextInput(placementId: PlacementId, node: Node, value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) {
+    const effective = effectiveNodeById(node.id) ?? node
+    const oldDoc = effective.text
+    const nextBase = applyTextEdit(oldDoc, value)
+    const diff = diffText(oldDoc.text, value)
+    const version = ++localVersion.current
+    const group = typing.current.next(node.id, 'text')
+    const nextDoc = reconcileReferences(nextBase, currentNodeList())
+    setPendingField(node.id, 'text', nextDoc, version)
+    const beforeCursor: Cursor = {
+      placementId,
+      start: before?.start ?? diff.start,
+      end: before?.end ?? diff.oldEnd,
+    }
+    const afterCursor: Cursor = { placementId, start: after.start, end: after.end }
+    commitTyping(
+      node.id,
+      'text',
+      group,
+      {
+        op: 'editText',
+        nodeId: node.id,
+        text: nextDoc,
+        placementId,
+        typingGroup: group,
+        beforeCursor,
+      },
+      afterCursor,
+      version,
+    )
+  }
+
+  function handleNoteInput(placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) {
+    const effective = effectiveNodeById(node.id) ?? node
+    const oldNote = effective.note
+    const nextNote = applyTextEdit(oldNote, value)
+    const diff = diffText(oldNote.text, value)
+    const version = ++localVersion.current
+    const group = typing.current.next(node.id, 'note')
+    setPendingField(node.id, 'note', nextNote, version)
+    const beforeCursor: Cursor = { placementId, start: diff.start, end: diff.oldEnd }
+    const afterCursor: Cursor = { placementId, start: after.start, end: after.end }
+    commitTyping(
+      node.id,
+      'note',
+      group,
+      {
+        op: 'editNote',
+        nodeId: node.id,
+        note: nextNote,
+        placementId,
+        typingGroup: group,
+        beforeCursor,
+      },
+      afterCursor,
+      version,
+    )
+  }
+
+  function openNote(placementId: PlacementId, node: Node) {
+    typing.current.boundary()
+    const focusedContent = document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest('[data-testid="node-content"]')
+      : null
+    if (focusedContent) noteReturn.current.set(placementId, selectionOffset().start)
+    setOpenNotes(previous => new Set(previous).add(placementId))
+    const end = node.note.text.length
+    setPendingFocus({ placementId, start: end, end, target: 'note' })
+  }
+
+  function closeNote(placementId: PlacementId, node: Node) {
+    typing.current.boundary()
+    setOpenNotes(previous => {
+      if (!previous.has(placementId)) return previous
+      const next = new Set(previous)
+      next.delete(placementId)
+      return next
+    })
+    const offset = noteReturn.current.get(placementId) ?? node.text.text.length
+    setPendingFocus({ placementId, start: offset, end: offset, target: 'content' })
+  }
+
+  function applyFormat(selection: ToolbarSelection, kind: FormatKind) {
+    const node = effectiveNodeById(selection.nodeId)
+    if (!node) return
+    const doc = toggleFormat(node.text, kind, selection.start, selection.end)
+    const version = ++localVersion.current
+    setPendingField(node.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.start }
+    commit(
+      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId },
+      cursor,
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+    )
+  }
+
+  function applyLinkSelection(selection: ToolbarSelection, href: string | null) {
+    const node = effectiveNodeById(selection.nodeId)
+    if (!node) return
+    const doc = applyLink(node.text, selection.start, selection.end, href)
+    if (!doc) return
+    const version = ++localVersion.current
+    setPendingField(node.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.start }
+    commit(
+      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId },
+      cursor,
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+    )
+  }
+
+  function updateEditorSuggestions(placementId: PlacementId, text: string, caret: number) {
+    if (linkQuery(text, caret)) {
+      setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
+      return
+    }
+    const token = trailingToken(text.slice(0, caret))
+    if (!token) {
+      setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
+      return
+    }
+    const items = suggestionsFor(effectiveWorkspace, token.kind, token.prefix)
+      .filter(item => item.slice(1).toLowerCase() !== token.prefix.toLowerCase())
+    if (!items.length) {
+      setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
+      return
+    }
+    setEditorSuggestions(previous => {
+      if (previous
+        && previous.placementId === placementId
+        && previous.start === token.start
+        && previous.end === token.end
+        && previous.items.join('\0') === items.join('\0')) return previous
+      return { placementId, start: token.start, end: token.end, items, index: 0 }
+    })
+  }
+
+  function applyEditorSuggestion(row: Row, suggestion: string) {
+    const active = editorSuggestions
+    if (!active || active.placementId !== row.placement.id) return
+    const sourceNode = effectiveNodeById(row.node.id) ?? row.node
+    const content = document.getElementById('item-' + row.placement.id)?.querySelector<HTMLElement>('[data-testid="node-content"]')
+    const text = content?.textContent ?? sourceNode.text.text
+    const start = Math.max(0, Math.min(active.start, text.length))
+    const end = Math.max(start, Math.min(active.end, text.length))
+    const nextText = text.slice(0, start) + suggestion + text.slice(end)
+    const doc = reconcileReferences(applyTextEdit(sourceNode.text, nextText), currentNodeList())
+    const caret = start + suggestion.length
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    setEditorSuggestions(null)
+    setPendingFocus({ placementId: row.placement.id, start: caret, end: caret, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId: row.placement.id,
+        beforeCursor: { placementId: row.placement.id, start, end },
+      },
+      { placementId: row.placement.id, start: caret, end: caret },
+      { focusSelection: { start: caret, end: caret } },
+    )
+  }
+
+  function addFilterToken(token: string) {
+    setQuery(previous => {
+      const trimmed = previous.trim()
+      if (!trimmed) return token
+      const tokens = trimmed.split(/\s+/)
+      if (tokens.some(item => item.toLowerCase() === token.toLowerCase())) return previous
+      return trimmed + ' ' + token
+    })
+    setEditorSuggestions(null)
   }
 
   function addChild(parentId: PlacementId) {
-    void commit({ op: 'createPlacement', parentPlacementId: parentId, rank: 'z' }, { placementId: parentId, start: 0 })
+    const last = children(current.current, parentId).at(-1)
+    const rank = rankBetween(last?.rank, undefined)
+    commit({ op: 'createPlacement', parentPlacementId: parentId, rank }, { placementId: parentId, start: 0, end: 0 })
   }
 
+  function movePlacement(placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) {
+    commit({ op: 'movePlacement', placementId, parentPlacementId, rank }, {
+      placementId,
+      start: selection.start,
+      end: selection.end,
+    })
+  }
 
-  function toggleMirror(row: Row) {
-    const occurrences = workspace.placements.filter(p => p.nodeId === row.node.id)
-    if (occurrences.length > 1) void commit({ op: 'detachMirror', placementId: row.placement.id }, { placementId: row.placement.id, start: 0 })
-    else void commit({ op: 'createMirror', nodeId: row.node.id, parentPlacementId: workspace.rootPlacementId, rank: 'z' }, { placementId: row.placement.id, start: 0 })
+  function nodeDescendants(nodeId: NodeId): Set<NodeId> {
+    const result = new Set<NodeId>([nodeId])
+    const byParent = new Map<NodeId, NodeId[]>()
+    for (const edge of effectiveWorkspace.edges) {
+      const list = byParent.get(edge.parentNodeId) ?? []
+      list.push(edge.childNodeId)
+      byParent.set(edge.parentNodeId, list)
+    }
+    const queue = [nodeId]
+    while (queue.length) {
+      const id = queue.pop()!
+      for (const child of byParent.get(id) ?? []) {
+        if (result.has(child)) continue
+        result.add(child)
+        queue.push(child)
+      }
+    }
+    const byPlacement = new Map<PlacementId, PlacementId[]>()
+    for (const placement of effectiveWorkspace.placements) {
+      if (!placement.parentPlacementId) continue
+      const list = byPlacement.get(placement.parentPlacementId) ?? []
+      list.push(placement.id)
+      byPlacement.set(placement.parentPlacementId, list)
+    }
+    const stack = effectiveWorkspace.placements.filter(placement => placement.nodeId === nodeId).map(placement => placement.id)
+    const seen = new Set<PlacementId>()
+    while (stack.length) {
+      const placementId = stack.pop()!
+      if (seen.has(placementId)) continue
+      seen.add(placementId)
+      for (const childId of byPlacement.get(placementId) ?? []) {
+        const child = effectiveWorkspace.placements.find(placement => placement.id === childId)
+        if (child?.nodeId) result.add(child.nodeId)
+        stack.push(childId)
+      }
+    }
+    return result
+  }
+
+  function mirrorDestinations(sourceNodeId: NodeId) {
+    const forbidden = nodeDescendants(sourceNodeId)
+    const result: Array<{ id: PlacementId; label: string }> = [{ id: effectiveWorkspace.rootPlacementId, label: 'Home' }]
+    const seen = new Set<PlacementId>()
+    const walk = (parentId: PlacementId, names: string[]) => {
+      for (const placement of children(effectiveWorkspace, parentId)) {
+        if (seen.has(placement.id)) continue
+        seen.add(placement.id)
+        const node = placement.nodeId ? effectiveNodes.get(placement.nodeId) : undefined
+        if (!node) continue
+        const pathNames = [...names, node.text.text || 'Untitled']
+        if (!forbidden.has(node.id)) result.push({ id: placement.id, label: ['Home', ...pathNames].join(' / ') })
+        walk(placement.id, pathNames)
+      }
+    }
+    walk(effectiveWorkspace.rootPlacementId, [])
+    return result
+  }
+
+  function openMirrorPicker(row: Row) {
+    setMirrorMenuFor(null)
+    setMirrorPicker(row)
+  }
+
+  function detachMirrorRow(row: Row) {
+    setMirrorMenuFor(null)
+    commit({ op: 'detachMirror', placementId: row.placement.id }, { placementId: row.placement.id, start: 0, end: 0 })
+  }
+
+  function removeOccurrence(row: Row) {
+    setMirrorMenuFor(null)
+    const index = displayRows.findIndex(item => item.placement.id === row.placement.id)
+    const previous = index > 0 ? displayRows[index - 1] : undefined
+    const caret = previous
+      ? { placementId: previous.placement.id, start: previous.node.text.text.length, end: previous.node.text.text.length }
+      : { placementId: null, start: 0, end: 0 }
+    commit({ op: 'deletePlacement', placementId: row.placement.id, mode: 'location' }, caret)
+  }
+
+  function confirmDeleteAll(row: Row) {
+    setMirrorMenuFor(null)
+    setConfirmDelete(row)
+  }
+
+  function deleteAllMirrors(row: Row) {
+    setConfirmDelete(null)
+    commit({ op: 'deletePlacement', placementId: row.placement.id, mode: 'allMirrors' }, {
+      placementId: null,
+      start: 0,
+      end: 0,
+    })
+  }
+
+  function createMirrorAt(row: Row, destinationId: PlacementId) {
+    const last = children(current.current, destinationId).at(-1)
+    const rank = rankBetween(last?.rank, undefined)
+    setMirrorPicker(null)
+    commit({ op: 'createMirror', nodeId: row.node.id, parentPlacementId: destinationId, rank }, {
+      placementId: row.placement.id,
+      start: 0,
+      end: 0,
+    })
   }
 
   function toggleBoard() {
     if (!rootNode) return
-    void commit({ op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: rootNode.layoutMode === 'board' ? 'list' : 'board' }, { placementId: root, start: 0 })
+    commit(
+      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: rootNode.layoutMode === 'board' ? 'list' : 'board' },
+      { placementId: root, start: 0, end: 0 },
+    )
   }
 
+  function startRowDrag(event: ReactPointerEvent<HTMLButtonElement>, row: Row) {
+    const source = event.currentTarget.closest<HTMLElement>('[data-testid="node-row"]')
+    if (!source) return
+    beginPointerDrag({
+      kind: 'row',
+      placementId: row.placement.id,
+      source,
+      event,
+      getMove: target => resolveDrop(current.current, row.placement.id, target),
+      onDrop: (move, selection) => movePlacement(row.placement.id, move.parentPlacementId, move.rank, selection),
+    })
+  }
 
-
-  function rowCommand(e: KeyboardEvent<HTMLDivElement>, row: Row, composing: boolean) {
-    if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return
-    const { placement, node } = row
+  function rowCommand(event: KeyboardEvent<HTMLDivElement>, row: Row, composing: boolean, currentText: string) {
+    if (composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    const { placement } = row
+    const node = effectiveNodeById(row.node.id) ?? row.node
     const selection = selectionOffset()
-    if ((e.metaKey || e.ctrlKey) && ['b', 'i', 'u'].includes(e.key.toLowerCase())) {
-      e.preventDefault()
+    const key = event.key.toLowerCase()
+
+    if (picker && picker.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
+      const candidates = linkCandidates(currentNodeList(), picker.nodeId, picker.query)
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (candidates.length) {
+          const delta = event.key === 'ArrowDown' ? 1 : -1
+          setPicker(previous => previous ? { ...previous, active: (Math.min(previous.active, candidates.length - 1) + delta + candidates.length) % candidates.length } : previous)
+        }
+        return
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault()
+        const target = candidates[activePickerIndex]
+        if (target) chooseReference(target)
+        else setPicker(null)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setPicker(null)
+        return
+      }
+    }
+
+    if (editorSuggestions && editorSuggestions.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
+      const items = editorSuggestions.items
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setEditorSuggestions(null)
+        return
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (items.length) {
+          const currentIndex = Math.min(editorSuggestions.index, items.length - 1)
+          const step = event.key === 'ArrowDown' ? 1 : -1
+          setEditorSuggestions({ ...editorSuggestions, index: (currentIndex + step + items.length) % items.length })
+        }
+        return
+      }
+      if (((event.key === 'Enter' && !event.shiftKey && !event.altKey) || (event.key === 'Tab' && !event.shiftKey)) && items.length) {
+        event.preventDefault()
+        applyEditorSuggestion(row, items[Math.min(editorSuggestions.index, items.length - 1)] ?? items[0])
+        return
+      }
+    }
+
+    if ((event.metaKey || event.ctrlKey) && ['b', 'i', 'u'].includes(key)) {
+      event.preventDefault()
       if (selection.start === selection.end) return
-      const kind = e.key.toLowerCase() === 'b' ? 'bold' : e.key.toLowerCase() === 'i' ? 'italic' : 'underline'
-      const marks = [...node.text.marks, { kind, start: selection.start, end: selection.end } as const]
-      void commit({ op: 'editText', nodeId: node.id, text: { ...node.text, marks }, placementId: placement.id }, { placementId: placement.id, start: selection.start, end: selection.end })
+      const kind: FormatKind = key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline'
+      applyFormat({ placementId: placement.id, nodeId: node.id, start: selection.start, end: selection.end }, kind)
       return
     }
-    if (e.key === 'Enter' && e.shiftKey) {
-      e.preventDefault()
-      setOpenNotes(previous => new Set(previous).add(placement.id))
-      document.querySelector<HTMLTextAreaElement>(`[data-testid="node-note"][data-note-placement-id="${placement.id}"]`)?.focus()
+    if (event.key === 'Enter' && event.shiftKey) {
+      event.preventDefault()
+      openNote(placement.id, node)
       return
     }
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault()
-      void commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start })
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start })
       return
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
       const offset = selection.start
-      const text = e.currentTarget.textContent ?? node.text.text
-      const hasChildren = children(workspace, placement.id).length > 0
+      const text = currentText || node.text.text
+      const latest = current.current
+      const hasChildren = children(latest, placement.id).length > 0
       const atEnd = offset === text.length
-      const parentId = placement.collapsed || !hasChildren || !atEnd ? placement.parentPlacementId ?? workspace.rootPlacementId : placement.id
-      const siblings = children(workspace, parentId)
-      const index = siblings.findIndex(p => p.id === placement.id)
+      const parentId = placement.collapsed || !hasChildren || !atEnd ? placement.parentPlacementId ?? latest.rootPlacementId : placement.id
+      const siblings = children(latest, parentId)
+      const index = siblings.findIndex(sibling => sibling.id === placement.id)
       const before = parentId === placement.id ? undefined : siblings[index]?.rank
       const after = parentId === placement.id ? siblings[0]?.rank : siblings[index + 1]?.rank
       const rank = rankBetween(before, after)
       const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
       const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
-      const optimistic = structuredClone(workspace)
+      const optimistic = structuredClone(latest)
+      const optimisticNode = optimistic.nodes.find(candidate => candidate.id === node.id)
+      if (optimisticNode) optimisticNode.text = applyTextEdit(node.text, text.slice(0, offset))
       optimistic.nodes.push({ id: newNodeId, text: { text: text.slice(offset), marks: [] }, note: { text: '', marks: [] }, completedAt: null, layoutMode: 'list' })
       optimistic.placements.push({ id: newPlacementId, parentPlacementId: parentId, nodeId: newNodeId, childEdgeId: null, kind: 'mirror', rank, collapsed: false })
       current.current = optimistic
       setWorkspace(optimistic)
-      setPendingCaret({ placementId: newPlacementId, start: 0, end: 0 })
-      void commit({ op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId })
+      setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
+      commit({ op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId })
       return
     }
-    if (e.key === 'Tab') {
-      e.preventDefault()
-      const parentId = placement.parentPlacementId ?? workspace.rootPlacementId
-      const siblings = children(workspace, parentId)
-      const index = siblings.findIndex(p => p.id === placement.id)
-      const previous = siblings[index - 1]
-      if (!e.shiftKey && previous) {
-        void commit({ op: 'movePlacement', placementId: placement.id, parentPlacementId: previous.id, rank: 'z' }, { placementId: placement.id, start: selection.start })
-      } else if (e.shiftKey) {
-        const grandparent = workspace.placements.find(p => p.id === parentId)?.parentPlacementId
-        if (grandparent) void commit({ op: 'movePlacement', placementId: placement.id, parentPlacementId: grandparent, rank: 'z' }, { placementId: placement.id, start: selection.start })
+    if (event.key === 'Tab') {
+      event.preventDefault()
+      const latest = current.current
+      const parentId = placement.parentPlacementId ?? latest.rootPlacementId
+      if (!event.shiftKey) {
+        const siblings = children(latest, parentId)
+        const index = siblings.findIndex(sibling => sibling.id === placement.id)
+        const previous = siblings[index - 1]
+        if (!previous) return
+        const lastChild = children(latest, previous.id).filter(candidate => candidate.id !== placement.id).at(-1)
+        movePlacement(placement.id, previous.id, rankBetween(lastChild?.rank, undefined), selection)
+      } else {
+        const parentPlacement = latest.placements.find(candidate => candidate.id === parentId)
+        const grandparent = parentPlacement?.parentPlacementId
+        if (!parentPlacement || !grandparent) return
+        const grandSiblings = children(latest, grandparent)
+        const parentIndex = grandSiblings.findIndex(candidate => candidate.id === parentId)
+        const next = parentIndex >= 0 ? grandSiblings[parentIndex + 1] : undefined
+        movePlacement(placement.id, grandparent, rankBetween(parentPlacement.rank, next?.rank), selection)
       }
       return
     }
-    if (e.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
-      e.preventDefault()
-      const siblings = displayRows
-      const index = siblings.findIndex(r => r.placement.id === placement.id)
-      const previous = siblings[index - 1]
-      if (previous && !node.text.text && children(workspace, placement.id).length === 0) {
-        void commit({ op: 'deletePlacement', placementId: placement.id }, { placementId: previous.placement.id, start: previous.node.text.text.length })
+    if (event.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
+      event.preventDefault()
+      const list = displayRows
+      const index = list.findIndex(candidate => candidate.placement.id === placement.id)
+      const previous = list[index - 1]
+      const latest = current.current
+      const hasChildren = children(latest, placement.id).length > 0
+      if (previous && !node.text.text && !hasChildren) {
+        const previousNode = effectiveNodeById(previous.node.id) ?? previous.node
+        commit(
+          { op: 'deletePlacement', placementId: placement.id, mode: 'location' },
+          { placementId: previous.placement.id, start: previousNode.text.text.length, end: previousNode.text.text.length },
+        )
       }
       return
     }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const index = displayRows.findIndex(r => r.placement.id === placement.id)
-      const next = displayRows[index + (e.key === 'ArrowDown' ? 1 : -1)]
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const index = displayRows.findIndex(candidate => candidate.placement.id === placement.id)
+      const next = displayRows[index + (event.key === 'ArrowDown' ? 1 : -1)]
       if (next) {
-        e.preventDefault()
+        event.preventDefault()
         restoreCaret(next.placement.id, selection.start)
       }
+    }
+  }
+
+  function renderNodeRow(row: Row, chrome: NodeRowChrome = {}) {
+    const suggestionState = editorSuggestions?.placementId === row.placement.id
+      ? {
+          items: editorSuggestions.items,
+          activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
+          onPick: (item: string) => applyEditorSuggestion(row, item),
+          onHover: (index: number) => setEditorSuggestions(previous => previous && previous.placementId === row.placement.id ? { ...previous, index } : previous),
+        }
+      : undefined
+    return <NodeRow
+      key={row.placement.id}
+      row={row}
+      nodes={effectiveNodes}
+      hasChildren={children(effectiveWorkspace, row.placement.id).length > 0}
+      occurrenceCount={effectiveWorkspace.placements.filter(placement => placement.nodeId === row.node.id).length}
+      noteOpen={openNotes.has(row.placement.id)}
+      searchQuery={parsedQuery}
+      searchHit={filtered?.hits.has(row.placement.id) ?? false}
+      chrome={chrome}
+      mirrorMenuOpen={mirrorMenuFor === row.placement.id}
+      suggestions={suggestionState}
+      onToggleCollapse={placementId => {
+        const latest = current.current
+        const target = latest.placements.find(placement => placement.id === placementId)
+        if (target) commit({ op: 'setCollapsed', placementId, value: !target.collapsed })
+      }}
+      onZoom={go}
+      onToggleMirrorMenu={placementId => setMirrorMenuFor(previous => previous === placementId ? null : placementId)}
+      onCreateMirror={openMirrorPicker}
+      onDetachMirror={detachMirrorRow}
+      onRemoveOccurrence={removeOccurrence}
+      onDeleteAllMirrors={confirmDeleteAll}
+      onTextInput={handleTextInput}
+      onTextKeyDown={rowCommand}
+      onLinkQuery={handleLinkQuery}
+      onSuggest={updateEditorSuggestions}
+      onTextBlur={placementId => setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)}
+      onFilterToken={addFilterToken}
+      onNoteChange={handleNoteInput}
+      onNoteExit={(placementId, node) => closeNote(placementId, node)}
+      onNavigate={navigateToNode}
+    />
+  }
+
+  const renderItems: Array<{ row: Row; inlineBoard: boolean }> = []
+  if (query.trim()) {
+    for (const row of displayRows) renderItems.push({ row, inlineBoard: false })
+  } else {
+    let skipDepth: number | null = null
+    for (const row of displayRows) {
+      if (skipDepth !== null && row.depth > skipDepth) continue
+      skipDepth = null
+      const inlineBoard = row.node.layoutMode === 'board' && !row.placement.collapsed
+      renderItems.push({ row, inlineBoard })
+      if (inlineBoard) skipDepth = row.depth
     }
   }
 
@@ -218,36 +969,95 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     <aside><header><Brand />LoomTree</header><button title="Workspace" onClick={() => go(workspace.rootPlacementId)}><Icon name="home" size={18} /> Home</button></aside>
     <main data-testid="outliner-root" data-root-placement-id={root}>
       <div className="toolbar">
-        <input data-testid="search-input" type="search" aria-label="Search" placeholder="Search" value={query} onChange={e => setQuery(e.target.value)} />
+        <SearchControls
+          value={query}
+          onChange={value => {
+            setQuery(value)
+            setEditorSuggestions(null)
+            setPicker(null)
+            setMirrorMenuFor(null)
+          }}
+          workspace={effectiveWorkspace}
+          query={parsedQuery}
+          showCompleted={showCompleted}
+          onShowCompletedChange={value => {
+            setShowCompleted(value)
+            saveShowCompleted(value)
+          }}
+        />
         {rootNode && <button title="Toggle Board" onClick={toggleBoard}>{rootNode.layoutMode === 'board' ? 'List' : 'Board'}</button>}
+        <Interchange onImported={handleImported} />
         <nav data-testid="breadcrumbs" aria-label="Breadcrumbs">
-          <a href="#/root-placement" data-testid="breadcrumb-item" data-placement-id={workspace.rootPlacementId} onClick={e => { e.preventDefault(); go(workspace.rootPlacementId) }}><Icon name="home" size={15} />Home</a>
-          {root !== workspace.rootPlacementId && path(workspace, root).map(id => <span key={id}><Icon name="right" size={12} /><a href={'#/' + id} data-testid="breadcrumb-item" data-placement-id={id} onClick={e => { e.preventDefault(); go(id) }}>{nodes.get(workspace.placements.find(p => p.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}</a></span>)}
+          <a href="#/root-placement" data-testid="breadcrumb-item" data-placement-id={workspace.rootPlacementId} onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}><Icon name="home" size={15} />Home</a>
+          {root !== workspace.rootPlacementId && path(workspace, root).map(id => <span key={id}><Icon name="right" size={12} /><a href={'#/' + id} data-testid="breadcrumb-item" data-placement-id={id} onClick={event => { event.preventDefault(); go(id) }}>{effectiveNodes.get(workspace.placements.find(placement => placement.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}</a></span>)}
         </nav>
       </div>
       {error && <div role="alert">{error}</div>}
       <article>
         {root === workspace.rootPlacementId && <Landscape />}
         {rootNode && <h1>{rootNode.text.text || 'Untitled'}</h1>}
-        <div className={rootNode?.layoutMode === 'board' ? 'outline board' : 'outline'}>
-          {displayRows.map(row => <div className={'row' + (row.node.completedAt ? ' done' : '')} key={row.placement.id} id={'item-' + row.placement.id} data-testid="node-row" data-placement-id={row.placement.id} data-node-id={row.node.id} data-depth={row.depth} data-collapsed={row.placement.collapsed}>
-            <div className="line" style={{ marginLeft: row.depth * 30 }}>
-              {children(workspace, row.placement.id).length ? <button className="expand" data-testid="node-toggle" aria-label="Toggle collapse" onClick={() => void commit({ op: 'setCollapsed', placementId: row.placement.id, value: !row.placement.collapsed })}><Icon name={row.placement.collapsed ? 'right' : 'down'} size={14} /></button> : <span className="expand" />}
-              <a className="dot" href={'#/' + row.placement.id} data-testid="node-bullet" aria-label="Zoom" onClick={e => { e.preventDefault(); go(row.placement.id) }}><i /></a>
-              <button title={workspace.placements.filter(p => p.nodeId === row.node.id).length > 1 ? 'Detach Mirror' : 'Mirror'} onClick={() => toggleMirror(row)}>{workspace.placements.filter(p => p.nodeId === row.node.id).length > 1 ? 'Detach' : 'Mirror'}</button>
-              <div className="body"><PlainTextEditor node={row.node} onChange={text => editText(row.node, text)} onCommand={(e, composing) => rowCommand(e, row, composing)} />
-                {(row.node.note.text || openNotes.has(row.placement.id)) && <textarea data-testid="node-note" data-note-placement-id={row.placement.id} aria-label="Edit note" value={row.node.note.text} onChange={e => editNote(row.node, e.target.value)} />}
-                {query.trim() && filtered.hits.has(row.placement.id) && <div className="search-preview">{highlight(row.node.text.text, query).map((part, index) => part.hit ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>)}</div>}
-                {row.node.text.marks.length > 0 && <RichPreview node={row.node} />}
-              </div>
-            </div>
-          </div>)}
+        {rootNode && <BacklinksPanel nodeId={rootNode.id} nodes={effectiveNodes} revision={workspace} onOpenSource={navigateToNode} />}
+        <div className={isBoardRoot ? 'outline board' : 'outline'}>
+          {isBoardRoot && rootPlacement
+            ? <Board
+                workspace={effectiveWorkspace}
+                boardPlacement={rootPlacement}
+                nodes={effectiveNodes}
+                baseDepth={0}
+                showCompleted={showCompleted}
+                renderRow={renderNodeRow}
+                onAddChild={addChild}
+                onMovePlacement={movePlacement}
+              />
+            : renderItems.map(({ row, inlineBoard }) => {
+                const chrome: NodeRowChrome = query.trim() ? {} : {
+                  dragKind: 'row',
+                  dragId: row.placement.id,
+                  handle: <DragHandle onPointerDown={event => startRowDrag(event, row)} />,
+                }
+                return <Fragment key={row.placement.id}>
+                  {renderNodeRow(row, chrome)}
+                  {inlineBoard && <Board
+                    workspace={effectiveWorkspace}
+                    boardPlacement={row.placement}
+                    nodes={effectiveNodes}
+                    baseDepth={row.depth + 1}
+                    showCompleted={showCompleted}
+                    inline
+                    renderRow={renderNodeRow}
+                    onAddChild={addChild}
+                    onMovePlacement={movePlacement}
+                  />}
+                </Fragment>
+              })}
         </div>
-        <button onClick={() => addChild(root)}><Icon name="plus" size={17} /> Add bullet</button>
+        {!isBoardRoot && <button onClick={() => addChild(root)}><Icon name="plus" size={17} /> Add bullet</button>}
       </article>
+      {picker && (
+        <InternalLinkPicker
+          query={picker}
+          activeIndex={activePickerIndex}
+          nodes={effectiveNodeList}
+          onActive={index => setPicker(previous => previous ? { ...previous, active: index } : previous)}
+          onChoose={chooseReference}
+          onClose={() => setPicker(null)}
+        />
+      )}
+      <SelectionToolbar onFormat={applyFormat} onLink={applyLinkSelection} />
     </main>
+    {mirrorPicker && <MirrorPicker
+      source={mirrorPicker}
+      locations={mirrorDestinations(mirrorPicker.node.id)}
+      onChoose={destinationId => createMirrorAt(mirrorPicker, destinationId)}
+      onClose={() => setMirrorPicker(null)}
+    />}
+    {confirmDelete && <ConfirmDelete
+      row={confirmDelete}
+      onCancel={() => setConfirmDelete(null)}
+      onConfirm={() => deleteAllMirrors(confirmDelete)}
+    />}
   </div>
 }
 
 const mount = createRoot(document.getElementById('root')!)
-connect().then(db => mount.render(<App db={db} />)).catch(e => mount.render(<article><h1>Storage unavailable</h1><p>{String(e)}</p></article>))
+connect().then(db => mount.render(<App db={db} />)).catch(error => mount.render(<article><h1>Storage unavailable</h1><p>{String(error)}</p></article>))

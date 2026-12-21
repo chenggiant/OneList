@@ -1,0 +1,229 @@
+.row {
+  --height: 28px;
+  --font: 16px;
+  --weight: 400;
+}
+.row .line {
+  min-height: var(--height);
+  align-items: flex-start;
+}
+.row .expand,
+.row .dot {
+  height: var(--height);
+}
+.row .body {
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+}
+.row .mirror-button {
+  flex: none;
+  margin-top: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--muted);
+  border-radius: 5px;
+}
+.row .mirror-button:hover {
+  background: #142e2310;
+  color: #182b22;
+}
+.row .editor {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  line-height: 28px;
+  font-size: 16px;
+  letter-spacing: -0.15px;
+  min-width: 0;
+}
+.row .editor > .plain-content,
+.row .editor > .rich-preview {
+  grid-area: 1 / 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  font-size: 16px;
+  line-height: 28px;
+  letter-spacing: -0.15px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.row .editor > .plain-content {
+  color: inherit;
+  caret-color: var(--green);
+}
+.row .editor.has-preview:not(:focus-within) > .plain-content {
+  color: transparent;
+  caret-color: transparent;
+}
+.row .editor > .rich-preview {
+  color: inherit;
+  pointer-events: none;
+  opacity: 1;
+}
+.row .editor.has-preview:focus-within > .rich-preview {
+  opacity: 0;
+}
+.row .editor > .rich-preview a {
+  pointer-events: auto;
+  color: var(--green);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.row .editor > .rich-preview b {
+  font-weight: 650;
+}
+.row .done .editor > .rich-preview {
+  text-decoration: line-through;
+  color: #a2a9a5;
+}
+.row .note-editor {
+  display: block;
+  width: 100%;
+  min-height: 19px;
+  margin: 1px 0 4px;
+  padding: 0;
+  font: 14px/19px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #5f6662;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.row .note-editor:focus {
+  color: inherit;
+}
+.row .search-preview {
+  margin: 2px 0 4px;
+}
+.internal-link-picker {
+  position: fixed;
+  z-index: 30;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px;
+  font-size: 13px;
+  line-height: 18px;
+  color: #303832;
+  background: white;
+  border: 1px solid #e4e9e6;
+  border-radius: 10px;
+  box-shadow:
+    0 8px 30px #10291d1c,
+    0 2px 6px #10291d0a;
+}
+.picker-option {
+  padding: 6px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.picker-option.selected,
+.picker-option:hover {
+  color: #1d6d54;
+  background: #e6f2ec;
+}
+.picker-empty {
+  padding: 7px 9px;
+  color: var(--muted);
+}
+.selection-toolbar {
+  position: fixed;
+  z-index: 31;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  max-width: 330px;
+  padding: 3px;
+  font-size: 13px;
+  line-height: 18px;
+  color: white;
+  background: #1f2b26;
+  border-radius: 8px;
+  box-shadow:
+    0 6px 22px #10291d33,
+    0 1px 4px #10291d1f;
+}
+.selection-toolbar button {
+  min-width: 26px;
+  padding: 4px 7px;
+  color: white;
+  border-radius: 5px;
+}
+.selection-toolbar button:hover {
+  color: white;
+  background: #ffffff26;
+}
+.selection-toolbar .link-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+}
+.selection-toolbar input {
+  width: 154px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #26302b;
+  background: white;
+  border-radius: 4px;
+}
+.selection-toolbar .link-error {
+  display: inline-block;
+  padding: 2px 5px;
+  font-size: 11px;
+  color: #ffd7cf;
+  background: #5c2a24;
+  border-radius: 4px;
+}
+.backlinks {
+  margin: 12px 0 18px;
+  padding: 10px 12px;
+  background: #fafbfa;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.backlinks h2 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+.backlinks ul {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.backlinks button {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 13px;
+  text-align: left;
+}
+.backlinks .backlink-ref {
+  color: var(--muted);
+  font-size: 12px;
+}
+.backlinks-empty {
+  margin: 0;
+  font-size: 12px;
+}

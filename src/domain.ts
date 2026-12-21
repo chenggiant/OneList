@@ -30,17 +30,16 @@ export type Cursor = { placementId: PlacementId | null; start: number; end: numb
 export type Command =
   | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId }
   | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
-  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
   | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: 'list' | 'board' }
   | { op: 'createMirror'; nodeId: NodeId; parentPlacementId: PlacementId; rank: string }
   | { op: 'detachMirror'; placementId: PlacementId }
   | { op: 'rebuildBacklinks'; nodeId: NodeId }
-  | { op: 'editText'; nodeId: NodeId; text: RichText; placementId?: PlacementId }
-  | { op: 'editNote'; nodeId: NodeId; note: RichText; placementId?: PlacementId }
+  | { op: 'editText'; nodeId: NodeId; text: RichText; placementId?: PlacementId; typingGroup?: string; beforeCursor?: Cursor }
+  | { op: 'editNote'; nodeId: NodeId; note: RichText; placementId?: PlacementId; typingGroup?: string; beforeCursor?: Cursor }
   | { op: 'toggleCompleted'; nodeId: NodeId }
   | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
   | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
-  | { op: 'deletePlacement'; placementId: PlacementId }
+  | { op: 'deletePlacement'; placementId: PlacementId; mode?: 'location' | 'allMirrors' }
 export type CommandResult = { snapshot: Workspace; cursor: Cursor }
 
 export function isWorkspace(value: unknown): value is Workspace {
