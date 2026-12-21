@@ -65,6 +65,19 @@ test('repeated inserts at the end preserve order and leave unrelated ranks untou
   assert.deepEqual(untouched, original)
 })
 
+test('rankBetween accepts uppercase backend ranks in ASCII binary order', () => {
+  const ranks = ['0', '9', 'A', 'B', 'Z', 'a', 'aB', 'b']
+  assertValid(ranks)
+  for (let index = 1; index < ranks.length; index += 1) {
+    const rank = rankBetween(ranks[index - 1], ranks[index])
+    assert.match(rank, ascii)
+    assert.ok(ranks[index - 1] < rank && rank < ranks[index])
+  }
+  const after = rankBetween('a', undefined)
+  assert.equal(after, 'aa')
+  assert.equal(rankBetween('A', 'B'), 'Aa')
+})
+
 test('rankBetween rejects reversed or invalid bounds', () => {
   assert.throws(() => rankBetween('b', 'a'))
   assert.throws(() => rankBetween('a', 'a'))

@@ -9,6 +9,8 @@ import {
   suggestionsFor,
   trailingToken,
   removeQueryToken,
+  replaceTokenAtCaret,
+  tokenAtCaret,
 } from '../src/search.ts'
 import { children, visible } from '../src/workspace.ts'
 
@@ -135,6 +137,37 @@ test('mirror duplicates each appear with independent placement context', () => {
     ['pb', 'b', 0],
     ['m2', 'n', 1],
   ])
+})
+
+test('search autocomplete replaces the token at the caret and preserves the suffix and caret position', () => {
+  assert.deepEqual(tokenAtCaret('#pr Alpha', 3), { kind: 'tag', symbol: '#', prefix: 'pr', start: 0, end: 3 })
+  assert.deepEqual(tokenAtCaret('#project Alpha', 3), { kind: 'tag', symbol: '#', prefix: 'pr', start: 0, end: 8 })
+  assert.equal(tokenAtCaret('Alpha #pr Beta', 9)?.kind, 'tag')
+  assert.equal(tokenAtCaret('Pr #pr Alpha', 3), null)
+  assert.deepEqual(replaceTokenAtCaret('#pr Alpha', 3, '#project'), { value: '#project Alpha', caret: 8 })
+  assert.deepEqual(replaceTokenAtCaret('#project Alpha', 3, '#project'), { value: '#project Alpha', caret: 8 })
+  assert.deepEqual(replaceTokenAtCaret('Alpha #pr', 9, '#project'), { value: 'Alpha #project ', caret: 15 })
+  assert.deepEqual(replaceTokenAtCaret('Alpha #pr Beta', 9, '#project'), { value: 'Alpha #project Beta', caret: 14 })
+})
+
+test('search projection can keep an editing placement and its hidden ancestor path mounted', () => {
+  const workspace = makeWorkspace(
+    [
+      makeNode('group', 'Group', '', '2025-01-01T00:00:00Z'),
+      makeNode('hit', 'Alpha #idea', '', '2025-01-01T00:00:00Z'),
+      makeNode('other', 'Other #idea'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p-group', 'home', 'group', 'a', true),
+      makePlacement('p-hit', 'p-group', 'hit', 'a'),
+      makePlacement('p-other', 'home', 'other', 'b'),
+    ],
+  )
+  assert.deepEqual(searchRows(workspace, 'home', '#idea', { showCompleted: false }).rows.map(row => row.placement.id), ['p-other'])
+  const kept = searchRows(workspace, 'home', '#idea', { showCompleted: false, keepPlacementId: 'p-hit' })
+  assert.deepEqual(kept.rows.map(row => row.placement.id), ['p-group', 'p-hit', 'p-other'])
+  assert.deepEqual(kept.rows.map(row => row.depth), [0, 1, 0])
 })
 
 test('traversal uses binary ASCII rank order and vocabulary suggestions stay exact', () => {
