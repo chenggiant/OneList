@@ -2,7 +2,7 @@ import { memo, type CSSProperties, type KeyboardEvent, type PointerEvent as Reac
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
 import type { Row } from '../workspace'
 import type { Query } from '../search'
-import { Icon } from '../icons'
+import { BulletMark, ExpandTriangle, RowDotsIcon } from '../icons'
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
 import { referenceTitle } from './richText'
 import { RichPreview } from './RichPreview'
@@ -196,9 +196,18 @@ export const NodeRow = memo(function NodeRow({
   const hasPreview = displayDoc.marks.length > 0
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
+  const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
+  const isFolded = placement.collapsed && hasChildren
+  const isMirrored = occurrenceCount > 1
   return (
     <div
-      className={'row' + (node.completedAt ? ' done' : '') + (chrome.className ? ' ' + chrome.className : '')}
+      className={
+        'row'
+        + (node.completedAt ? ' done' : '')
+        + (isFolded ? ' folded' : '')
+        + (isMirrored ? ' mirrored' : '')
+        + (chrome.className ? ' ' + chrome.className : '')
+      }
       id={'item-' + placement.id}
       style={chrome.style}
       data-testid="node-row"
@@ -215,42 +224,68 @@ export const NodeRow = memo(function NodeRow({
         if (!(next instanceof Node) || !event.currentTarget.contains(next)) onRowBlur(placement.id)
       }}
     >
-      <div className="line" style={{ marginLeft: indent * 30 }}>
-        {hasChildren
-          ? <button type="button" className="expand" data-testid="node-toggle" aria-label="Toggle collapse" onClick={() => onToggleCollapse(placement.id)}><Icon name={placement.collapsed ? 'right' : 'down'} size={14} /></button>
-          : <span className="expand" />}
+      {!isBoardItem && indent > 0 && Array.from({ length: indent }, (_, level) => (
+        <span
+          key={level}
+          className="guide"
+          aria-hidden="true"
+          style={{ left: level * 36 + 9 }}
+        />
+      ))}
+      <div className="line" style={!isBoardItem && indent > 0 ? { marginLeft: indent * 36 } : undefined}>
+        <div className="row-gutter">
+          {chrome.handleKind && (
+            <DragHandle
+              label={chrome.handleLabel ?? (chrome.handleKind === 'card' ? 'Drag card' : 'Drag to move')}
+              onPointerDown={event => onDragStart(event, placement.id, chrome.handleKind!)}
+            />
+          )}
+          <div className="mirror-controls">
+            <button
+              type="button"
+              className="row-dots-btn"
+              title="Mirror options"
+              aria-label="Mirror options"
+              data-testid="mirror-menu-button"
+              aria-haspopup="true"
+              aria-expanded={mirrorMenuOpen}
+              onClick={event => {
+                event.stopPropagation()
+                onToggleMirrorMenu(placement.id)
+              }}
+            >
+              <RowDotsIcon />
+            </button>
+            {mirrorMenuOpen && <div className="row-menu" data-testid="mirror-menu">
+              <button type="button" onClick={() => onCreateMirror(row)}>Create mirror</button>
+              {occurrenceCount > 1 && <button type="button" onClick={() => onDetachMirror(row)}>Detach mirror</button>}
+              <button type="button" onClick={() => onRemoveOccurrence(row)}>Remove occurrence</button>
+              <button type="button" className="danger" onClick={() => onDeleteAllMirrors(row)}>Delete all mirrors</button>
+            </div>}
+          </div>
+          {hasChildren && (
+            <button
+              type="button"
+              className="expand"
+              data-testid="node-toggle"
+              aria-label="Toggle collapse"
+              onClick={() => onToggleCollapse(placement.id)}
+            >
+              <ExpandTriangle open={!placement.collapsed} />
+            </button>
+          )}
+        </div>
         <a
           className="dot"
           href={'#/' + placement.id}
           data-testid="node-bullet"
           aria-label="Zoom"
           onClick={event => { event.preventDefault(); onZoom(placement.id) }}
-        ><i /></a>
-        {chrome.handleKind && (
-          <DragHandle
-            label={chrome.handleLabel ?? (chrome.handleKind === 'card' ? 'Drag card' : 'Drag to move')}
-            onPointerDown={event => onDragStart(event, placement.id, chrome.handleKind!)}
-          />
-        )}
-        <div className="mirror-controls">
-          <button
-            type="button"
-            title="Mirror options"
-            data-testid="mirror-menu-button"
-            aria-haspopup="true"
-            aria-expanded={mirrorMenuOpen}
-            onClick={event => {
-              event.stopPropagation()
-              onToggleMirrorMenu(placement.id)
-            }}
-          >Mirror</button>
-          {mirrorMenuOpen && <div className="row-menu" data-testid="mirror-menu">
-            <button type="button" onClick={() => onCreateMirror(row)}>Create mirror</button>
-            {occurrenceCount > 1 && <button type="button" onClick={() => onDetachMirror(row)}>Detach mirror</button>}
-            <button type="button" onClick={() => onRemoveOccurrence(row)}>Remove occurrence</button>
-            <button type="button" className="danger" onClick={() => onDeleteAllMirrors(row)}>Delete all mirrors</button>
-          </div>}
-        </div>
+        >
+          <span className="bullet-halo">
+            <BulletMark mirrored={isMirrored} />
+          </span>
+        </a>
         <div className="body">
           <div className={'editor' + (hasPreview ? ' has-preview' : '')}>
             <PlainTextEditor

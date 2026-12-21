@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { isWorkspace, type Workspace } from './domain'
 import { focusFirstFocusable, trapTabKey } from './Modal'
+import { Icon } from './icons'
 import './interchange.css'
 
 type ImportFormat = 'auto' | 'opml' | 'plain'
@@ -278,8 +279,15 @@ export function Interchange({ onImported }: { onImported: (workspace: Workspace)
   const [open, setOpen] = useState(false)
   return (
     <>
-      <button type="button" data-testid="interchange-toggle" onClick={() => setOpen(true)}>
-        Import / Export
+      <button
+        type="button"
+        className="wf-icon-btn"
+        data-testid="interchange-toggle"
+        aria-label="Import / Export"
+        title="Import / Export"
+        onClick={() => setOpen(true)}
+      >
+        <Icon name="moreVertical" size={17} />
       </button>
       {open && <InterchangeDialog close={() => setOpen(false)} onImported={onImported} />}
     </>

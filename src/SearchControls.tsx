@@ -86,13 +86,13 @@ export function SearchControls({
   return (
     <div className="search-controls" data-testid="search-controls">
       <div className="search-field">
-        <Icon name="search" size={15} />
+        <Icon name="search" size={14} />
         <input
           ref={input}
           data-testid="search-input"
           type="search"
           aria-label="Search"
-          placeholder="Search, #tag, @mention, is:completed, -exclude"
+          placeholder="Search"
           value={value}
           onChange={(event) => {
             syncCaret(event.target)
@@ -120,15 +120,15 @@ export function SearchControls({
       </div>
       <button
         type="button"
-        className="filter-pill completion-pill"
+        className={'wf-icon-btn completion-pill' + (showCompleted ? ' active' : '')}
         data-testid="completed-visibility-toggle"
         data-state={showCompleted ? 'shown' : 'hidden'}
         aria-pressed={showCompleted}
-        title={showCompleted ? 'Hide completed nodes' : 'Show completed nodes'}
+        aria-label={showCompleted ? 'Hide completed' : 'Show completed'}
+        title={showCompleted ? 'Hide completed' : 'Show completed'}
         onClick={() => onShowCompletedChange(!showCompleted)}
       >
-        <Icon name="check" size={13} />
-        {showCompleted ? 'Hide completed' : 'Show completed'}
+        <Icon name="check" size={17} />
       </button>
       {open && (
         <div className="search-suggestions" role="listbox" aria-label="Tag and mention suggestions" data-testid="search-suggestions">

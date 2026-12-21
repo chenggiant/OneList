@@ -114,7 +114,7 @@ type Hit = { target: DropTarget; element: HTMLElement }
 
 function findDropTarget(kind: DragKind, x: number, y: number): Hit | null {
   const hit = document.elementFromPoint(x, y)
-  if (!(hit instanceof HTMLElement)) return null
+  if (!(hit instanceof Element)) return null
   if (kind === 'row') {
     const row = hit.closest<HTMLElement>('[data-drag-kind="row"]')
     const id = row?.dataset.dragId as PlacementId | undefined

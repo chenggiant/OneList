@@ -37,31 +37,31 @@ export function BacklinksPanel({ nodeId, nodes, revision, onOpenSource }: Props)
     return () => { active = false }
   }, [nodeId, revision])
 
+  if (!loaded || links.length === 0) return null
+
   return (
     <section className="backlinks" data-testid="backlinks" aria-label="Backlinks">
-      <h2>Backlinks{loaded && links.length ? ` (${links.length})` : ''}</h2>
-      {links.length === 0
-        ? <p className="backlinks-empty">No backlinks</p>
-        : <ul>
-          {links.map(link => {
-            const source = nodes.get(link.source_node_id as NodeId)
-            const title = source?.text.text || 'Untitled'
-            return (
-              <li key={link.source_node_id + ':' + link.start_offset}>
-                <button
-                  type="button"
-                  data-testid="backlink-item"
-                  data-source-node-id={link.source_node_id}
-                  title={link.display_text}
-                  onClick={() => onOpenSource(link.source_node_id as NodeId)}
-                >
-                  <span className="backlink-title">{title}</span>
-                  <span className="backlink-ref">{link.display_text}</span>
-                </button>
-              </li>
-            )
-          })}
-        </ul>}
+      <h2>Backlinks ({links.length})</h2>
+      <ul>
+        {links.map(link => {
+          const source = nodes.get(link.source_node_id as NodeId)
+          const title = source?.text.text || 'Untitled'
+          return (
+            <li key={link.source_node_id + ':' + link.start_offset}>
+              <button
+                type="button"
+                data-testid="backlink-item"
+                data-source-node-id={link.source_node_id}
+                title={link.display_text}
+                onClick={() => onOpenSource(link.source_node_id as NodeId)}
+              >
+                <span className="backlink-title">{title}</span>
+                <span className="backlink-ref">{link.display_text}</span>
+              </button>
+            </li>
+          )
+        })}
+      </ul>
     </section>
   )
 }

@@ -6,7 +6,7 @@ import { type Command, type CommandResult, type Cursor, type Node, type NodeId, 
 import { children, loadShowCompleted, path, saveShowCompleted, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
 import { parseQuery, searchRows, suggestionsFor, trailingToken } from './search'
-import { Brand, Icon, Landscape } from './icons'
+import { CrumbChevron, ExpandTriangle, Icon } from './icons'
 import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
 import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
 import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
@@ -272,6 +272,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [mirrorMenuFor, setMirrorMenuFor] = useState<PlacementId | null>(null)
   const [mirrorPicker, setMirrorPicker] = useState<Row | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<Row | null>(null)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarHomeOpen, setSidebarHomeOpen] = useState(true)
   const jobsRef = useRef<QueueJob[]>([])
   const pumpingRef = useRef(false)
   const localVersion = useRef(0)
@@ -1275,39 +1277,169 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     movePlacement,
   }
 
-  return <div className="app open">
-    <aside><header><Brand />LoomTree</header><button title="Workspace" onClick={() => go(workspace.rootPlacementId)}><Icon name="home" size={18} /> Home</button></aside>
-    <main data-testid="outliner-root" data-root-placement-id={root}>
-      <div className="toolbar">
-        <SearchControls
-          value={query}
-          onChange={value => {
-            setQuery(value)
-            setEditingPlacementId(null)
-            setEditorSuggestions(null)
-            setPicker(null)
-            setMirrorMenuFor(null)
-          }}
-          workspace={effectiveWorkspace}
-          query={parsedQuery}
-          showCompleted={showCompleted}
-          onShowCompletedChange={value => {
-            setShowCompleted(value)
-            saveShowCompleted(value)
-          }}
-        />
-        {rootNode && <button title="Toggle Board" onClick={toggleBoard}>{rootNode.layoutMode === 'board' ? 'List' : 'Board'}</button>}
-        <Interchange onImported={handleImported} />
-        <nav data-testid="breadcrumbs" aria-label="Breadcrumbs">
-          <a href="#/root-placement" data-testid="breadcrumb-item" data-placement-id={workspace.rootPlacementId} onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}><Icon name="home" size={15} />Home</a>
-          {root !== workspace.rootPlacementId && path(workspace, root).map(id => <span key={id}><Icon name="right" size={12} /><a href={'#/' + id} data-testid="breadcrumb-item" data-placement-id={id} onClick={event => { event.preventDefault(); go(id) }}>{effectiveNodes.get(workspace.placements.find(placement => placement.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}</a></span>)}
-        </nav>
+  const homeChildren = useMemo(
+    () => children(effectiveWorkspace, workspace.rootPlacementId),
+    [effectiveWorkspace, workspace.rootPlacementId],
+  )
+  const activePathSet = useMemo(
+    () => new Set<PlacementId>(root === workspace.rootPlacementId ? [] : path(effectiveWorkspace, root)),
+    [effectiveWorkspace, root, workspace.rootPlacementId],
+  )
+
+  return <div className={sidebarOpen ? 'app open' : 'app'}>
+    <aside
+      className="wf-sidebar"
+      aria-label="Sidebar"
+      aria-hidden={!sidebarOpen}
+      inert={!sidebarOpen}
+    >
+      <div className="wf-sidebar-top">
+        <button
+          type="button"
+          className="wf-icon-btn"
+          aria-label="Close sidebar"
+          title="Close sidebar"
+          onClick={() => setSidebarOpen(false)}
+        >
+          <Icon name="arrowLeft" size={17} />
+        </button>
       </div>
-      {error && <div role="alert">{error}</div>}
-      <article>
-        {root === workspace.rootPlacementId && <Landscape />}
-        {rootNode && <h1>{rootNode.text.text || 'Untitled'}</h1>}
-        {rootNode && <BacklinksPanel nodeId={rootNode.id} nodes={effectiveNodes} revision={workspace} onOpenSource={navigateToNode} />}
+      <nav className="wf-sidebar-nav" aria-label="Workspace tree">
+        <div className={'wf-sidebar-home-row' + (root === workspace.rootPlacementId ? ' active' : '')}>
+          <button
+            type="button"
+            className="wf-sidebar-toggle-caret"
+            aria-label={sidebarHomeOpen ? 'Collapse Home' : 'Expand Home'}
+            onClick={() => setSidebarHomeOpen(previous => !previous)}
+          >
+            <ExpandTriangle open={sidebarHomeOpen} />
+          </button>
+          <a
+            href="#/root-placement"
+            className="wf-sidebar-link"
+            title="Workspace"
+            onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}
+          >
+            <span>Home</span>
+          </a>
+        </div>
+        {sidebarHomeOpen && homeChildren.length > 0 && (
+          <div className="wf-sidebar-children">
+            {homeChildren.map(child => {
+              const childNode = child.nodeId ? effectiveNodes.get(child.nodeId) : undefined
+              if (!childNode || (!showCompleted && childNode.completedAt)) return null
+              const isActive = root === child.id || activePathSet.has(child.id)
+              return (
+                <a
+                  key={child.id}
+                  href={'#/' + child.id}
+                  className={'wf-sidebar-item' + (isActive ? ' active' : '')}
+                  onClick={event => { event.preventDefault(); go(child.id) }}
+                >
+                  <span className="wf-sidebar-dot" aria-hidden="true" />
+                  <span>{childNode.text.text || 'Untitled'}</span>
+                </a>
+              )
+            })}
+          </div>
+        )}
+      </nav>
+      <div className="wf-sidebar-footer">
+        <button
+          type="button"
+          className="wf-sidebar-new"
+          onClick={() => addChild(workspace.rootPlacementId)}
+        >
+          <Icon name="plus" size={14} /> New node
+        </button>
+      </div>
+    </aside>
+    <main data-testid="outliner-root" data-root-placement-id={root}>
+      <header className="toolbar">
+        <div className="wf-header-left">
+          {!sidebarOpen && (
+            <button
+              type="button"
+              className="wf-icon-btn"
+              aria-label="Open sidebar"
+              title="Open sidebar"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <Icon name="menu" size={18} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="wf-icon-btn"
+            aria-label="Back"
+            title="Back"
+            disabled={root === workspace.rootPlacementId}
+            onClick={() => go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)}
+          >
+            <Icon name="left" size={16} />
+          </button>
+          <nav className="crumbs" data-testid="breadcrumbs" aria-label="Breadcrumbs">
+            <a
+              href="#/root-placement"
+              data-testid="breadcrumb-item"
+              data-placement-id={workspace.rootPlacementId}
+              aria-label="Home"
+              title="Home"
+              onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}
+            >
+              <Icon name="home" size={16} />
+            </a>
+            {root !== workspace.rootPlacementId && path(workspace, root).map(id => (
+              <span key={id} className="crumb-seg">
+                <CrumbChevron />
+                <a
+                  href={'#/' + id}
+                  data-testid="breadcrumb-item"
+                  data-placement-id={id}
+                  onClick={event => { event.preventDefault(); go(id) }}
+                >
+                  {effectiveNodes.get(workspace.placements.find(placement => placement.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}
+                </a>
+              </span>
+            ))}
+          </nav>
+        </div>
+        <div className="wf-header-right">
+          <SearchControls
+            value={query}
+            onChange={value => {
+              setQuery(value)
+              setEditingPlacementId(null)
+              setEditorSuggestions(null)
+              setPicker(null)
+              setMirrorMenuFor(null)
+            }}
+            workspace={effectiveWorkspace}
+            query={parsedQuery}
+            showCompleted={showCompleted}
+            onShowCompletedChange={value => {
+              setShowCompleted(value)
+              saveShowCompleted(value)
+            }}
+          />
+          {rootNode && (
+            <button
+              type="button"
+              className={'wf-icon-btn' + (rootNode.layoutMode === 'board' ? ' active' : '')}
+              aria-label={rootNode.layoutMode === 'board' ? 'List' : 'Board'}
+              title={rootNode.layoutMode === 'board' ? 'Switch to List' : 'Switch to Board'}
+              onClick={toggleBoard}
+            >
+              <Icon name={rootNode.layoutMode === 'board' ? 'list' : 'board'} size={17} />
+            </button>
+          )}
+          <Interchange onImported={handleImported} />
+        </div>
+      </header>
+      {error && <div role="alert" className="wf-alert">{error}</div>}
+      <article className={isBoardRoot ? 'wf-page wf-page-board' : 'wf-page'}>
+        {rootNode && <h1 className="wf-page-title">{rootNode.text.text || 'Untitled'}</h1>}
+        {rootNode?.note.text && <p className="wf-page-note">{rootNode.note.text}</p>}
         <div className={isBoardRoot ? 'outline board' : 'outline'}>
           {query.trim()
             ? displayRows.map(row => renderNodeRow(row, {}))
@@ -1322,7 +1454,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 onAddChild={addChildStable}
               />}
         </div>
-        {!isBoardRoot && <button onClick={() => addChild(root)}><Icon name="plus" size={17} /> Add bullet</button>}
+        {!isBoardRoot && (
+          <button
+            type="button"
+            className="wf-add-child"
+            aria-label="Add bullet"
+            title="Add bullet"
+            onClick={() => addChild(root)}
+          >
+            <Icon name="plus" size={16} />
+          </button>
+        )}
+        {rootNode && <BacklinksPanel nodeId={rootNode.id} nodes={effectiveNodes} revision={workspace} onOpenSource={navigateToNode} />}
       </article>
       {picker && (
         <InternalLinkPicker

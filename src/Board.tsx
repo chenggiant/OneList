@@ -1,4 +1,5 @@
 import { memo, type ReactNode } from 'react'
+import { Icon } from './icons'
 import type { Placement, PlacementId } from './domain'
 import type { Row } from './workspace'
 import type { WorkspaceDerived } from './derived'
@@ -248,10 +249,11 @@ const BoardColumn = memo(function BoardColumn({
               type="button"
               className="board-add-card"
               data-testid="add-card"
+              aria-label="Add card"
               title="Add card"
               onClick={() => onAddChild(placement.id)}
             >
-              + Add card
+              <Icon name="plus" size={16} />
             </button>
           )}
         </div>
@@ -310,10 +312,11 @@ export const Board = memo(function Board({
           type="button"
           className="board-add-column"
           data-testid="add-column"
+          aria-label="Add column"
           title="Add column"
           onClick={() => onAddChild(boardPlacement.id)}
         >
-          + Add column
+          <Icon name="plus" size={18} />
         </button>
       )}
     </div>

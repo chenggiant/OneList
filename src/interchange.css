@@ -1,5 +1,5 @@
 .interchange-dialog {
-  width: min(580px, 94vw);
+  width: min(560px, 94vw);
   max-height: 88dvh;
 }
 
@@ -22,7 +22,8 @@
   font-size: 20px;
   line-height: 1;
   padding: 4px 8px;
-  color: var(--muted, #737a76);
+  border-radius: 50%;
+  color: var(--wf-text-tertiary);
 }
 
 .interchange-section {
@@ -30,13 +31,13 @@
   flex-direction: column;
   gap: 8px;
   padding-top: 12px;
-  border-top: 1px solid var(--line, #e9ebe8);
+  border-top: 1px solid var(--wf-border-secondary);
 }
 
 .interchange-section h3 {
   font-size: 14px;
-  font-weight: 650;
-  color: #26322c;
+  font-weight: 600;
+  color: var(--wf-text-primary);
   margin: 0;
 }
 
@@ -44,7 +45,7 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--muted, #737a76);
+  color: var(--wf-text-tertiary);
 }
 
 .interchange-sheet form {
@@ -62,16 +63,17 @@
 .interchange-field label {
   margin-top: 0;
   font-size: 12px;
-  font-weight: 550;
-  color: #526259;
+  font-weight: 500;
+  color: var(--wf-text-secondary);
 }
 
 .interchange-sheet select {
   width: 100%;
-  border-radius: 7px;
-  padding: 9px 10px;
-  border: 1px solid #dfe4df;
-  background: white;
+  border-radius: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--wf-border-primary);
+  background: var(--wf-bg-primary);
+  font-size: 13px;
 }
 
 .interchange-sheet input[type='file'] {
@@ -85,13 +87,16 @@
 }
 
 .interchange-actions .primary {
-  background: var(--green, #21785d);
-  color: white;
-  padding: 9px 16px;
+  background: var(--wf-text-tint);
+  color: #ffffff;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .interchange-actions .primary:hover {
-  background: #17674e;
+  background: var(--wf-text-sky);
+  color: #ffffff;
 }
 
 .interchange-export-grid {
@@ -101,25 +106,26 @@
 }
 
 .interchange-export-grid button {
-  padding: 9px 12px;
-  border: 1px solid #dfe4df;
-  border-radius: 7px;
-  background: #f8faf8;
-  color: #34453d;
+  padding: 8px 12px;
+  border: 1px solid var(--wf-border-primary);
+  border-radius: 6px;
+  background: var(--wf-bg-secondary);
+  color: var(--wf-text-secondary);
   font-size: 13px;
 }
 
 .interchange-export-grid button:hover {
-  border-color: #acc8b9;
-  background: white;
+  border-color: var(--wf-gray-400);
+  background: var(--wf-bg-primary);
+  color: var(--wf-text-primary);
 }
 
 .interchange-status {
   margin: 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: var(--light, #e6f2ec);
-  color: #1d6d54;
+  background: var(--light);
+  color: var(--wf-text-sky);
   font-size: 12px;
 }
 
@@ -127,7 +133,7 @@
   margin: 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: #fff0d1;
-  color: #7b4a12;
+  background: #fef2f2;
+  color: #991b1b;
   font-size: 12px;
 }

@@ -1,16 +1,21 @@
 const paths = {
+  menu: 'M4 6.5h16M4 12h16M4 17.5h16',
+  arrowLeft: 'M19 12H5m6-6-6 6 6 6',
   panel: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1M9 4v16',
-  home: 'M3 10 12 3l9 7v9q0 2-2 2h-5v-7h-4v7H5q-2 0-2-2Z',
+  home: 'M3.5 10.5 12 3.5l8.5 7V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-6h-5v6H5A1.5 1.5 0 0 1 3.5 19Z',
   inbox: 'M3 13 6 5h12l3 8v6H3ZM3 13h5l2 3h4l2-3h5',
   sun: 'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
-  search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0M16 16l5 5',
-  star: 'm12 2 3.1 6.4 7 1-5.1 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5.1-5 7-1Z',
+  search: 'M16.5 10.5a6 6 0 1 1-12 0 6 6 0 1 1 12 0M15 15l5 5',
+  star: 'm12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.3L12 17.5l-5.7 3 1.1-6.3-4.6-4.5 6.4-.9Z',
   plus: 'M12 5v14M5 12h14',
   close: 'M6 6l12 12M6 18 18 6',
   right: 'm9 5 7 7-7 7',
   left: 'm15 5-7 7 7 7',
   down: 'm5 9 7 7 7-7',
   more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
+  moreVertical: 'M12 5.5v.1m0 6.3v.1m0 6.3v.1',
+  list: 'M8 6.5h12M8 12h12M8 17.5h12M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01',
+  board: 'M4 5.5h4.5v13H4ZM10 5.5h4.5v9H10ZM16 5.5h4v11h-4Z',
   trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7',
   keyboard:
     'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15.5h8',
@@ -18,7 +23,7 @@ const paths = {
   layers: 'M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
   book: 'M12 6Q8 3 3 5v14q5-2 9 1 4-3 9-1V5q-5-2-9 1v14',
   archive: 'M3 4h18v4H3ZM5 8v12h14V8m-9 4h4',
-  check: 'm5 12 4.5 4.5L19 7',
+  check: 'm5 12.5 4.5 4.5L19 7',
   circle: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0m-13 0 3 3 5-6',
   link: 'M9 15l6-6M10 7l2-2a5 5 0 0 1 7 7l-2 2M7 10l-2 2a5 5 0 0 0 7 7l2-2',
   move: 'M4 12h15m-6-6 6 6-6 6',
@@ -32,7 +37,9 @@ const paths = {
   doc: 'M5 3h10l4 4v14H5ZM14 3v5h5M9 12h6m-6 4h5',
   edit: 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4',
 }
+
 export type Glyph = keyof typeof paths
+
 export function Icon({
   name,
   size = 18,
@@ -42,6 +49,7 @@ export function Icon({
   size?: number
   filled?: boolean
 }) {
+  const isDots = name === 'more' || name === 'moreVertical'
   return (
     <svg
       aria-hidden="true"
@@ -50,7 +58,7 @@ export function Icon({
       viewBox="0 0 24 24"
       fill={filled ? 'currentColor' : 'none'}
       stroke="currentColor"
-      strokeWidth={name === 'more' ? 3.4 : 1.75}
+      strokeWidth={isDots ? 2.6 : 1.5}
       strokeLinecap="round"
       strokeLinejoin="round"
     >
@@ -58,91 +66,53 @@ export function Icon({
     </svg>
   )
 }
-export function Brand() {
+
+export function ExpandTriangle({ open }: { open: boolean }) {
   return (
-    <svg width="27" height="27" viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M3 8 16 2 29 8 16 14Z" fill="#247c60" />
-      <path d="M3 12 16 18 29 12V17L16 23 3 17Z" fill="#369575" />
-      <path d="M3 21 16 27 29 21V25L16 31 3 25Z" fill="#78baa1" />
+    <svg
+      aria-hidden="true"
+      width="20"
+      height="20"
+      viewBox="0 0 20 20"
+      className={open ? 'wf-triangle open' : 'wf-triangle'}
+    >
+      <path
+        d="M13.75 9.56879C14.0833 9.76124 14.0833 10.2424 13.75 10.4348L8.5 13.4659C8.16667 13.6584 7.75 13.4178 7.75 13.0329L7.75 6.97072C7.75 6.58582 8.16667 6.34525 8.5 6.5377L13.75 9.56879Z"
+        fill="currentColor"
+      />
     </svg>
   )
 }
 
-// Deterministic ridge lines keep the small landscape identical on every render.
-function ridge(knots: number[], seed: number, trees = 0) {
-  let d = 'M0 110'
-  const noise = () => {
-    seed = (seed * 16807) % 2147483647
-    return seed / 2147483647
+export function BulletMark({ mirrored = false }: { mirrored?: boolean }) {
+  if (mirrored) {
+    return (
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18">
+        <path d="M9 4.5 L4.5 9 L9 13.5 L13.5 9 Z" fill="currentColor" />
+      </svg>
+    )
   }
-  for (let x = 0; x < 400; x += 2) {
-    const p = (x / 400) * (knots.length - 1),
-      a = Math.floor(p)
-    const y = (
-      knots[a] +
-      (knots[a + 1] - knots[a]) * (p - a) +
-      noise() * 2 +
-      Math.sin(x * 0.18) * 1.4
-    ).toFixed(1)
-    d += ' L' + x + ' ' + y
-    if (trees && noise() > 0.28)
-      d += ' l1 -' + (noise() * trees + 1).toFixed(1) + ' L' + (x + 2) + ' ' + y
-  }
-  return d + ' L400 110Z'
-}
-const hills = [
-  ['#e3eee8', ridge([108, 95, 77, 78, 53, 60, 40, 48, 30, 56, 60, 52, 74], 15)],
-  ['#c4ddd3', ridge([106, 98, 92, 80, 71, 60, 67, 65, 51, 67, 44, 39, 60], 22)],
-  ['#89b8a8', ridge([110, 105, 97, 90, 82, 72, 81, 88, 73, 65, 68, 47], 13, 4)],
-  ['#508e7e', ridge([110, 110, 104, 95, 92, 78, 82, 96, 91, 76, 70], 56, 6)],
-  ['#29685a', ridge([112, 114, 110, 104, 95, 89, 98, 105, 96, 91, 73], 33, 9)],
-]
-export function Landscape() {
   return (
-    <svg className="landscape" viewBox="0 0 400 110" aria-hidden="true">
-      <defs>
-        <linearGradient id="fade">
-          <stop stopColor="white" stopOpacity="0" />
-          <stop offset=".37" stopColor="white" />
-          <stop offset=".87" stopColor="white" />
-          <stop offset="1" stopColor="white" stopOpacity="0" />
-        </linearGradient>
-        <mask id="edge">
-          <rect width="400" height="110" fill="url(#fade)" />
-        </mask>
-        <path
-          id="pine"
-          d="M0 0-4 13-2 12-7 23-4 22-9 33-5 32-12 43-2 42-1 52H1L2 42 12 43 5 32 9 33 4 22 7 23 2 12 4 13Z"
-        />
-      </defs>
-      <g mask="url(#edge)">
-        <circle cx="279" cy="39" r="26" fill="#fad3a2" />
-        {hills.map(([fill, d]) => (
-          <path key={fill} fill={fill} d={d} />
-        ))}
-        <g fill="#205b50">
-          {[
-            [301, 78, 0.72],
-            [316, 66, 1],
-            [328, 75, 0.7],
-            [343, 53, 1.22],
-            [359, 67, 1],
-            [368, 45, 1.35],
-            [122, 90, 0.5],
-            [150, 80, 0.66],
-            [165, 87, 0.55],
-          ].map(([x, y, s]) => (
-            <use key={x} href="#pine" transform={'translate(' + x + ' ' + y + ') scale(' + s + ')'} />
-          ))}
-        </g>
-      </g>
-      <path
-        d="M145 36q6-1 10 4 2-6 9-7m14-12q5 0 8 3 2-5 7-5m6 13q4 0 6 3 2-4 6-4"
-        fill="none"
-        stroke="#648d80"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-      />
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18">
+      <circle cx="9" cy="9" r="3.4" fill="currentColor" />
+    </svg>
+  )
+}
+
+export function CrumbChevron() {
+  return (
+    <svg aria-hidden="true" width="5" height="8" viewBox="0 0 5 8" fill="none" className="wf-crumb-chevron">
+      <path d="M0.75 0.75 L4.25 4 L0.75 7.25" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function RowDotsIcon() {
+  return (
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+      <circle cx="3.25" cy="8" r="1.4" />
+      <circle cx="8" cy="8" r="1.4" />
+      <circle cx="12.75" cy="8" r="1.4" />
     </svg>
   )
 }

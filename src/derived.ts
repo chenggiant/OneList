@@ -1,6 +1,7 @@
 import type { Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from './domain'
 import { workspaceIndex, type Row, type WorkspaceIndex } from './workspace'
-import { buildTitleIndex, reconcileReferencesWithIndex } from './editor/richText'
+import { buildTitleIndex, normalizeMarks, reconcileReferencesWithIndex } from './editor/richText'
+import { extractTokens } from './search'
 
 export type WorkspaceDerived = {
   index: WorkspaceIndex
@@ -22,10 +23,23 @@ export function deriveWorkspace(workspace: Workspace): WorkspaceDerived {
   for (const [parentId, kids] of index.childrenByParent) childCounts.set(parentId, kids.length)
   const displayDocs = new Map<NodeId, RichText>()
   for (const node of index.nodes.values()) {
-    const doc = node.text
-    displayDocs.set(node.id, doc.marks.length === 0 && !doc.text.includes('[[')
-      ? doc
-      : reconcileReferencesWithIndex(doc, titleIndex))
+    let doc = node.text
+    if (doc.marks.length > 0 || doc.text.includes('[[')) {
+      doc = reconcileReferencesWithIndex(doc, titleIndex)
+    }
+    if (doc.text.includes('#') || doc.text.includes('@')) {
+      const extracted = extractTokens(doc.text)
+      if (extracted.tokens.length > 0) {
+        const extra: Mark[] = extracted.tokens.map(token => ({
+          kind: token.kind,
+          start: token.start,
+          end: token.end,
+          value: token.raw,
+        }))
+        doc = { text: doc.text, marks: normalizeMarks([...doc.marks, ...extra], doc.text.length) }
+      }
+    }
+    displayDocs.set(node.id, doc)
   }
   return { index, titleIndex, occurrenceCounts, childCounts, displayDocs }
 }
