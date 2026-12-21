@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
@@ -344,22 +344,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     editorSuggestions,
     searchQuery: parsedQuery,
   }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery])
-  const renderItems = useMemo(() => {
-    const items: Array<{ row: Row; inlineBoard: boolean }> = []
-    if (query.trim()) {
-      for (const row of displayRows) items.push({ row, inlineBoard: false })
-    } else {
-      let skipDepth: number | null = null
-      for (const row of displayRows) {
-        if (skipDepth !== null && row.depth > skipDepth) continue
-        skipDepth = null
-        const inlineBoard = row.node.layoutMode === 'board' && !row.placement.collapsed
-        items.push({ row, inlineBoard })
-        if (inlineBoard) skipDepth = row.depth
-      }
-    }
-    return items
-  }, [displayRows, query])
 
   function publishPending(next: PendingMap) {
     pendingRef.current = next
@@ -1325,36 +1309,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         {rootNode && <h1>{rootNode.text.text || 'Untitled'}</h1>}
         {rootNode && <BacklinksPanel nodeId={rootNode.id} nodes={effectiveNodes} revision={workspace} onOpenSource={navigateToNode} />}
         <div className={isBoardRoot ? 'outline board' : 'outline'}>
-          {isBoardRoot && rootPlacement
-            ? <Board
+          {query.trim()
+            ? displayRows.map(row => renderNodeRow(row, {}))
+            : rootPlacement && <Board
                 derived={derived}
                 boardPlacement={rootPlacement}
                 baseDepth={0}
                 showCompleted={showCompleted}
+                mode={rootNode?.layoutMode === 'board' ? 'board' : 'list'}
                 renderRow={renderRowStable}
                 view={boardView}
                 onAddChild={addChildStable}
-              />
-            : renderItems.map(({ row, inlineBoard }) => {
-                const chrome: NodeRowChrome = query.trim() ? {} : {
-                  dragKind: 'row',
-                  dragId: row.placement.id,
-                  handleKind: 'row',
-                }
-                return <Fragment key={row.placement.id}>
-                  {renderNodeRow(row, chrome)}
-                  {inlineBoard && <Board
-                    derived={derived}
-                    boardPlacement={row.placement}
-                    baseDepth={row.depth + 1}
-                    showCompleted={showCompleted}
-                    inline
-                    renderRow={renderRowStable}
-                    view={boardView}
-                    onAddChild={addChildStable}
-                  />}
-                </Fragment>
-              })}
+              />}
         </div>
         {!isBoardRoot && <button onClick={() => addChild(root)}><Icon name="plus" size={17} /> Add bullet</button>}
       </article>

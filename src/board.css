@@ -1,6 +1,13 @@
 .outline.board {
   margin-left: 0;
 }
+.projection,
+.projection-column,
+.projection-cards,
+.projection-card,
+.projection-children {
+  display: contents;
+}
 .board {
   display: flex;
   align-items: flex-start;
