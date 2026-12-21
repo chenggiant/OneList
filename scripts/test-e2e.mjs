@@ -1,8 +1,11 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
+import { fileURLToPath } from 'node:url'
+
+const bootstrapOpmlPath = fileURLToPath(new URL('../tests/e2e/bootstrap/workspace.opml', import.meta.url))
 
 const freePort = () => new Promise((resolve, reject) => {
   const server = createServer()
@@ -49,6 +52,15 @@ try {
     LOOMTREE_API_ORIGIN: apiURL,
   })
   await Promise.all([ready(`${apiURL}/api/workspace`), ready(webURL)])
+  const bootstrapOpml = await readFile(bootstrapOpmlPath, 'utf8').catch(() => '')
+  if (bootstrapOpml.trim()) {
+    const response = await fetch(`${apiURL}/api/import/opml`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ opml: bootstrapOpml }),
+    })
+    if (!response.ok) throw Error(`Failed to preload E2E bootstrap OPML: ${response.status} ${await response.text()}`)
+  }
   const test = launch(process.execPath, ['node_modules/playwright/cli.js', 'test', ...process.argv.slice(2)], {
     CHROMIUM_PATH: process.env.CHROMIUM_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     E2E_API_URL: apiURL,

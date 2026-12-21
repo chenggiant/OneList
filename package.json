@@ -9,7 +9,8 @@
     "dev": "vite",
     "start": "vite preview",
     "test:backend": ".venv/bin/pytest -q",
-    "test:e2e": "node scripts/test-e2e.mjs"
+    "test:e2e": "node scripts/test-e2e.mjs",
+    "e2e:bootstrap:export": ".venv/bin/python scripts/export-e2e-bootstrap.py"
   },
   "dependencies": {
     "react": "^19.2.0",
