@@ -89,6 +89,7 @@
   display: flex;
   align-items: center;
   flex: none;
+  opacity: 0;
 }
 .mirror-controls > button {
   color: #858e88;
@@ -149,14 +150,35 @@
   line-height: 1;
   letter-spacing: -2px;
   cursor: grab;
-  opacity: 0.5;
+  opacity: 0;
   touch-action: none;
   user-select: none;
 }
+.row:hover .mirror-controls,
+.row:focus-within .mirror-controls,
+.mirror-controls:has(> button[aria-expanded='true']),
+.row[data-dragging='true'] .mirror-controls,
+.row:hover .drag-handle,
+.row:focus-within .drag-handle,
+.drag-handle:focus-visible,
+.row[data-dragging='true'] .drag-handle {
+  opacity: 1;
+}
 .row:hover .drag-handle,
 .drag-handle:focus-visible {
-  opacity: 1;
   color: var(--green, #21785d);
+}
+@media (hover: hover) {
+  .mirror-controls,
+  .drag-handle {
+    transition: opacity 0.12s ease;
+  }
+}
+@media (hover: none) {
+  .mirror-controls,
+  .drag-handle {
+    opacity: 1;
+  }
 }
 .drag-handle:active {
   cursor: grabbing;

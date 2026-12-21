@@ -52,12 +52,12 @@ function toReact(children: VChild[], prefix: string): ReactNode[] {
   return children.map((child, index) => {
     if (typeof child === 'string') return child
     const key = `${prefix}-${index}`
-    const props = { ...child.props, key }
-    if (child.tag === 'a') return <a {...props}>{toReact(child.children, key)}</a>
-    if (child.tag === 'b') return <b {...props}>{toReact(child.children, key)}</b>
-    if (child.tag === 'i') return <i {...props}>{toReact(child.children, key)}</i>
-    if (child.tag === 'u') return <u {...props}>{toReact(child.children, key)}</u>
-    return <span {...props}>{toReact(child.children, key)}</span>
+    const props = child.props
+    if (child.tag === 'a') return <a key={key} {...props}>{toReact(child.children, key)}</a>
+    if (child.tag === 'b') return <b key={key} {...props}>{toReact(child.children, key)}</b>
+    if (child.tag === 'i') return <i key={key} {...props}>{toReact(child.children, key)}</i>
+    if (child.tag === 'u') return <u key={key} {...props}>{toReact(child.children, key)}</u>
+    return <span key={key} {...props}>{toReact(child.children, key)}</span>
   })
 }
 
