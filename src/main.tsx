@@ -7,7 +7,6 @@ import { children, nodeMap, path, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
 import { highlight, searchRows } from './search'
 
-let commandQueue = Promise.resolve()
 import { Brand, Icon, Landscape } from './icons'
 import './board.css'
 
@@ -55,23 +54,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const displayRows = query.trim() ? filtered.rows : rows
   const rootNode = root === workspace.rootPlacementId ? null : nodes.get(workspace.placements.find(p => p.id === root)?.nodeId as NodeId)
 
-  async function commit(command: Parameters<typeof saveCommand>[0], caret?: { placementId: PlacementId; start?: number; end?: number }) {
-    const run = commandQueue.then(() => commitNow(command, caret))
-    commandQueue = run.then(() => undefined, () => undefined)
-    return run
+  const commandQueue = useRef(Promise.resolve())
+
+  function enqueue(request: () => ReturnType<typeof saveCommand>) {
+    commandQueue.current = commandQueue.current.then(request).then(({ snapshot, cursor }) => {
+      current.current = snapshot
+      setWorkspace(snapshot)
+      if (cursor.placementId) setPendingCaret({ placementId: cursor.placementId, start: cursor.start, end: cursor.end })
+      setError('')
+    }).catch(e => {
+      setError(e instanceof Error ? e.message : 'Command failed')
+    })
   }
 
-  async function commitNow(command: Parameters<typeof saveCommand>[0], caret?: { placementId: PlacementId; start?: number; end?: number }) {
-    try {
-      const result = await saveCommand(command, caret ? { placementId: caret.placementId, start: caret.start ?? 0, end: caret.end ?? caret.start ?? 0 } : { placementId: null, start: 0, end: 0 })
-      current.current = result.snapshot
-      setWorkspace(result.snapshot)
-      const nextPlacement = result.cursor.placementId
-      if (nextPlacement) setPendingCaret({ placementId: nextPlacement, start: result.cursor.start, end: result.cursor.end })
-      setError('')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Command failed')
-    }
+  function commit(command: Parameters<typeof saveCommand>[0], caret?: { placementId: PlacementId; start?: number; end?: number }) {
+    enqueue(() => saveCommand(command, {
+      placementId: caret?.placementId ?? null,
+      start: caret?.start ?? 0,
+      end: caret?.end ?? caret?.start ?? 0,
+    }))
   }
 
   useLayoutEffect(() => {
@@ -88,25 +89,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return
-      if (event.key.toLowerCase() === 'z') {
-        event.preventDefault()
-        void applyHistory(event.shiftKey)
-      }
-      if (event.key.toLowerCase() === 'y') {
-        event.preventDefault()
-        void applyHistory(true)
-      }
+      if (event.target instanceof HTMLInputElement && event.target.type === 'search') return
+      const key = event.key.toLowerCase()
+      if (key !== 'z' && key !== 'y') return
+      event.preventDefault()
+      const redo = key === 'y' || event.shiftKey
+      enqueue(() => historyCommand(redo ? 'redo' : 'undo'))
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
-
-  async function applyHistory(redo: boolean) {
-    const result = await historyCommand(redo ? 'redo' : 'undo')
-    current.current = result.snapshot
-    setWorkspace(result.snapshot)
-    if (result.cursor.placementId) setPendingCaret({ placementId: result.cursor.placementId, start: result.cursor.start, end: result.cursor.end })
-  }
 
   function go(id: PlacementId) {
     location.hash = '/' + id

@@ -17,8 +17,11 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent.parent
-DATABASE = Path(os.environ.get("LOOMTREE_DB", ROOT / "data" / "loomtree.sqlite3"))
 TESTING = os.environ.get("APP_ENV") == "test"
+PERSONAL_DATABASE = ROOT / "data" / "loomtree.sqlite3"
+DATABASE = Path(os.environ.get("LOOMTREE_DB", PERSONAL_DATABASE))
+if TESTING and DATABASE.resolve() == PERSONAL_DATABASE.resolve():
+    raise RuntimeError("Set LOOMTREE_DB to an isolated test database")
 ROOT_ID = "home"
 VERSION = 2
 
@@ -258,6 +261,11 @@ def clone_node_graph(db: sqlite3.Connection, node_id: str) -> str:
     return clone_id
 
 
+def history_payload(db: sqlite3.Connection, workspace: dict[str, Any]) -> str:
+    links = [dict(row) for row in db.execute("SELECT * FROM backlinks")]
+    return json.dumps({**workspace, "backlinks": links})
+
+
 def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
     db.execute("DELETE FROM placements WHERE kind <> 'root'")
     db.execute("DELETE FROM child_edges")
@@ -265,6 +273,15 @@ def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
     timestamp = now()
     for node in data.get("nodes", []):
         db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (node["id"], json.dumps(node["text"]), json.dumps(node["note"]), node.get("completedAt"), node.get("layoutMode", "list"), timestamp, timestamp))
+    if "backlinks" in data:
+        db.executemany(
+            "INSERT INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) "
+            "VALUES (:source_node_id, :target_node_id, :start_offset, :end_offset, :display_text)",
+            data["backlinks"],
+        )
+    else:
+        for node in data.get("nodes", []):
+            rebuild_backlinks(db, node["id"])
     for edge in data.get("edges", []):
         db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge["id"], edge["parentNodeId"], edge["childNodeId"], edge["rank"], timestamp, timestamp))
     placements = list(data.get("placements", []))
@@ -291,13 +308,17 @@ def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[st
         return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
     payload = json.loads(row["forward_ops_json"] if redo else row["inverse_ops_json"])
     restore_snapshot(db, payload)
-    applied = sequence if redo else sequence - 1
+    applied = sequence
+    if not redo:
+        applied = db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM operations WHERE sequence < ?", (sequence,)
+        ).fetchone()[0]
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (applied,))
     cursor = json.loads(row["after_cursor_json"] if redo else row["before_cursor_json"])
     return {"snapshot": snapshot(db), "cursor": cursor}
 
 def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str, Any]:
-    before_snapshot = snapshot(db)
+    before_payload = history_payload(db, snapshot(db))
     before_cursor = json.loads(json.dumps(command.get("cursor") or {"placementId": command.get("placementId"), "start": 0, "end": 0}))
     op = command.get("op")
     placement_id = command.get("placementId")
@@ -389,31 +410,10 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
     after_snapshot = snapshot(db)
     applied = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()["applied_sequence"]
     db.execute("DELETE FROM operations WHERE sequence > ?", (applied,))
-    db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, json.dumps(after_snapshot), json.dumps(before_snapshot), json.dumps(before_cursor), json.dumps(cursor), now()))
+    db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, history_payload(db, after_snapshot), before_payload, json.dumps(before_cursor), json.dumps(cursor), now()))
     sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
     return {"snapshot": after_snapshot, "cursor": cursor}
-
-
-def legacy_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
-    current = snapshot(db)
-    by_id = {p["id"]: p for p in current["placements"]}
-    node_rows = {n["id"]: n for n in current["nodes"]}
-    legacy_nodes: dict[str, Any] = {"home": {"id": "home", "text": "Home", "children": []}}
-    for placement in current["placements"]:
-        if placement["kind"] == "root":
-            continue
-        node = node_rows[placement["nodeId"]]
-        legacy_nodes[placement["id"]] = {"id": placement["id"], "text": node["text"].get("text", ""), "collapsed": placement["collapsed"], "children": []}
-    for placement in current["placements"]:
-        if placement["kind"] == "root":
-            continue
-        parent_id = placement["parentPlacementId"]
-        parent_key = "home" if parent_id == ROOT_ID else parent_id
-        if parent_key in legacy_nodes:
-            legacy_nodes[parent_key]["children"].append(placement["id"])
-    legacy_nodes["inbox"] = {"id": "inbox", "text": "Inbox", "children": []}
-    return {"version": 1, "nodes": legacy_nodes, "inbox": "inbox", "trash": [], "showDone": True}
 
 
 class SeedNode(BaseModel):
@@ -514,31 +514,16 @@ def export_opml() -> str:
     return '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>' + outline(data["rootPlacementId"]) + '</body></opml>'
 
 
-@app.get("/api/outline")
-def get_outline() -> dict[str, Any]:
-    with transaction() as db:
-        return legacy_snapshot(db)
-
-
-@app.put("/api/outline")
-def put_outline(tree: dict[str, Any]) -> dict[str, bool]:
-    with transaction() as db:
-        replace_legacy_tree(db, tree)
-    return {"ok": True}
-
-
 @app.post("/api/commands")
 def commands(command: dict[str, Any]) -> dict[str, Any]:
     with transaction() as db:
         return execute_command(db, command)
 
 
-
 @app.get("/api/nodes/{node_id}/backlinks")
 def backlinks(node_id: str) -> list[dict[str, Any]]:
     with transaction() as db:
         return [dict(row) for row in db.execute("SELECT source_node_id, target_node_id, start_offset, end_offset, display_text FROM backlinks WHERE target_node_id = ? ORDER BY source_node_id, start_offset", (node_id,)).fetchall()]
-
 
 
 @app.post("/api/history/undo")
@@ -554,26 +539,24 @@ def redo() -> dict[str, Any]:
         state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
         next_row = db.execute("SELECT sequence FROM operations WHERE sequence > ? ORDER BY sequence LIMIT 1", (state["applied_sequence"],)).fetchone()
         return history_result(db, next_row["sequence"], True) if next_row else {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
-def replace_legacy_tree(db: sqlite3.Connection, tree: dict[str, Any]) -> None:
-    db.execute("DELETE FROM placements WHERE kind <> 'root'")
-    db.execute("DELETE FROM child_edges")
-    db.execute("DELETE FROM nodes")
-    for key, item in tree.get("nodes", {}).items():
-        if key == "home":
-            continue
-        ensure_node(db, key, item.get("text", ""))
-    def add(item_id: str, parent_placement_id: str, rank: str) -> None:
-        placement_id = insert_placement(db, item_id, parent_placement_id, rank, collapsed=bool(tree["nodes"][item_id].get("collapsed")))
-        for index, child in enumerate(tree["nodes"][item_id].get("children", [])):
-            add(child, placement_id, f"a{index:x}")
-    for index, child in enumerate(tree.get("nodes", {}).get("home", {}).get("children", [])):
-        add(child, ROOT_ID, f"a{index:x}")
 
 
 if TESTING:
+    @app.get("/api/outline")
+    def outline() -> dict[str, Any]:
+        placements = get_workspace()["placements"]
+        nodes = {p["id"]: {"children": []} for p in placements}
+        for placement in placements:
+            parent = placement["parentPlacementId"]
+            if parent is not None:
+                nodes[parent]["children"].append(placement["id"])
+        return {"nodes": nodes}
+
     @app.post("/api/test/reset")
     def reset() -> dict[str, bool]:
         with transaction() as db:
+            db.execute("DELETE FROM operations")
+            db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
             db.execute("DELETE FROM placements WHERE kind <> 'root'")
             db.execute("DELETE FROM child_edges")
             db.execute("DELETE FROM nodes")

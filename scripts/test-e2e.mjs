@@ -48,7 +48,7 @@ try {
   launch('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--strictPort', '--port', String(webPort)], {
     LOOMTREE_API_ORIGIN: apiURL,
   })
-  await Promise.all([ready(`${apiURL}/api/outline`), ready(webURL)])
+  await Promise.all([ready(`${apiURL}/api/workspace`), ready(webURL)])
   const test = launch(process.execPath, ['node_modules/playwright/cli.js', 'test', ...process.argv.slice(2)], {
     CHROMIUM_PATH: process.env.CHROMIUM_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     E2E_API_URL: apiURL,
