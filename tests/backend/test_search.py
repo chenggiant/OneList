@@ -1,0 +1,178 @@
+import json
+import os
+import runpy
+import sqlite3
+import time
+from datetime import datetime, timezone
+
+from fastapi.testclient import TestClient
+
+from backend.search import extract_tokens, parse_query, search_workspace
+
+
+def open_client(monkeypatch, tmp_path, environment="test"):
+    monkeypatch.setenv("APP_ENV", environment)
+    monkeypatch.setenv("LOOMTREE_DB", str(tmp_path / "search.sqlite3"))
+    return TestClient(runpy.run_path("backend/app.py")["app"])
+
+
+def test_parser_and_unicode_token_extractor_match_frontend_contract():
+    query = parse_query('#Today @Bob is:completed -is:incomplete -draft -#old -@eve "two words"')
+    assert query["tags"] == ["today"]
+    assert query["mentions"] == ["bob"]
+    assert query["completion"] == ["completed"]
+    assert query["excludedCompletion"] == ["incomplete"]
+    assert query["excluded"] == ["draft"]
+    assert query["excludedTags"] == ["old"]
+    assert query["excludedMentions"] == ["eve"]
+    assert query["text"] == ["two words"]
+
+    doc = extract_tokens("Alpha #今天 #café @alice @用户_一 https://example.com/#今天 bob@example.com `#今天`")
+    assert {"今天", "café"}.issubset(doc["tags"])
+    assert {"alice", "用户_一"}.issubset(doc["mentions"])
+    assert "example" not in doc["tags"]
+    assert "example" not in doc["mentions"]
+
+
+def test_search_api_prunes_collapsed_ancestors_and_matches_notes_exclusions_and_completion(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [{
+            "key": "parent", "text": "Parent", "collapsed": True, "children": [
+                {"key": "alpha", "text": "Alpha #p1 @alice"},
+                {"key": "done", "text": "Done #p1", "children": [{"key": "nested", "text": "Nested #p1"}]},
+            ]
+        }, {"key": "sibling", "text": "Sibling #other"}]}).json()
+        placement_ids = ids["placementIds"]
+        node_ids = ids["nodeIds"]
+
+        assert client.post("/api/commands", json={
+            "op": "editNote", "nodeId": node_ids["alpha"],
+            "note": {"text": "secret note #今天", "marks": []},
+        }).is_success
+        compact = client.post("/api/commands", json={
+            "op": "toggleCompleted", "nodeId": node_ids["done"],
+        })
+        assert compact.is_success
+
+        tags = client.get("/api/search", params={"q": "#p1"}).json()
+        assert [row["placementId"] for row in tags["rows"]] == [
+            placement_ids["parent"], placement_ids["alpha"], placement_ids["done"], placement_ids["nested"],
+        ]
+        assert tags["rows"][0]["collapsed"] is True
+        assert tags["hits"] == [placement_ids["alpha"], placement_ids["done"], placement_ids["nested"]]
+        assert tags["matchCount"] == 3
+
+        notes = client.get("/api/search", params={"q": "secret"}).json()
+        assert [row["placementId"] for row in notes["rows"]] == [placement_ids["parent"], placement_ids["alpha"]]
+        assert notes["rows"][1]["matchedIn"] == {"text": False, "note": True}
+
+        unicode_tag = client.get("/api/search", params={"q": "#今天"}).json()
+        assert unicode_tag["hits"] == [placement_ids["alpha"]]
+        assert client.get("/api/search", params={"q": "#今"}).json()["hits"] == []
+        assert client.get("/api/search", params={"q": "#example"}).json()["hits"] == []
+        assert client.get("/api/search", params={"q": "@example"}).json()["hits"] == []
+
+        excluded = client.get("/api/search", params={"q": "#p1 -nested"}).json()
+        assert placement_ids["nested"] not in excluded["hits"]
+        assert placement_ids["alpha"] in excluded["hits"]
+
+        completed = client.get("/api/search", params={"q": "is:completed"}).json()
+        assert completed["hits"] == [placement_ids["done"]]
+        assert [row["placementId"] for row in completed["rows"]] == [
+            placement_ids["parent"], placement_ids["done"],
+        ]
+        hidden = client.get("/api/search", params={"q": "#p1", "showCompleted": "false"}).json()
+        assert placement_ids["done"] not in hidden["hits"]
+        assert placement_ids["nested"] not in hidden["hits"]
+        explicit_hidden = client.get("/api/search", params={"q": "#p1 is:completed", "showCompleted": "false"}).json()
+        assert placement_ids["done"] in explicit_hidden["hits"]
+
+
+def test_search_api_orders_binary_ranks_and_keeps_both_mirror_placements(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [
+            {"key": "source", "text": "Shared #dup"},
+            {"key": "section", "text": "Section"},
+        ]}).json()
+        for rank in ["a", "B", "A", "10", "2"]:
+            assert client.post("/api/commands", json={
+                "op": "createPlacement", "parentPlacementId": "home", "rank": rank,
+                "text": {"text": f"Item {rank}", "marks": []},
+            }).is_success
+        created = client.get("/api/workspace").json()
+        ordered = [
+            p for p in created["placements"]
+            if p["parentPlacementId"] == "home" and p["rank"] in {"a", "B", "A", "10", "2"}
+        ]
+        assert [p["rank"] for p in sorted(ordered, key=lambda p: (p["rank"], p["id"]))] == ["10", "2", "A", "B", "a"]
+        rows = client.get("/api/search", params={"q": "Item"}).json()["rows"]
+        assert [row["rank"] for row in rows] == ["10", "2", "A", "B", "a"]
+
+        mirror = client.post("/api/commands", json={
+            "op": "createMirror", "nodeId": ids["nodeIds"]["source"],
+            "parentPlacementId": ids["placementIds"]["section"], "rank": "a",
+        })
+        assert mirror.is_success
+        mirrored = client.get("/api/search", params={"q": "#dup"}).json()
+        assert len(mirrored["hits"]) == 2
+        source_placements = [p["placementId"] for p in mirrored["rows"] if p["nodeId"] == ids["nodeIds"]["source"]]
+        assert len(set(source_placements)) == 2
+
+
+def test_search_production_route_is_available_without_test_controls(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path, "production") as client:
+        assert client.post("/api/test/reset").status_code == 404
+        result = client.get("/api/search", params={"q": "anything"})
+        assert result.status_code == 200
+        assert result.json()["rows"] == []
+
+
+def test_search_projection_benchmark_10k_nodes_and_1k_matches(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/test/reset").is_success
+        db_path = os.environ["LOOMTREE_DB"]
+        timestamp = datetime.now(timezone.utc).isoformat()
+        empty_note = json.dumps({"text": "", "marks": []})
+        with sqlite3.connect(db_path) as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            for parent_index in range(100):
+                parent_node = f"bp-{parent_index}"
+                parent_placement = f"bpp-{parent_index}"
+                db.execute(
+                    "INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (parent_node, json.dumps({"text": "Bucket", "marks": []}), empty_note, timestamp, timestamp),
+                )
+                db.execute(
+                    "INSERT INTO placements(id, parent_placement_id, node_id, kind, rank, created_at, updated_at) "
+                    "VALUES (?, 'home', ?, 'mirror', ?, ?, ?)",
+                    (parent_placement, parent_node, f"r{parent_index:03d}", timestamp, timestamp),
+                )
+                for child_index in range(100):
+                    index = parent_index * 100 + child_index
+                    text = f"Item {index} " + ("#needle" if child_index < 10 else "#other")
+                    node_id = f"bn-{index}"
+                    db.execute(
+                        "INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (node_id, json.dumps({"text": text, "marks": []}), empty_note, timestamp, timestamp),
+                    )
+                    db.execute(
+                        "INSERT INTO placements(id, parent_placement_id, node_id, kind, rank, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 'mirror', ?, ?, ?)",
+                        (f"bp-{index}", parent_placement, node_id, f"c{child_index:03d}", timestamp, timestamp),
+                    )
+            db.commit()
+
+        timings = []
+        for _ in range(5):
+            start = time.perf_counter()
+            with sqlite3.connect(db_path) as db:
+                db.row_factory = sqlite3.Row
+                result = search_workspace(db, "#needle")
+            timings.append((time.perf_counter() - start) * 1000)
+            assert result["matchCount"] == 1000
+            assert len(result["rows"]) == 1100
+        timings.sort()
+        p95 = timings[min(len(timings) - 1, int(len(timings) * 0.95))]
+        assert p95 < 2000, f"backend search p95 {p95:.2f}ms exceeded 2000ms budget"

@@ -4,17 +4,40 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
-from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
+
+from backend.documents import (
+    DocumentError,
+    backlink_entries,
+    parse_rich_text,
+    serialize_rich_text,
+    split_rich_text,
+    validate_cursor,
+)
+from backend.graph import (
+    ROOT_ID,
+    VERSION,
+    create_mirror,
+    create_node_occurrence,
+    delete_placement,
+    detach_placement,
+    ensure_node,
+    move_placement,
+    new_id,
+    now,
+    seed_tree,
+    set_collapsed,
+)
+from backend.migration import connect_database
+from backend.search import search_workspace
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTING = os.environ.get("APP_ENV") == "test"
@@ -22,119 +45,10 @@ PERSONAL_DATABASE = ROOT / "data" / "loomtree.sqlite3"
 DATABASE = Path(os.environ.get("LOOMTREE_DB", PERSONAL_DATABASE))
 if TESTING and DATABASE.resolve() == PERSONAL_DATABASE.resolve():
     raise RuntimeError("Set LOOMTREE_DB to an isolated test database")
-ROOT_ID = "home"
-VERSION = 2
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS nodes (
-  id TEXT PRIMARY KEY, text_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
-  note_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}', completed_at TEXT NULL,
-  layout_mode TEXT NOT NULL DEFAULT 'list', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS child_edges (
-  id TEXT PRIMARY KEY, parent_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  child_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, rank TEXT NOT NULL,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  CHECK (parent_node_id <> child_node_id), UNIQUE(parent_node_id, child_node_id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS child_edges_parent_rank_idx ON child_edges(parent_node_id, rank);
-CREATE INDEX IF NOT EXISTS child_edges_child_idx ON child_edges(child_node_id);
-CREATE TABLE IF NOT EXISTS placements (
-  id TEXT PRIMARY KEY, parent_placement_id TEXT REFERENCES placements(id) ON DELETE CASCADE,
-  node_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-  child_edge_id TEXT REFERENCES child_edges(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK(kind IN ('root', 'edge', 'mirror')), rank TEXT NOT NULL,
-  is_collapsed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  CHECK ((kind = 'root' AND parent_placement_id IS NULL AND node_id IS NULL AND child_edge_id IS NULL)
-    OR (kind = 'edge' AND parent_placement_id IS NOT NULL AND node_id IS NOT NULL AND child_edge_id IS NOT NULL)
-    OR (kind = 'mirror' AND parent_placement_id IS NOT NULL AND node_id IS NOT NULL AND child_edge_id IS NULL)),
-  UNIQUE(parent_placement_id, rank)
-);
-CREATE INDEX IF NOT EXISTS placements_parent_rank_idx ON placements(parent_placement_id, rank);
-CREATE INDEX IF NOT EXISTS placements_node_idx ON placements(node_id);
-CREATE INDEX IF NOT EXISTS placements_edge_idx ON placements(child_edge_id);
-CREATE TABLE IF NOT EXISTS workspace (
-  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-  root_placement_id TEXT NOT NULL UNIQUE REFERENCES placements(id)
-);
-CREATE TABLE IF NOT EXISTS operations (
-  sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, command_name TEXT NOT NULL,
-  forward_ops_json TEXT NOT NULL, inverse_ops_json TEXT NOT NULL,
-  before_cursor_json TEXT NOT NULL, after_cursor_json TEXT NOT NULL, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS history_state (
-  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), applied_sequence INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO history_state(singleton) VALUES (1);
-CREATE TABLE IF NOT EXISTS backlinks (
-  source_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  target_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL,
-  display_text TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_node_id, target_node_id, start_offset)
-);
-CREATE INDEX IF NOT EXISTS backlinks_target_idx ON backlinks(target_node_id, source_node_id);
-"""
-
-
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def new_id() -> str:
-    return uuid4().hex
 
 
 def connect() -> sqlite3.Connection:
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DATABASE)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("PRAGMA journal_mode = WAL")
-    db.execute("PRAGMA synchronous = NORMAL")
-    migrate(db)
-    return db
-
-
-def migrate(db: sqlite3.Connection) -> None:
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-    legacy = "placements" in tables and "schema_versions" not in tables
-    old_nodes: list[sqlite3.Row] = []
-    old_placements: list[sqlite3.Row] = []
-    if legacy:
-        old_nodes = db.execute("SELECT id, text, data FROM nodes").fetchall()
-        old_placements = db.execute("SELECT parent_node_id, node_id, rank, is_collapsed FROM placements ORDER BY parent_node_id, rank, id").fetchall()
-        db.execute("PRAGMA foreign_keys = OFF")
-        db.executescript("DROP TABLE IF EXISTS placements; DROP TABLE IF EXISTS child_edges; DROP TABLE IF EXISTS workspace; DROP TABLE IF EXISTS nodes;")
-        db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
-    timestamp = now()
-    existing_workspace = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
-    if existing_workspace and existing_workspace["root_placement_id"] != ROOT_ID:
-        db.execute("PRAGMA foreign_keys = OFF")
-        db.execute("UPDATE placements SET id = ? WHERE id = ?", (ROOT_ID, existing_workspace["root_placement_id"]))
-        db.execute("UPDATE workspace SET root_placement_id = ? WHERE singleton = 1", (ROOT_ID,))
-        db.execute("PRAGMA foreign_keys = ON")
-    if not db.execute("SELECT 1 FROM workspace WHERE singleton = 1").fetchone():
-        db.execute("INSERT INTO placements(id, kind, rank, created_at, updated_at) VALUES (?, 'root', 'a', ?, ?)", (ROOT_ID, timestamp, timestamp))
-        db.execute("INSERT INTO workspace(singleton, root_placement_id) VALUES (1, ?)", (ROOT_ID,))
-    if legacy:
-        for old in old_nodes:
-            doc = json.dumps({"text": old["text"], "marks": []})
-            db.execute("INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (old["id"], doc, doc, timestamp, timestamp))
-        placement_for_node: dict[str, str] = {}
-        for old in old_placements:
-            parent = placement_for_node.get(old["parent_node_id"], ROOT_ID)
-            placement_id = new_id()
-            placement_for_node[old["node_id"]] = placement_id
-            db.execute("INSERT INTO placements(id, parent_placement_id, node_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, 'mirror', ?, ?, ?, ?)", (placement_id, parent, old["node_id"], old["rank"], old["is_collapsed"], timestamp, timestamp))
-        for parent_id, child_id, rank in [(r["parent_node_id"], r["node_id"], r["rank"]) for r in old_placements if r["parent_node_id"]]:
-            edge_id = new_id()
-            db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge_id, parent_id, child_id, rank, timestamp, timestamp))
-            db.execute("UPDATE placements SET child_edge_id = ?, kind = 'edge' WHERE id = ?", (edge_id, placement_for_node[child_id]))
-    if not db.execute("SELECT 1 FROM schema_versions WHERE version = ?", (VERSION,)).fetchone():
-        db.execute("INSERT INTO schema_versions(version, applied_at) VALUES (?, ?)", (VERSION, now()))
-    db.commit()
+    return connect_database(DATABASE)
 
 
 @contextmanager
@@ -159,81 +73,24 @@ def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     return {"version": VERSION, "rootPlacementId": root, "nodes": nodes, "placements": placements, "edges": edges}
 
 
-def ensure_node(db: sqlite3.Connection, node_id: str | None = None, text: str = "") -> str:
-    node_id = node_id or new_id()
-    if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone():
-        timestamp = now()
-        doc = json.dumps({"text": text, "marks": []})
-        empty = json.dumps({"text": "", "marks": []})
-        db.execute("INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (node_id, doc, empty, timestamp, timestamp))
-    return node_id
+def store_text_document(db: sqlite3.Connection, node_id: str, document: dict[str, Any]) -> None:
+    try:
+        payload = serialize_rich_text(document)
+    except DocumentError as error:
+        raise HTTPException(400, str(error)) from error
+    db.execute("UPDATE nodes SET text_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
 
 
-def next_rank(db: sqlite3.Connection, parent_id: str, requested: str) -> str:
-    if not db.execute("SELECT 1 FROM placements WHERE parent_placement_id = ? AND rank = ?", (parent_id, requested)).fetchone():
-        return requested
-    suffix = "a"
-    while db.execute("SELECT 1 FROM placements WHERE parent_placement_id = ? AND rank = ?", (parent_id, requested + suffix)).fetchone():
-        suffix += "a"
-    return requested + suffix
-
-
-def insert_placement(db: sqlite3.Connection, node_id: str, parent_id: str, rank: str,
-                     edge_id: str | None = None, kind: str = "mirror", collapsed: bool = False,
-                     placement_id: str | None = None) -> str:
-    rank = next_rank(db, parent_id, rank)
-    if not db.execute("SELECT 1 FROM placements WHERE id = ?", (parent_id,)).fetchone():
-        raise HTTPException(400, "Unknown parent placement")
-    if db.execute("SELECT 1 FROM placements WHERE parent_placement_id = ? AND rank = ?", (parent_id, rank)).fetchone():
-        raise HTTPException(409, "Rank already exists under parent")
-    placement_id = placement_id or new_id()
-    timestamp = now()
-    db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (placement_id, parent_id, node_id, edge_id, kind, rank, int(collapsed), timestamp, timestamp))
-    materialize_children(db, node_id, placement_id)
-    return placement_id
-
-
-def materialize_children(db: sqlite3.Connection, node_id: str, parent_placement_id: str) -> None:
-    for edge in db.execute("SELECT * FROM child_edges WHERE parent_node_id = ? ORDER BY rank, id", (node_id,)).fetchall():
-        if db.execute("SELECT 1 FROM placements WHERE child_edge_id = ? AND parent_placement_id = ?", (edge["id"], parent_placement_id)).fetchone():
-            continue
-        placement_id = new_id()
-        timestamp = now()
-        db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, created_at, updated_at) VALUES (?, ?, ?, ?, 'edge', ?, ?, ?)", (placement_id, parent_placement_id, edge["child_node_id"], edge["id"], edge["rank"], timestamp, timestamp))
-        materialize_children(db, edge["child_node_id"], placement_id)
-
-
-def descendants(db: sqlite3.Connection, start: str) -> set[str]:
-    result = {start}
-    while True:
-        size = len(result)
-        for row in db.execute("SELECT child_node_id FROM child_edges WHERE parent_node_id IN (%s)" % ",".join("?" * len(result)), tuple(result)):
-            result.add(row[0])
-        if len(result) == size:
-            return result
-
-
-def create_edge(db: sqlite3.Connection, parent_node_id: str, child_node_id: str, rank: str) -> str:
-    if parent_node_id in descendants(db, child_node_id):
-        raise HTTPException(400, "Cannot attach a node below its own descendant")
-    edge_id = new_id()
-    timestamp = now()
-    db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge_id, parent_node_id, child_node_id, rank, timestamp, timestamp))
-    for parent in db.execute("SELECT id FROM placements WHERE node_id = ?", (parent_node_id,)).fetchall():
-        placement_id = new_id()
-        db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, created_at, updated_at) VALUES (?, ?, ?, ?, 'edge', ?, ?, ?)", (placement_id, parent["id"], child_node_id, edge_id, rank, timestamp, timestamp))
-        materialize_children(db, child_node_id, placement_id)
-    return edge_id
-
-
-def delete_occurrence(db: sqlite3.Connection, placement_id: str) -> None:
-    if placement_id == ROOT_ID:
-        raise HTTPException(400, "Cannot delete root placement")
-    row = db.execute("SELECT child_edge_id FROM placements WHERE id = ?", (placement_id,)).fetchone()
-    if row and row["child_edge_id"]:
-        db.execute("DELETE FROM child_edges WHERE id = ?", (row["child_edge_id"],))
-    else:
-        db.execute("DELETE FROM placements WHERE id = ?", (placement_id,))
+def load_node_document(db: sqlite3.Connection, node_id: str, column: str) -> dict[str, Any]:
+    if column not in {"text_json", "note_json"}:
+        raise ValueError("Unknown document column")
+    row = db.execute("SELECT text_json, note_json FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(400, "Unknown node")
+    try:
+        return parse_rich_text(json.loads(row[column]))
+    except (DocumentError, TypeError, ValueError) as error:
+        raise HTTPException(400, "Stored document is invalid") from error
 
 
 def rebuild_backlinks(db: sqlite3.Connection, source_node_id: str) -> None:
@@ -241,24 +98,30 @@ def rebuild_backlinks(db: sqlite3.Connection, source_node_id: str) -> None:
     source = db.execute("SELECT text_json FROM nodes WHERE id = ?", (source_node_id,)).fetchone()
     if not source:
         return
-    text = json.loads(source["text_json"]).get("text", "")
-    for match in re.finditer(r"\[\[([^]]+)\]\]", text):
-        target = db.execute("SELECT id FROM nodes WHERE lower(json_extract(text_json, '$.text')) = lower(?) LIMIT 1", (match.group(1),)).fetchone()
-        if target:
-            db.execute("INSERT OR IGNORE INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) VALUES (?, ?, ?, ?, ?)", (source_node_id, target["id"], match.start(), match.end(), match.group(0)))
-
-
-def clone_node_graph(db: sqlite3.Connection, node_id: str) -> str:
-    source = db.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    if not source:
-        raise HTTPException(400, "Unknown node")
-    clone_id = new_id()
-    timestamp = now()
-    db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (clone_id, source["text_json"], source["note_json"], source["completed_at"], source["layout_mode"], timestamp, timestamp))
-    for edge in db.execute("SELECT * FROM child_edges WHERE parent_node_id = ? ORDER BY rank", (node_id,)).fetchall():
-        child_clone = clone_node_graph(db, edge["child_node_id"])
-        db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (new_id(), clone_id, child_clone, edge["rank"], timestamp, timestamp))
-    return clone_id
+    try:
+        document = parse_rich_text(json.loads(source["text_json"]))
+    except (DocumentError, TypeError, ValueError):
+        return
+    existing: set[str] = set()
+    titles: dict[str, str] = {}
+    for row in db.execute("SELECT id, text_json FROM nodes ORDER BY rowid").fetchall():
+        existing.add(row["id"])
+        try:
+            title = json.loads(row["text_json"]).get("text")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(title, str):
+            titles.setdefault(title.casefold(), row["id"])
+    entries = backlink_entries(
+        document,
+        target_exists=existing.__contains__,
+        resolve_title=lambda title: titles.get(title.casefold()),
+    )
+    for entry in entries:
+        db.execute(
+            "INSERT OR REPLACE INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
+            (source_node_id, entry["target_node_id"], entry["start_offset"], entry["end_offset"], entry["display_text"]),
+        )
 
 
 def history_payload(db: sqlite3.Connection, workspace: dict[str, Any]) -> str:
@@ -302,9 +165,37 @@ def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
         placements = remaining
 
 
+def _typing_window_open(previous: str, current: str) -> bool:
+    try:
+        previous_at = datetime.fromisoformat(previous)
+        current_at = datetime.fromisoformat(current)
+        if previous_at.tzinfo is None:
+            previous_at = previous_at.replace(tzinfo=timezone.utc)
+        if current_at.tzinfo is None:
+            current_at = current_at.replace(tzinfo=timezone.utc)
+        elapsed_ms = (current_at - previous_at).total_seconds() * 1000
+        return 0 <= elapsed_ms <= 700
+    except ValueError:
+        return False
+
+
+def _command_occurrence(command: dict[str, Any]) -> str | None:
+    placement_id = command.get("placementId")
+    if placement_id is None:
+        cursor = command.get("cursor")
+        if isinstance(cursor, dict):
+            placement_id = cursor.get("placementId")
+    if placement_id is None:
+        before = command.get("beforeCursor")
+        if isinstance(before, dict):
+            placement_id = before.get("placementId")
+    return placement_id if isinstance(placement_id, str) else None
+
+
 def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[str, Any]:
     row = db.execute("SELECT * FROM operations WHERE sequence = ?", (sequence,)).fetchone()
     if not row:
+        db.execute("DELETE FROM operation_typing WHERE sequence = ?", (sequence,))
         return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
     payload = json.loads(row["forward_ops_json"] if redo else row["inverse_ops_json"])
     restore_snapshot(db, payload)
@@ -313,49 +204,102 @@ def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[st
         applied = db.execute(
             "SELECT COALESCE(MAX(sequence), 0) FROM operations WHERE sequence < ?", (sequence,)
         ).fetchone()[0]
+    db.execute("DELETE FROM operation_typing WHERE sequence IN (?, ?)", (sequence, applied))
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (applied,))
     cursor = json.loads(row["after_cursor_json"] if redo else row["before_cursor_json"])
     return {"snapshot": snapshot(db), "cursor": cursor}
 
+
 def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str, Any]:
-    before_payload = history_payload(db, snapshot(db))
-    before_cursor = json.loads(json.dumps(command.get("cursor") or {"placementId": command.get("placementId"), "start": 0, "end": 0}))
     op = command.get("op")
+    typing_group = command.get("typingGroup")
+    if typing_group is not None and not isinstance(typing_group, str):
+        raise HTTPException(400, "typingGroup must be a string")
+    before_payload = history_payload(db, snapshot(db))
     placement_id = command.get("placementId")
+    raw_cursor = command.get("cursor")
+    raw_before_cursor = command.get("beforeCursor")
+    if raw_cursor is not None and not isinstance(raw_cursor, dict):
+        raise HTTPException(400, "Invalid cursor")
+    if raw_before_cursor is not None and not isinstance(raw_before_cursor, dict):
+        raise HTTPException(400, "Invalid beforeCursor")
+    after_cursor = (
+        json.loads(json.dumps(raw_cursor))
+        if raw_cursor is not None
+        else {"placementId": placement_id, "start": 0, "end": 0}
+    )
+    before_cursor = (
+        json.loads(json.dumps(raw_before_cursor))
+        if raw_before_cursor is not None
+        else json.loads(json.dumps(after_cursor))
+    )
     if op == "splitPlacement":
         row = db.execute("SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?", (command["placementId"],)).fetchone()
         if not row:
             raise HTTPException(400, "Unknown placement")
-        document = json.loads(row["text_json"])
-        offset = max(0, min(int(command["offset"]), len(document.get("text", ""))))
-        text = document.get("text", "")
-        document["text"] = text[:offset]
-        db.execute("UPDATE nodes SET text_json = ?, updated_at = ? WHERE id = ?", (json.dumps(document), now(), row["node_id"]))
-        child_id = ensure_node(db, command.get("newNodeId"), text=text[offset:])
-        placement_id = insert_placement(db, child_id, command["parentPlacementId"], command["rank"], placement_id=command.get("newPlacementId"))
+        try:
+            document = parse_rich_text(json.loads(row["text_json"]))
+            if raw_before_cursor is not None:
+                validate_cursor(before_cursor, document["text"], "beforeCursor")
+            if raw_cursor is not None:
+                validate_cursor(after_cursor, document["text"], "cursor")
+            left_document, right_document = split_rich_text(document, command.get("offset"))
+        except (DocumentError, TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+        store_text_document(db, row["node_id"], left_document)
+        child_id = ensure_node(db, command.get("newNodeId"), text=right_document["text"])
+        store_text_document(db, child_id, right_document)
+        rebuild_backlinks(db, row["node_id"])
+        rebuild_backlinks(db, child_id)
+        placement_id = create_node_occurrence(
+            db,
+            child_id,
+            command["parentPlacementId"],
+            command["rank"],
+            placement_id=command.get("newPlacementId"),
+        )
     elif op == "createPlacement":
-        parent = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["parentPlacementId"],)).fetchone()
-        if not parent:
-            raise HTTPException(400, "Unknown parent placement")
         raw_text = command.get("text", "")
-        if isinstance(raw_text, dict):
-            raw_text = raw_text.get("text", "")
-        node_id = ensure_node(db, text=raw_text)
-        if parent["node_id"]:
-            create_edge(db, parent["node_id"], node_id, command["rank"])
-            row = db.execute("SELECT id FROM placements WHERE parent_placement_id = ? AND node_id = ? ORDER BY id DESC LIMIT 1", (command["parentPlacementId"], node_id)).fetchone()
-            placement_id = row["id"]
-        else:
-            placement_id = insert_placement(db, node_id, command["parentPlacementId"], command["rank"], collapsed=bool(command.get("collapsed", False)))
+        try:
+            document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
+        except DocumentError as error:
+            raise HTTPException(400, str(error)) from error
+        node_id = ensure_node(db, command.get("newNodeId"), text=document["text"])
+        store_text_document(db, node_id, document)
+        placement_id = create_node_occurrence(
+            db,
+            node_id,
+            command["parentPlacementId"],
+            command["rank"],
+            placement_id=command.get("newPlacementId"),
+            collapsed=bool(command.get("collapsed", False)),
+        )
     elif op == "editText":
-        if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
-            raise HTTPException(400, "Unknown node")
-        db.execute("UPDATE nodes SET text_json = ?, updated_at = ? WHERE id = ?", (json.dumps(command["text"]), now(), command["nodeId"]))
-        rebuild_backlinks(db, command["nodeId"])
+        node_id = command.get("nodeId")
+        old_document = load_node_document(db, node_id, "text_json")
+        try:
+            new_document = parse_rich_text(command.get("text"), label="text")
+            if raw_before_cursor is not None:
+                validate_cursor(before_cursor, old_document["text"], "beforeCursor")
+            if raw_cursor is not None:
+                validate_cursor(after_cursor, new_document["text"], "cursor")
+        except DocumentError as error:
+            raise HTTPException(400, str(error)) from error
+        store_text_document(db, node_id, new_document)
+        rebuild_backlinks(db, node_id)
     elif op == "editNote":
-        if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
-            raise HTTPException(400, "Unknown node")
-        db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (json.dumps(command["note"]), now(), command["nodeId"]))
+        node_id = command.get("nodeId")
+        old_note = load_node_document(db, node_id, "note_json")
+        try:
+            new_note = parse_rich_text(command.get("note"), label="note")
+            if raw_before_cursor is not None:
+                validate_cursor(before_cursor, old_note["text"], "beforeCursor")
+            if raw_cursor is not None:
+                validate_cursor(after_cursor, new_note["text"], "cursor")
+        except DocumentError as error:
+            raise HTTPException(400, str(error)) from error
+        payload = serialize_rich_text(new_note)
+        db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
     elif op == "toggleCompleted":
         row = db.execute("SELECT completed_at FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone()
         if not row:
@@ -366,52 +310,76 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
             raise HTTPException(400, "Invalid layout mode")
         db.execute("UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?", (command["layoutMode"], now(), command["nodeId"]))
     elif op == "createMirror":
-        parent = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["parentPlacementId"],)).fetchone()
-        if not parent:
-            raise HTTPException(400, "Unknown mirror destination")
-        if parent["node_id"] is not None and parent["node_id"] in descendants(db, command["nodeId"]):
-            raise HTTPException(400, "Cannot mirror a node into its own descendant")
-        placement_id = insert_placement(db, command["nodeId"], command["parentPlacementId"], command["rank"], kind="mirror")
+        placement_id = create_mirror(
+            db,
+            command["nodeId"],
+            command["parentPlacementId"],
+            command["rank"],
+        )
     elif op == "detachMirror":
-        row = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["placementId"],)).fetchone()
-        if not row:
-            raise HTTPException(400, "Unknown placement")
-        clone_id = clone_node_graph(db, row["node_id"])
-        db.execute("UPDATE placements SET node_id = ?, kind = 'mirror', child_edge_id = NULL WHERE id = ?", (clone_id, command["placementId"]))
-        placement_id = command["placementId"]
+        existing_nodes = {row["id"] for row in db.execute("SELECT id FROM nodes").fetchall()}
+        placement_id = detach_placement(db, command["placementId"])
+        for row in db.execute("SELECT id FROM nodes").fetchall():
+            if row["id"] not in existing_nodes:
+                rebuild_backlinks(db, row["id"])
     elif op == "rebuildBacklinks":
         rebuild_backlinks(db, command["nodeId"])
     elif op == "setCollapsed":
-        db.execute("UPDATE placements SET is_collapsed = ?, updated_at = ? WHERE id = ?", (int(bool(command["value"])), now(), placement_id))
+        set_collapsed(db, placement_id, command.get("value", False))
     elif op == "movePlacement":
-        row = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
-        parent = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["parentPlacementId"],)).fetchone()
-        if not row or not parent or command["parentPlacementId"] == placement_id:
-            raise HTTPException(400, "Invalid move")
-        if row["child_edge_id"]:
-            if parent["node_id"] is not None:
-                db.execute("UPDATE child_edges SET parent_node_id = ?, rank = ?, updated_at = ? WHERE id = ?", (parent["node_id"], command["rank"], now(), row["child_edge_id"]))
-                db.execute("UPDATE placements SET parent_placement_id = (SELECT id FROM placements WHERE node_id = ? LIMIT 1), rank = ? WHERE child_edge_id = ?", (parent["node_id"], command["rank"], row["child_edge_id"]))
-            else:
-                db.execute("DELETE FROM child_edges WHERE id = ?", (row["child_edge_id"],))
-                insert_placement(db, row["node_id"], command["parentPlacementId"], command["rank"])
-        else:
-            db.execute("UPDATE placements SET parent_placement_id = ?, rank = ?, updated_at = ? WHERE id = ?", (command["parentPlacementId"], command["rank"], now(), placement_id))
+        placement_id = move_placement(
+            db,
+            placement_id,
+            command["parentPlacementId"],
+            command["rank"],
+        )
     elif op == "deletePlacement":
-        delete_occurrence(db, placement_id)
+        delete_placement(db, placement_id, command.get("mode", "location"))
         placement_id = None
     else:
         raise HTTPException(400, "Unknown command")
-    cursor = command.get("cursor") or {"placementId": placement_id, "start": 0, "end": 0}
+    cursor = after_cursor
     if op in {"createPlacement", "splitPlacement"}:
         cursor["placementId"] = placement_id
         cursor["start"] = 0
         cursor["end"] = 0
     after_snapshot = snapshot(db)
     applied = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()["applied_sequence"]
+    db.execute("DELETE FROM operation_typing WHERE sequence > ?", (applied,))
     db.execute("DELETE FROM operations WHERE sequence > ?", (applied,))
-    db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, history_payload(db, after_snapshot), before_payload, json.dumps(before_cursor), json.dumps(cursor), now()))
-    sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    field = "text" if op == "editText" else "note"
+    occurrence = _command_occurrence(command)
+    current_time = now()
+    coalesced = False
+    if typing_group is not None and op in {"editText", "editNote"} and applied > 0:
+        previous = db.execute(
+            "SELECT o.command_name, o.created_at, t.typing_group, t.field, t.node_id, t.placement_key "
+            "FROM operations o JOIN operation_typing t ON t.sequence = o.sequence WHERE o.sequence = ?",
+            (applied,),
+        ).fetchone()
+        if (
+            previous
+            and previous["command_name"] == op
+            and previous["typing_group"] == typing_group
+            and previous["field"] == field
+            and previous["node_id"] == command.get("nodeId")
+            and previous["placement_key"] == occurrence
+            and _typing_window_open(previous["created_at"], current_time)
+        ):
+            db.execute(
+                "UPDATE operations SET forward_ops_json = ?, after_cursor_json = ?, created_at = ? WHERE sequence = ?",
+                (history_payload(db, after_snapshot), json.dumps(cursor), current_time, applied),
+            )
+            sequence = applied
+            coalesced = True
+    if not coalesced:
+        db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, history_payload(db, after_snapshot), before_payload, json.dumps(before_cursor), json.dumps(cursor), current_time))
+        sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if typing_group is not None and op in {"editText", "editNote"}:
+            db.execute(
+                "INSERT INTO operation_typing(sequence, typing_group, field, node_id, placement_key) VALUES (?, ?, ?, ?, ?)",
+                (sequence, typing_group, field, command.get("nodeId"), occurrence),
+            )
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
     return {"snapshot": after_snapshot, "cursor": cursor}
 
@@ -436,82 +404,65 @@ def get_workspace() -> dict[str, Any]:
         return snapshot(db)
 
 
+@app.get("/api/search")
+def search(
+    q: str = "",
+    showCompleted: bool | None = None,
+    show_completed: bool | None = None,
+) -> dict[str, Any]:
+    visible_completed = True
+    if showCompleted is not None:
+        visible_completed = showCompleted
+    elif show_completed is not None:
+        visible_completed = show_completed
+    with transaction() as db:
+        return search_workspace(db, q, show_completed=visible_completed)
+
+
 @app.post("/api/import/plain")
 def import_plain(body: dict[str, Any]) -> dict[str, Any]:
-    lines = body.get("text")
-    if not isinstance(lines, str):
-        raise HTTPException(422, "Plain text is required")
-    with transaction() as db:
-        for line in lines.splitlines():
-            indent = len(line) - len(line.lstrip())
-            text = line.strip()
-            if text:
-                node_id = ensure_node(db, text=text)
-                insert_placement(db, node_id, ROOT_ID, f"i{indent:04d}-{uuid4().hex[:8]}")
-        return snapshot(db)
+    from backend import interchange
+
+    return interchange.import_plain(
+        body,
+        transaction=transaction,
+        snapshot=snapshot,
+        history_payload=history_payload,
+        rebuild_backlinks=rebuild_backlinks,
+        root_id=ROOT_ID,
+    )
 
 
 @app.post("/api/import/opml")
 def import_opml(body: dict[str, Any]) -> dict[str, Any]:
-    from xml.etree import ElementTree
-    xml = body.get("opml")
-    if not isinstance(xml, str):
-        raise HTTPException(422, "OPML is required")
-    try:
-        root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError as error:
-        raise HTTPException(422, "Invalid OPML") from error
-    if root.tag != "opml":
-        raise HTTPException(422, "Expected OPML document")
-    with transaction() as db:
-        for outline in root.findall("./body/outline"):
-            text = outline.attrib.get("text", "")
-            node_id = ensure_node(db, text=text)
-            insert_placement(db, node_id, ROOT_ID, f"o-{uuid4().hex[:8]}")
-        return snapshot(db)
+    from backend import interchange
+
+    return interchange.import_opml(
+        body,
+        transaction=transaction,
+        snapshot=snapshot,
+        history_payload=history_payload,
+        rebuild_backlinks=rebuild_backlinks,
+        root_id=ROOT_ID,
+    )
 
 
 @app.get("/api/export/plain", response_class=PlainTextResponse)
 def export_plain() -> str:
+    from backend import interchange
+
     with transaction() as db:
         data = snapshot(db)
-    nodes = {n["id"]: n for n in data["nodes"]}
-    placements = {p["id"]: p for p in data["placements"]}
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for placement in data["placements"]:
-        if placement["parentPlacementId"]:
-            children_by_parent.setdefault(placement["parentPlacementId"], []).append(placement)
-    lines: list[str] = []
-    def walk(parent: str, depth: int) -> None:
-        for placement in sorted(children_by_parent.get(parent, []), key=lambda p: p["rank"]):
-            node = nodes.get(placement["nodeId"])
-            if not node:
-                continue
-            lines.append("  " * depth + node["text"]["text"])
-            walk(placement["id"], depth + 1)
-    walk(data["rootPlacementId"], 0)
-    return "\\n".join(lines) + ("\\n" if lines else "")
+    return interchange.export_plain(data)
 
 
 @app.get("/api/export/opml", response_class=PlainTextResponse)
 def export_opml() -> str:
-    from xml.sax.saxutils import escape
+    from backend import interchange
+
     with transaction() as db:
         data = snapshot(db)
-    nodes = {n["id"]: n for n in data["nodes"]}
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for placement in data["placements"]:
-        if placement["parentPlacementId"]:
-            children_by_parent.setdefault(placement["parentPlacementId"], []).append(placement)
-    def outline(parent: str) -> str:
-        result = []
-        for placement in sorted(children_by_parent.get(parent, []), key=lambda p: p["rank"]):
-            node = nodes.get(placement["nodeId"])
-            if not node:
-                continue
-            result.append(f'<outline text="{escape(node["text"]["text"])}">{outline(placement["id"])}</outline>')
-        return "".join(result)
-    return '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>' + outline(data["rootPlacementId"]) + '</body></opml>'
+    return interchange.export_opml(data)
 
 
 @app.post("/api/commands")
@@ -538,7 +489,10 @@ def redo() -> dict[str, Any]:
     with transaction() as db:
         state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
         next_row = db.execute("SELECT sequence FROM operations WHERE sequence > ? ORDER BY sequence LIMIT 1", (state["applied_sequence"],)).fetchone()
-        return history_result(db, next_row["sequence"], True) if next_row else {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
+        if next_row:
+            return history_result(db, next_row["sequence"], True)
+        db.execute("DELETE FROM operation_typing WHERE sequence = ?", (state["applied_sequence"],))
+        return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
 
 
 if TESTING:
@@ -555,6 +509,7 @@ if TESTING:
     @app.post("/api/test/reset")
     def reset() -> dict[str, bool]:
         with transaction() as db:
+            db.execute("DELETE FROM operation_typing")
             db.execute("DELETE FROM operations")
             db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
             db.execute("DELETE FROM placements WHERE kind <> 'root'")
@@ -564,18 +519,5 @@ if TESTING:
 
     @app.post("/api/test/seed")
     def seed(request: SeedRequest) -> dict[str, dict[str, str]]:
-        placement_ids: dict[str, str] = {}
-        node_ids: dict[str, str] = {}
-        def add(db: sqlite3.Connection, item: SeedNode, parent_id: str, rank: str) -> None:
-            if item.key in placement_ids:
-                raise HTTPException(422, "Duplicate seed key")
-            node_id = f"n_{item.key}_{new_id()[:8]}"
-            node_ids[item.key] = node_id
-            ensure_node(db, node_id, item.text)
-            placement_ids[item.key] = insert_placement(db, node_id, parent_id, rank, collapsed=item.collapsed)
-            for index, child in enumerate(item.children):
-                add(db, child, placement_ids[item.key], f"a{index:x}")
         with transaction() as db:
-            for index, item in enumerate(request.nodes):
-                add(db, item, ROOT_ID, f"a{index:x}")
-        return {"placementIds": placement_ids, "nodeIds": node_ids}
+            return seed_tree(db, request.nodes)
