@@ -1,9 +1,9 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import { type Command, type CommandResult, type Cursor, type Node, type NodeId, type Placement, type PlacementId, type RichText, type Workspace } from './domain'
-import { children, loadShowCompleted, nodeMap, path, saveShowCompleted, visible, type Row } from './workspace'
+import { children, loadShowCompleted, path, saveShowCompleted, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
 import { parseQuery, searchRows, suggestionsFor, trailingToken } from './search'
 import { Brand, Icon, Landscape } from './icons'
@@ -14,8 +14,9 @@ import { BacklinksPanel } from './editor/BacklinksPanel'
 import { applyLink, applyTextEdit, diffText, insertReference, reconcileReferences, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, type LinkQueryState } from './editor/PlainTextEditor'
-import { Board } from './Board'
-import { beginPointerDrag, DragHandle, resolveDrop, type DragSelection } from './drag'
+import { Board, type BoardRowView } from './Board'
+import { beginPointerDrag, resolveDrop, type DragSelection } from './drag'
+import { deriveWorkspace } from './derived'
 import { SearchControls } from './SearchControls'
 import { Interchange } from './Interchange'
 import { ModalFrame } from './Modal'
@@ -63,6 +64,56 @@ type QueueJob = {
   epoch: number
 }
 type QueueJobInput = Omit<QueueJob, 'epoch'>
+type RowHandlers = {
+  onToggleCollapse: (placementId: PlacementId) => void
+  onZoom: (placementId: PlacementId) => void
+  onToggleMirrorMenu: (placementId: PlacementId) => void
+  onCreateMirror: (row: Row) => void
+  onDetachMirror: (row: Row) => void
+  onRemoveOccurrence: (row: Row) => void
+  onDeleteAllMirrors: (row: Row) => void
+  onTextInput: (placementId: PlacementId, node: Node, value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
+  onTextKeyDown: (event: KeyboardEvent<HTMLDivElement>, row: Row, composing: boolean, currentText: string) => void
+  onLinkQuery: (state: LinkQueryState | null) => void
+  onSuggest: (placementId: PlacementId, text: string, caret: number) => void
+  onTextBlur: (placementId: PlacementId) => void
+  onRowFocus: (placementId: PlacementId) => void
+  onRowBlur: (placementId: PlacementId) => void
+  onFilterToken: (token: string) => void
+  onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
+  onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
+  onNavigate: (nodeId: NodeId) => void
+  onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
+}
+type SuggestionHandlers = {
+  onPick: (placementId: PlacementId, item: string) => void
+  onHover: (placementId: PlacementId, index: number) => void
+}
+type AppActions = {
+  toggleCollapse: (placementId: PlacementId) => void
+  zoom: (placementId: PlacementId) => void
+  toggleMirrorMenu: (placementId: PlacementId) => void
+  createMirror: (row: Row) => void
+  detachMirror: (row: Row) => void
+  removeOccurrence: (row: Row) => void
+  deleteAllMirrors: (row: Row) => void
+  textInput: RowHandlers['onTextInput']
+  textKeyDown: RowHandlers['onTextKeyDown']
+  linkQuery: RowHandlers['onLinkQuery']
+  suggest: RowHandlers['onSuggest']
+  textBlur: (placementId: PlacementId) => void
+  rowFocus: (placementId: PlacementId) => void
+  rowBlur: (placementId: PlacementId) => void
+  filterToken: (token: string) => void
+  noteChange: RowHandlers['onNoteChange']
+  noteExit: (placementId: PlacementId, node: Node) => void
+  navigate: (nodeId: NodeId) => void
+  suggestionPick: (placementId: PlacementId, item: string) => void
+  suggestionHover: (placementId: PlacementId, index: number) => void
+  dragStart: RowHandlers['onDragStart']
+  addChild: (parentId: PlacementId) => void
+  movePlacement: (placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
+}
 
 function mergeNode(node: Node, pending: PendingMap): Node {
   const entry = pending[node.id]
@@ -227,12 +278,42 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const epochRef = useRef(0)
   const typing = useRef(new TypingGroupTracker())
   const noteReturn = useRef(new Map<PlacementId, number>())
+  const actionsRef = useRef<AppActions | null>(null)
+  const renderNodeRowRef = useRef<(row: Row, chrome?: NodeRowChrome) => ReactNode>(null!)
+  const rowHandlers = useMemo<RowHandlers>(() => ({
+    onToggleCollapse: placementId => actionsRef.current!.toggleCollapse(placementId),
+    onZoom: placementId => actionsRef.current!.zoom(placementId),
+    onToggleMirrorMenu: placementId => actionsRef.current!.toggleMirrorMenu(placementId),
+    onCreateMirror: row => actionsRef.current!.createMirror(row),
+    onDetachMirror: row => actionsRef.current!.detachMirror(row),
+    onRemoveOccurrence: row => actionsRef.current!.removeOccurrence(row),
+    onDeleteAllMirrors: row => actionsRef.current!.deleteAllMirrors(row),
+    onTextInput: (placementId, node, value, before, after) => actionsRef.current!.textInput(placementId, node, value, before, after),
+    onTextKeyDown: (event, row, composing, currentText) => actionsRef.current!.textKeyDown(event, row, composing, currentText),
+    onLinkQuery: state => actionsRef.current!.linkQuery(state),
+    onSuggest: (placementId, text, caret) => actionsRef.current!.suggest(placementId, text, caret),
+    onTextBlur: placementId => actionsRef.current!.textBlur(placementId),
+    onRowFocus: placementId => actionsRef.current!.rowFocus(placementId),
+    onRowBlur: placementId => actionsRef.current!.rowBlur(placementId),
+    onFilterToken: token => actionsRef.current!.filterToken(token),
+    onNoteChange: (placementId, node, value, after) => actionsRef.current!.noteChange(placementId, node, value, after),
+    onNoteExit: (placementId, node) => actionsRef.current!.noteExit(placementId, node),
+    onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
+    onDragStart: (event, placementId, kind) => actionsRef.current!.dragStart(event, placementId, kind),
+  }), [])
+  const suggestionHandlers = useMemo<SuggestionHandlers>(() => ({
+    onPick: (placementId, item) => actionsRef.current!.suggestionPick(placementId, item),
+    onHover: (placementId, index) => actionsRef.current!.suggestionHover(placementId, index),
+  }), [])
+  const renderRowStable = useCallback((row: Row, chrome?: NodeRowChrome) => renderNodeRowRef.current(row, chrome), [])
+  const addChildStable = useCallback((parentId: PlacementId) => actionsRef.current!.addChild(parentId), [])
 
   const effectiveWorkspace = useMemo<Workspace>(
     () => buildEffectiveWorkspace(workspace, pending, optimisticSplits),
     [workspace, pending, optimisticSplits],
   )
-  const effectiveNodes = useMemo(() => nodeMap(effectiveWorkspace), [effectiveWorkspace])
+  const derived = useMemo(() => deriveWorkspace(effectiveWorkspace), [effectiveWorkspace])
+  const effectiveNodes = derived.index.nodes
   const effectiveNodeList = effectiveWorkspace.nodes
   const routedRoot = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
   const root = routedRoot === workspace.rootPlacementId || workspace.placements.some(placement => placement.id === routedRoot)
@@ -257,6 +338,28 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board' && !query.trim())
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
   const activePickerIndex = picker && pickerCandidates.length ? Math.min(picker.active, pickerCandidates.length - 1) : 0
+  const boardView = useMemo<BoardRowView>(() => ({
+    openNotes,
+    mirrorMenuFor,
+    editorSuggestions,
+    searchQuery: parsedQuery,
+  }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery])
+  const renderItems = useMemo(() => {
+    const items: Array<{ row: Row; inlineBoard: boolean }> = []
+    if (query.trim()) {
+      for (const row of displayRows) items.push({ row, inlineBoard: false })
+    } else {
+      let skipDepth: number | null = null
+      for (const row of displayRows) {
+        if (skipDepth !== null && row.depth > skipDepth) continue
+        skipDepth = null
+        const inlineBoard = row.node.layoutMode === 'board' && !row.placement.collapsed
+        items.push({ row, inlineBoard })
+        if (inlineBoard) skipDepth = row.depth
+      }
+    }
+    return items
+  }, [displayRows, query])
 
   function publishPending(next: PendingMap) {
     pendingRef.current = next
@@ -795,6 +898,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )
   }
 
+  function pickSuggestion(placementId: PlacementId, item: string) {
+    const row = displayRows.find(candidate => candidate.placement.id === placementId)
+    if (row) applyEditorSuggestion(row, item)
+  }
+
   function addFilterToken(token: string) {
     setQuery(previous => {
       const trimmed = previous.trim()
@@ -944,16 +1052,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )
   }
 
-  function startRowDrag(event: ReactPointerEvent<HTMLButtonElement>, row: Row) {
-    const source = event.currentTarget.closest<HTMLElement>('[data-testid="node-row"]')
+  function startDrag(event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') {
+    const handle = event.currentTarget
+    const source = kind === 'card'
+      ? handle.closest<HTMLElement>('.board-card') ?? handle.closest<HTMLElement>('[data-testid="node-row"]')
+      : handle.closest<HTMLElement>('[data-testid="node-row"]')
     if (!source) return
     beginPointerDrag({
-      kind: 'row',
-      placementId: row.placement.id,
+      kind,
+      placementId,
       source,
       event,
-      getMove: target => resolveDrop(effectiveWorkspace, row.placement.id, target),
-      onDrop: (move, selection) => movePlacement(row.placement.id, move.parentPlacementId, move.rank, selection),
+      getMove: target => resolveDrop(effectiveWorkspace, placementId, target),
+      onDrop: (move, selection) => actionsRef.current?.movePlacement(placementId, move.parentPlacementId, move.rank, selection),
     })
   }
 
@@ -1124,62 +1235,60 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? {
           items: editorSuggestions.items,
           activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
-          onPick: (item: string) => applyEditorSuggestion(row, item),
-          onHover: (index: number) => setEditorSuggestions(previous => previous && previous.placementId === row.placement.id ? { ...previous, index } : previous),
+          onPick: suggestionHandlers.onPick,
+          onHover: suggestionHandlers.onHover,
         }
       : undefined
+    const displayDoc = derived.displayDocs.get(row.node.id) ?? row.node.text
     return <NodeRow
       key={row.placement.id}
       row={row}
       nodes={effectiveNodes}
-      hasChildren={children(effectiveWorkspace, row.placement.id).length > 0}
-      occurrenceCount={effectiveWorkspace.placements.filter(placement => placement.nodeId === row.node.id).length}
+      displayDoc={displayDoc}
+      hasChildren={(derived.childCounts.get(row.placement.id) ?? 0) > 0}
+      occurrenceCount={derived.occurrenceCounts.get(row.node.id) ?? 0}
       noteOpen={openNotes.has(row.placement.id)}
       searchQuery={parsedQuery}
       searchHit={filtered?.hits.has(row.placement.id) ?? false}
       chrome={chrome}
       mirrorMenuOpen={mirrorMenuFor === row.placement.id}
       suggestions={suggestionState}
-      onToggleCollapse={placementId => {
-        const latest = current.current
-        const target = latest.placements.find(placement => placement.id === placementId)
-        if (target) commit({ op: 'setCollapsed', placementId, value: !target.collapsed })
-      }}
-      onZoom={go}
-      onToggleMirrorMenu={placementId => setMirrorMenuFor(previous => previous === placementId ? null : placementId)}
-      onCreateMirror={openMirrorPicker}
-      onDetachMirror={detachMirrorRow}
-      onRemoveOccurrence={removeOccurrence}
-      onDeleteAllMirrors={confirmDeleteAll}
-      onTextInput={handleTextInput}
-      onTextKeyDown={rowCommand}
-      onLinkQuery={handleLinkQuery}
-      onSuggest={updateEditorSuggestions}
-      onTextBlur={placementId => {
-        setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
-        setPicker(previous => previous?.placementId === placementId ? null : previous)
-      }}
-      onRowFocus={placementId => setEditingPlacementId(placementId)}
-      onRowBlur={placementId => setEditingPlacementId(previous => previous === placementId ? null : previous)}
-      onFilterToken={addFilterToken}
-      onNoteChange={handleNoteInput}
-      onNoteExit={(placementId, node) => closeNote(placementId, node)}
-      onNavigate={navigateToNode}
+      {...rowHandlers}
     />
   }
 
-  const renderItems: Array<{ row: Row; inlineBoard: boolean }> = []
-  if (query.trim()) {
-    for (const row of displayRows) renderItems.push({ row, inlineBoard: false })
-  } else {
-    let skipDepth: number | null = null
-    for (const row of displayRows) {
-      if (skipDepth !== null && row.depth > skipDepth) continue
-      skipDepth = null
-      const inlineBoard = row.node.layoutMode === 'board' && !row.placement.collapsed
-      renderItems.push({ row, inlineBoard })
-      if (inlineBoard) skipDepth = row.depth
-    }
+  renderNodeRowRef.current = renderNodeRow
+  actionsRef.current = {
+    toggleCollapse: placementId => {
+      const latest = current.current
+      const target = latest.placements.find(placement => placement.id === placementId)
+      if (target) commit({ op: 'setCollapsed', placementId, value: !target.collapsed })
+    },
+    zoom: go,
+    toggleMirrorMenu: placementId => setMirrorMenuFor(previous => previous === placementId ? null : placementId),
+    createMirror: openMirrorPicker,
+    detachMirror: detachMirrorRow,
+    removeOccurrence,
+    deleteAllMirrors: confirmDeleteAll,
+    textInput: handleTextInput,
+    textKeyDown: rowCommand,
+    linkQuery: handleLinkQuery,
+    suggest: updateEditorSuggestions,
+    textBlur: placementId => {
+      setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
+      setPicker(previous => previous?.placementId === placementId ? null : previous)
+    },
+    rowFocus: placementId => setEditingPlacementId(placementId),
+    rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
+    filterToken: addFilterToken,
+    noteChange: handleNoteInput,
+    noteExit: (placementId, node) => closeNote(placementId, node),
+    navigate: navigateToNode,
+    suggestionPick: pickSuggestion,
+    suggestionHover: (placementId, index) => setEditorSuggestions(previous => previous && previous.placementId === placementId ? { ...previous, index } : previous),
+    dragStart: startDrag,
+    addChild,
+    movePlacement,
   }
 
   return <div className="app open">
@@ -1218,33 +1327,31 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         <div className={isBoardRoot ? 'outline board' : 'outline'}>
           {isBoardRoot && rootPlacement
             ? <Board
-                workspace={effectiveWorkspace}
+                derived={derived}
                 boardPlacement={rootPlacement}
-                nodes={effectiveNodes}
                 baseDepth={0}
                 showCompleted={showCompleted}
-                renderRow={renderNodeRow}
-                onAddChild={addChild}
-                onMovePlacement={movePlacement}
+                renderRow={renderRowStable}
+                view={boardView}
+                onAddChild={addChildStable}
               />
             : renderItems.map(({ row, inlineBoard }) => {
                 const chrome: NodeRowChrome = query.trim() ? {} : {
                   dragKind: 'row',
                   dragId: row.placement.id,
-                  handle: <DragHandle onPointerDown={event => startRowDrag(event, row)} />,
+                  handleKind: 'row',
                 }
                 return <Fragment key={row.placement.id}>
                   {renderNodeRow(row, chrome)}
                   {inlineBoard && <Board
-                    workspace={effectiveWorkspace}
+                    derived={derived}
                     boardPlacement={row.placement}
-                    nodes={effectiveNodes}
                     baseDepth={row.depth + 1}
                     showCompleted={showCompleted}
                     inline
-                    renderRow={renderNodeRow}
-                    onAddChild={addChild}
-                    onMovePlacement={movePlacement}
+                    renderRow={renderRowStable}
+                    view={boardView}
+                    onAddChild={addChildStable}
                   />}
                 </Fragment>
               })}

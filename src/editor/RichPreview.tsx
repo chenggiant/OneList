@@ -1,6 +1,6 @@
-import { useMemo, type MouseEvent, type ReactNode } from 'react'
+import type { MouseEvent, ReactNode } from 'react'
 import type { Mark, Node, NodeId, RichText } from '../domain'
-import { referenceTitle, reconcileReferences, safeHref } from './richText'
+import { referenceTitle, safeHref } from './richText'
 
 type VElement = {
   tag: 'b' | 'i' | 'u' | 'a' | 'span'
@@ -148,8 +148,7 @@ type Props = {
   onNavigate?: (nodeId: NodeId) => void
 }
 
-export function RichPreview({ doc: rawDoc, nodes, onNavigate }: Props) {
-  const doc = useMemo(() => reconcileReferences(rawDoc, [...nodes.values()]), [rawDoc, nodes])
+export function RichPreview({ doc, nodes, onNavigate }: Props) {
   if (!doc.marks.length) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">

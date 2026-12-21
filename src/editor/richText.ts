@@ -146,13 +146,19 @@ export function splitRichText(doc: RichText, offset: number): [RichText, RichTex
   ]
 }
 
-export function reconcileReferences(doc: RichText, nodes: readonly Node[]): RichText {
-  const marks = normalizeMarks(doc.marks, doc.text.length)
+export function buildTitleIndex(nodes: Iterable<Node>): Map<string, Node> {
   const byTitle = new Map<string, Node>()
   for (const node of nodes) {
     const key = node.text.text.trim().toLowerCase()
     if (key && !byTitle.has(key)) byTitle.set(key, node)
   }
+  return byTitle
+}
+
+export function reconcileReferencesWithIndex(doc: RichText, byTitle: ReadonlyMap<string, Node>): RichText {
+  if (doc.marks.length === 0 && !doc.text.includes('[[')) return doc
+  const marks = normalizeMarks(doc.marks, doc.text.length)
+  if (!doc.text.includes('[[') && !marks.some(mark => mark.kind === 'reference')) return { text: doc.text, marks }
   const references = marks.filter((mark): mark is Extract<Mark, { kind: 'reference' }> => {
     if (mark.kind !== 'reference') return false
     const raw = doc.text.slice(mark.start, mark.end)
@@ -173,6 +179,10 @@ export function reconcileReferences(doc: RichText, nodes: readonly Node[]): Rich
     if (target) result.push({ kind: 'reference', start, end, target: target.id })
   }
   return { text: doc.text, marks: normalizeMarks(result, doc.text.length) }
+}
+
+export function reconcileReferences(doc: RichText, nodes: readonly Node[]): RichText {
+  return reconcileReferencesWithIndex(doc, buildTitleIndex(nodes))
 }
 
 function formatRanges(doc: RichText, kind: FormatKind) {
