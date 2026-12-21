@@ -1,5 +1,5 @@
 import type { Node, PlacementId, Workspace } from './domain'
-import { children, nodeMap, type Row } from './workspace'
+import { children, nodeMap, type Row } from './workspace.ts'
 
 type Query = { text: string[]; tags: string[]; mentions: string[]; completed: boolean; excluded: string[] }
 
