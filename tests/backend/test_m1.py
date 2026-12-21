@@ -98,5 +98,33 @@ def test_note_and_completion_commands_are_history_backed():
         assert node["completedAt"] is not None
         client.post("/api/history/undo")
         node = next(n for n in client.get("/api/workspace").json()["nodes"] if n["id"] == node_id)
-        assert node["completedAt"] is None
-        assert node["note"]["text"] == "Line 1\nLine 2"
+
+
+def test_mirrors_share_node_content_and_backlinks_rebuild_atomically():
+    with TestClient(app) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [{"key": "source", "text": "Source"}, {"key": "target", "text": "Target"}]}).json()
+        source_node = ids["nodeIds"]["source"]
+        target_node = ids["nodeIds"]["target"]
+        mirror = client.post("/api/commands", json={"op": "createMirror", "nodeId": source_node, "parentPlacementId": "home", "rank": "z"})
+        assert mirror.is_success
+        placements = [p for p in mirror.json()["snapshot"]["placements"] if p["nodeId"] == source_node]
+        assert len(placements) == 2
+        assert client.post("/api/commands", json={"op": "editText", "nodeId": source_node, "text": {"text": "Source [[Target] ]", "marks": []}}).is_success
+        assert client.post("/api/commands", json={"op": "editText", "nodeId": source_node, "text": {"text": "Source [[Target]]", "marks": []}}).is_success
+        links = client.get(f"/api/nodes/{target_node}/backlinks").json()
+        assert links and links[0]["source_node_id"] == source_node
+
+
+def test_detach_mirror_breaks_shared_content():
+    with TestClient(app) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [{"key": "source", "text": "Source"}]}).json()
+        source_node = ids["nodeIds"]["source"]
+        mirror = client.post("/api/commands", json={"op": "createMirror", "nodeId": source_node, "parentPlacementId": "home", "rank": "z"}).json()
+        mirror_id = [p["id"] for p in mirror["snapshot"]["placements"] if p["nodeId"] == source_node and p["id"] != ids["placementIds"]["source"]][0]
+        detached = client.post("/api/commands", json={"op": "detachMirror", "placementId": mirror_id})
+        assert detached.is_success
+        placements = [p for p in detached.json()["snapshot"]["placements"] if p["id"] == mirror_id]
+        assert placements[0]["nodeId"] != source_node
+

@@ -1,0 +1,26 @@
+
+.board {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  overflow-x: auto;
+}
+.board .row {
+  min-width: 260px;
+  padding: 12px;
+  border: 1px solid var(--line, #d9dfdb);
+  border-radius: 10px;
+  background: var(--panel, #f8faf8);
+}
+.search-preview {
+  margin: 2px 0 4px 46px;
+  color: #52665c;
+}
+.search-preview mark {
+  background: #f7d98a;
+  color: inherit;
+}
+.rich-preview {
+  margin-left: 46px;
+  color: #52665c;
+}

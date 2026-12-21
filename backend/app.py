@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,6 +64,13 @@ CREATE TABLE IF NOT EXISTS history_state (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1), applied_sequence INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO history_state(singleton) VALUES (1);
+CREATE TABLE IF NOT EXISTS backlinks (
+  source_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  target_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL,
+  display_text TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_node_id, target_node_id, start_offset)
+);
+CREATE INDEX IF NOT EXISTS backlinks_target_idx ON backlinks(target_node_id, source_node_id);
 """
 
 
@@ -224,6 +233,31 @@ def delete_occurrence(db: sqlite3.Connection, placement_id: str) -> None:
         db.execute("DELETE FROM placements WHERE id = ?", (placement_id,))
 
 
+def rebuild_backlinks(db: sqlite3.Connection, source_node_id: str) -> None:
+    db.execute("DELETE FROM backlinks WHERE source_node_id = ?", (source_node_id,))
+    source = db.execute("SELECT text_json FROM nodes WHERE id = ?", (source_node_id,)).fetchone()
+    if not source:
+        return
+    text = json.loads(source["text_json"]).get("text", "")
+    for match in re.finditer(r"\[\[([^]]+)\]\]", text):
+        target = db.execute("SELECT id FROM nodes WHERE lower(json_extract(text_json, '$.text')) = lower(?) LIMIT 1", (match.group(1),)).fetchone()
+        if target:
+            db.execute("INSERT OR IGNORE INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) VALUES (?, ?, ?, ?, ?)", (source_node_id, target["id"], match.start(), match.end(), match.group(0)))
+
+
+def clone_node_graph(db: sqlite3.Connection, node_id: str) -> str:
+    source = db.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    if not source:
+        raise HTTPException(400, "Unknown node")
+    clone_id = new_id()
+    timestamp = now()
+    db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (clone_id, source["text_json"], source["note_json"], source["completed_at"], source["layout_mode"], timestamp, timestamp))
+    for edge in db.execute("SELECT * FROM child_edges WHERE parent_node_id = ? ORDER BY rank", (node_id,)).fetchall():
+        child_clone = clone_node_graph(db, edge["child_node_id"])
+        db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (new_id(), clone_id, child_clone, edge["rank"], timestamp, timestamp))
+    return clone_id
+
+
 def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
     db.execute("DELETE FROM placements WHERE kind <> 'root'")
     db.execute("DELETE FROM child_edges")
@@ -296,6 +330,7 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
         if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
             raise HTTPException(400, "Unknown node")
         db.execute("UPDATE nodes SET text_json = ?, updated_at = ? WHERE id = ?", (json.dumps(command["text"]), now(), command["nodeId"]))
+        rebuild_backlinks(db, command["nodeId"])
     elif op == "editNote":
         if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone():
             raise HTTPException(400, "Unknown node")
@@ -305,6 +340,26 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
         if not row:
             raise HTTPException(400, "Unknown node")
         db.execute("UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?", (None if row["completed_at"] else now(), now(), command["nodeId"]))
+    elif op == "setLayoutMode":
+        if command["layoutMode"] not in {"list", "board"}:
+            raise HTTPException(400, "Invalid layout mode")
+        db.execute("UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?", (command["layoutMode"], now(), command["nodeId"]))
+    elif op == "createMirror":
+        parent = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["parentPlacementId"],)).fetchone()
+        if not parent:
+            raise HTTPException(400, "Unknown mirror destination")
+        if parent["node_id"] is not None and parent["node_id"] in descendants(db, command["nodeId"]):
+            raise HTTPException(400, "Cannot mirror a node into its own descendant")
+        placement_id = insert_placement(db, command["nodeId"], command["parentPlacementId"], command["rank"], kind="mirror")
+    elif op == "detachMirror":
+        row = db.execute("SELECT node_id FROM placements WHERE id = ?", (command["placementId"],)).fetchone()
+        if not row:
+            raise HTTPException(400, "Unknown placement")
+        clone_id = clone_node_graph(db, row["node_id"])
+        db.execute("UPDATE placements SET node_id = ?, kind = 'mirror', child_edge_id = NULL WHERE id = ?", (clone_id, command["placementId"]))
+        placement_id = command["placementId"]
+    elif op == "rebuildBacklinks":
+        rebuild_backlinks(db, command["nodeId"])
     elif op == "setCollapsed":
         db.execute("UPDATE placements SET is_collapsed = ?, updated_at = ? WHERE id = ?", (int(bool(command["value"])), now(), placement_id))
     elif op == "movePlacement":
@@ -381,6 +436,49 @@ def get_workspace() -> dict[str, Any]:
         return snapshot(db)
 
 
+@app.get("/api/export/plain", response_class=PlainTextResponse)
+def export_plain() -> str:
+    with transaction() as db:
+        data = snapshot(db)
+    nodes = {n["id"]: n for n in data["nodes"]}
+    placements = {p["id"]: p for p in data["placements"]}
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for placement in data["placements"]:
+        if placement["parentPlacementId"]:
+            children_by_parent.setdefault(placement["parentPlacementId"], []).append(placement)
+    lines: list[str] = []
+    def walk(parent: str, depth: int) -> None:
+        for placement in sorted(children_by_parent.get(parent, []), key=lambda p: p["rank"]):
+            node = nodes.get(placement["nodeId"])
+            if not node:
+                continue
+            lines.append("  " * depth + node["text"]["text"])
+            walk(placement["id"], depth + 1)
+    walk(data["rootPlacementId"], 0)
+    return "\\n".join(lines) + ("\\n" if lines else "")
+
+
+@app.get("/api/export/opml", response_class=PlainTextResponse)
+def export_opml() -> str:
+    from xml.sax.saxutils import escape
+    with transaction() as db:
+        data = snapshot(db)
+    nodes = {n["id"]: n for n in data["nodes"]}
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for placement in data["placements"]:
+        if placement["parentPlacementId"]:
+            children_by_parent.setdefault(placement["parentPlacementId"], []).append(placement)
+    def outline(parent: str) -> str:
+        result = []
+        for placement in sorted(children_by_parent.get(parent, []), key=lambda p: p["rank"]):
+            node = nodes.get(placement["nodeId"])
+            if not node:
+                continue
+            result.append(f'<outline text="{escape(node["text"]["text"])}">{outline(placement["id"])}</outline>')
+        return "".join(result)
+    return '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>' + outline(data["rootPlacementId"]) + '</body></opml>'
+
+
 @app.get("/api/outline")
 def get_outline() -> dict[str, Any]:
     with transaction() as db:
@@ -398,6 +496,13 @@ def put_outline(tree: dict[str, Any]) -> dict[str, bool]:
 def commands(command: dict[str, Any]) -> dict[str, Any]:
     with transaction() as db:
         return execute_command(db, command)
+
+
+
+@app.get("/api/nodes/{node_id}/backlinks")
+def backlinks(node_id: str) -> list[dict[str, Any]]:
+    with transaction() as db:
+        return [dict(row) for row in db.execute("SELECT source_node_id, target_node_id, start_offset, end_offset, display_text FROM backlinks WHERE target_node_id = ? ORDER BY source_node_id, start_offset", (node_id,)).fetchall()]
 
 
 

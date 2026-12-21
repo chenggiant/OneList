@@ -5,9 +5,11 @@ import { connect, saveCommand, historyCommand } from './storage'
 import { type Node, type NodeId, type PlacementId, type Workspace } from './domain'
 import { children, nodeMap, path, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
+import { highlight, searchRows } from './search'
 
 let commandQueue = Promise.resolve()
 import { Brand, Icon, Landscape } from './icons'
+import './board.css'
 
 const getRoute = () => (location.hash.slice(2) || 'root-placement') as PlacementId
 function PlainTextEditor({ node, onChange, onCommand }: { node: Node; onChange: (text: string) => void; onCommand: (e: KeyboardEvent<HTMLDivElement>, composing: boolean) => void }) {
@@ -45,9 +47,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [pendingCaret, setPendingCaret] = useState<{ placementId: PlacementId; start?: number; end?: number } | null>(null)
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
+  const [query, setQuery] = useState('')
   const nodes = useMemo(() => nodeMap(workspace), [workspace])
   const root = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
   const rows = visible(workspace, root)
+  const filtered = query.trim() ? searchRows(workspace, root, query) : { rows, hits: new Set<string>() }
+  const displayRows = query.trim() ? filtered.rows : rows
   const rootNode = root === workspace.rootPlacementId ? null : nodes.get(workspace.placements.find(p => p.id === root)?.nodeId as NodeId)
 
   async function commit(command: Parameters<typeof saveCommand>[0], caret?: { placementId: PlacementId; start?: number; end?: number }) {
@@ -124,6 +129,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
 
+  function toggleMirror(row: Row) {
+    const occurrences = workspace.placements.filter(p => p.nodeId === row.node.id)
+    if (occurrences.length > 1) void commit({ op: 'detachMirror', placementId: row.placement.id }, { placementId: row.placement.id, start: 0 })
+    else void commit({ op: 'createMirror', nodeId: row.node.id, parentPlacementId: workspace.rootPlacementId, rank: 'z' }, { placementId: row.placement.id, start: 0 })
+  }
+
+  function toggleBoard() {
+    if (!rootNode) return
+    void commit({ op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: rootNode.layoutMode === 'board' ? 'list' : 'board' }, { placementId: root, start: 0 })
+  }
+
+
+
   function rowCommand(e: KeyboardEvent<HTMLDivElement>, row: Row, composing: boolean) {
     if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return
     const { placement, node } = row
@@ -186,7 +204,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (e.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
       e.preventDefault()
-      const siblings = rows
+      const siblings = displayRows
       const index = siblings.findIndex(r => r.placement.id === placement.id)
       const previous = siblings[index - 1]
       if (previous && !node.text.text && children(workspace, placement.id).length === 0) {
@@ -195,8 +213,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const index = rows.findIndex(r => r.placement.id === placement.id)
-      const next = rows[index + (e.key === 'ArrowDown' ? 1 : -1)]
+      const index = displayRows.findIndex(r => r.placement.id === placement.id)
+      const next = displayRows[index + (e.key === 'ArrowDown' ? 1 : -1)]
       if (next) {
         e.preventDefault()
         restoreCaret(next.placement.id, selection.start)
@@ -208,6 +226,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     <aside><header><Brand />LoomTree</header><button title="Workspace" onClick={() => go(workspace.rootPlacementId)}><Icon name="home" size={18} /> Home</button></aside>
     <main data-testid="outliner-root" data-root-placement-id={root}>
       <div className="toolbar">
+        <input data-testid="search-input" type="search" aria-label="Search" placeholder="Search" value={query} onChange={e => setQuery(e.target.value)} />
+        {rootNode && <button title="Toggle Board" onClick={toggleBoard}>{rootNode.layoutMode === 'board' ? 'List' : 'Board'}</button>}
         <nav data-testid="breadcrumbs" aria-label="Breadcrumbs">
           <a href="#/root-placement" data-testid="breadcrumb-item" data-placement-id={workspace.rootPlacementId} onClick={e => { e.preventDefault(); go(workspace.rootPlacementId) }}><Icon name="home" size={15} />Home</a>
           {root !== workspace.rootPlacementId && path(workspace, root).map(id => <span key={id}><Icon name="right" size={12} /><a href={'#/' + id} data-testid="breadcrumb-item" data-placement-id={id} onClick={e => { e.preventDefault(); go(id) }}>{nodes.get(workspace.placements.find(p => p.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}</a></span>)}
@@ -217,13 +237,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       <article>
         {root === workspace.rootPlacementId && <Landscape />}
         {rootNode && <h1>{rootNode.text.text || 'Untitled'}</h1>}
-        <div className="outline">
-          {rows.map(row => <div className={'row' + (row.node.completedAt ? ' done' : '')} key={row.placement.id} id={'item-' + row.placement.id} data-testid="node-row" data-placement-id={row.placement.id} data-node-id={row.node.id} data-depth={row.depth} data-collapsed={row.placement.collapsed}>
+        <div className={rootNode?.layoutMode === 'board' ? 'outline board' : 'outline'}>
+          {displayRows.map(row => <div className={'row' + (row.node.completedAt ? ' done' : '')} key={row.placement.id} id={'item-' + row.placement.id} data-testid="node-row" data-placement-id={row.placement.id} data-node-id={row.node.id} data-depth={row.depth} data-collapsed={row.placement.collapsed}>
             <div className="line" style={{ marginLeft: row.depth * 30 }}>
               {children(workspace, row.placement.id).length ? <button className="expand" data-testid="node-toggle" aria-label="Toggle collapse" onClick={() => void commit({ op: 'setCollapsed', placementId: row.placement.id, value: !row.placement.collapsed })}><Icon name={row.placement.collapsed ? 'right' : 'down'} size={14} /></button> : <span className="expand" />}
               <a className="dot" href={'#/' + row.placement.id} data-testid="node-bullet" aria-label="Zoom" onClick={e => { e.preventDefault(); go(row.placement.id) }}><i /></a>
+              <button title={workspace.placements.filter(p => p.nodeId === row.node.id).length > 1 ? 'Detach Mirror' : 'Mirror'} onClick={() => toggleMirror(row)}>{workspace.placements.filter(p => p.nodeId === row.node.id).length > 1 ? 'Detach' : 'Mirror'}</button>
               <div className="body"><PlainTextEditor node={row.node} onChange={text => editText(row.node, text)} onCommand={(e, composing) => rowCommand(e, row, composing)} />
                 {(row.node.note.text || openNotes.has(row.placement.id)) && <textarea data-testid="node-note" data-note-placement-id={row.placement.id} aria-label="Edit note" value={row.node.note.text} onChange={e => editNote(row.node, e.target.value)} />}
+                {query.trim() && filtered.hits.has(row.placement.id) && <div className="search-preview">{highlight(row.node.text.text, query).map((part, index) => part.hit ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>)}</div>}
                 {row.node.text.marks.length > 0 && <RichPreview node={row.node} />}
               </div>
             </div>
