@@ -1,0 +1,46 @@
+export type NodeId = string & { readonly __brand: 'node' }
+export type PlacementId = string & { readonly __brand: 'placement' }
+
+export type Mark =
+  | { kind: 'bold' | 'italic' | 'underline'; start: number; end: number }
+  | { kind: 'link'; start: number; end: number; href: string }
+  | { kind: 'tag' | 'mention'; start: number; end: number; value: string }
+  | { kind: 'reference'; start: number; end: number; target: NodeId }
+
+export type RichText = { text: string; marks: Mark[] }
+export type Node = {
+  id: NodeId
+  text: RichText
+  note: RichText
+  completedAt: string | null
+  layoutMode: 'list' | 'board'
+}
+export type Placement = {
+  id: PlacementId
+  parentPlacementId: PlacementId | null
+  nodeId: NodeId | null
+  childEdgeId: string | null
+  kind: 'root' | 'edge' | 'mirror'
+  rank: string
+  collapsed: boolean
+}
+export type ChildEdge = { id: string; parentNodeId: NodeId; childNodeId: NodeId; rank: string }
+export type Workspace = { version: 2; rootPlacementId: PlacementId; nodes: Node[]; placements: Placement[]; edges: ChildEdge[] }
+export type Cursor = { placementId: PlacementId | null; start: number; end: number }
+export type Command =
+  | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId }
+  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
+  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
+  | { op: 'editText'; nodeId: NodeId; text: RichText; placementId?: PlacementId }
+  | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
+  | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
+  | { op: 'deletePlacement'; placementId: PlacementId }
+export type CommandResult = { snapshot: Workspace; cursor: Cursor }
+
+export function isWorkspace(value: unknown): value is Workspace {
+  if (!value || typeof value !== 'object') return false
+  const w = value as Partial<Workspace>
+  return w.version === 2 && typeof w.rootPlacementId === 'string' && Array.isArray(w.nodes) && Array.isArray(w.placements) && Array.isArray(w.edges)
+}
+export const text = (value: RichText) => value.text
+export const emptyRichText = (value = ''): RichText => ({ text: value, marks: [] })
