@@ -57,3 +57,25 @@ def test_v2_command_rejects_invalid_move_and_preserves_database():
         })
         assert rejected.status_code == 400
         assert client.get("/api/workspace").json() == before
+
+
+def test_history_roundtrip_restores_data_cursor_and_redo():
+    with TestClient(app) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [{"key": "a", "text": "abc"}]}).json()
+        placement_id = ids["placementIds"]["a"]
+        node_id = ids["nodeIds"]["a"]
+        before = client.get("/api/workspace").json()
+        edited = client.post("/api/commands", json={
+            "op": "editText", "nodeId": node_id,
+            "text": {"text": "abcdef", "marks": []},
+            "placementId": placement_id,
+            "cursor": {"placementId": placement_id, "start": 6, "end": 6},
+        })
+        assert edited.is_success
+        undone = client.post("/api/history/undo").json()
+        assert undone["snapshot"]["nodes"] == before["nodes"]
+        assert undone["cursor"]["placementId"] == placement_id
+        redone = client.post("/api/history/redo").json()
+        assert next(n for n in redone["snapshot"]["nodes"] if n["id"] == node_id)["text"]["text"] == "abcdef"
+        assert redone["cursor"] == {"placementId": placement_id, "start": 6, "end": 6}

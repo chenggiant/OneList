@@ -1,4 +1,4 @@
-import { loadWorkspace, runCommand } from './api'
+import { loadWorkspace, runCommand, history as historyCommand } from './api'
 import { emptyRichText, type Command, type CommandResult, type Cursor, type Workspace } from './domain'
 
 export async function connect() {
@@ -19,3 +19,4 @@ export function download(data: Workspace) {
 }
 
 export const newRichText = emptyRichText
+export { historyCommand }

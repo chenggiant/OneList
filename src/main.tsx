@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { restoreCaret, selectionOffset } from './caret'
-import { connect, saveCommand } from './storage'
+import { connect, saveCommand, historyCommand } from './storage'
 import { type Node, type NodeId, type PlacementId, type Workspace } from './domain'
 import { children, nodeMap, path, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
@@ -62,10 +62,27 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [workspace, pendingCaret])
 
   useEffect(() => {
-    const onHash = () => setRootId(getRoute())
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return
+      if (event.key.toLowerCase() === 'z') {
+        event.preventDefault()
+        void applyHistory(event.shiftKey)
+      }
+      if (event.key.toLowerCase() === 'y') {
+        event.preventDefault()
+        void applyHistory(true)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  async function applyHistory(redo: boolean) {
+    const result = await historyCommand(redo ? 'redo' : 'undo')
+    current.current = result.snapshot
+    setWorkspace(result.snapshot)
+    if (result.cursor.placementId) setPendingCaret({ placementId: result.cursor.placementId, start: result.cursor.start, end: result.cursor.end })
+  }
 
   function go(id: PlacementId) {
     location.hash = '/' + id

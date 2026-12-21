@@ -18,3 +18,11 @@ export async function runCommand(command: Command, cursor: Cursor): Promise<Comm
   if (!data || typeof data !== 'object' || !('snapshot' in data) || !isWorkspace(data.snapshot)) throw Error('Invalid command response')
   return data as CommandResult
 }
+
+export async function history(kind: 'undo' | 'redo'): Promise<CommandResult> {
+  const response = await fetch('/api/history/' + kind, { method: 'POST', headers: { Accept: 'application/json' } })
+  if (!response.ok) throw Error('History command failed')
+  const data: unknown = await response.json()
+  if (!data || typeof data !== 'object' || !('snapshot' in data) || !isWorkspace(data.snapshot)) throw Error('Invalid history response')
+  return data as CommandResult
+}

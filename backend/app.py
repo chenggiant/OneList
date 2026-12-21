@@ -53,6 +53,15 @@ CREATE TABLE IF NOT EXISTS workspace (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
   root_placement_id TEXT NOT NULL UNIQUE REFERENCES placements(id)
 );
+CREATE TABLE IF NOT EXISTS operations (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, command_name TEXT NOT NULL,
+  forward_ops_json TEXT NOT NULL, inverse_ops_json TEXT NOT NULL,
+  before_cursor_json TEXT NOT NULL, after_cursor_json TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS history_state (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1), applied_sequence INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO history_state(singleton) VALUES (1);
 """
 
 
@@ -214,7 +223,35 @@ def delete_occurrence(db: sqlite3.Connection, placement_id: str) -> None:
         db.execute("DELETE FROM placements WHERE id = ?", (placement_id,))
 
 
+def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
+    db.execute("DELETE FROM placements WHERE kind <> 'root'")
+    db.execute("DELETE FROM child_edges")
+    db.execute("DELETE FROM nodes")
+    timestamp = now()
+    for node in data.get("nodes", []):
+        db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (node["id"], json.dumps(node["text"]), json.dumps(node["note"]), node.get("completedAt"), node.get("layoutMode", "list"), timestamp, timestamp))
+    for edge in data.get("edges", []):
+        db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge["id"], edge["parentNodeId"], edge["childNodeId"], edge["rank"], timestamp, timestamp))
+    for placement in data.get("placements", []):
+        if placement["kind"] == "root":
+            continue
+        db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (placement["id"], placement["parentPlacementId"], placement["nodeId"], placement.get("childEdgeId"), placement["kind"], placement["rank"], int(placement.get("collapsed", False)), timestamp, timestamp))
+
+
+def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[str, Any]:
+    row = db.execute("SELECT * FROM operations WHERE sequence = ?", (sequence,)).fetchone()
+    if not row:
+        return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
+    payload = json.loads(row["forward_ops_json"] if redo else row["inverse_ops_json"])
+    restore_snapshot(db, payload)
+    applied = sequence if redo else sequence - 1
+    db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (applied,))
+    cursor = json.loads(row["after_cursor_json"] if redo else row["before_cursor_json"])
+    return {"snapshot": snapshot(db), "cursor": cursor}
+
 def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str, Any]:
+    before_snapshot = snapshot(db)
+    before_cursor = json.loads(json.dumps(command.get("cursor") or {"placementId": command.get("placementId"), "start": 0, "end": 0}))
     op = command.get("op")
     placement_id = command.get("placementId")
     if op == "splitPlacement":
@@ -272,7 +309,13 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
         cursor["placementId"] = placement_id
         cursor["start"] = 0
         cursor["end"] = 0
-    return {"snapshot": snapshot(db), "cursor": cursor}
+    after_snapshot = snapshot(db)
+    applied = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()["applied_sequence"]
+    db.execute("DELETE FROM operations WHERE sequence > ?", (applied,))
+    db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, json.dumps(after_snapshot), json.dumps(before_snapshot), json.dumps(before_cursor), json.dumps(cursor), now()))
+    sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
+    return {"snapshot": after_snapshot, "cursor": cursor}
 
 
 def legacy_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
@@ -335,6 +378,20 @@ def commands(command: dict[str, Any]) -> dict[str, Any]:
         return execute_command(db, command)
 
 
+
+@app.post("/api/history/undo")
+def undo() -> dict[str, Any]:
+    with transaction() as db:
+        state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
+        return history_result(db, state["applied_sequence"], False)
+
+
+@app.post("/api/history/redo")
+def redo() -> dict[str, Any]:
+    with transaction() as db:
+        state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
+        next_row = db.execute("SELECT sequence FROM operations WHERE sequence > ? ORDER BY sequence LIMIT 1", (state["applied_sequence"],)).fetchone()
+        return history_result(db, next_row["sequence"], True) if next_row else {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
 def replace_legacy_tree(db: sqlite3.Connection, tree: dict[str, Any]) -> None:
     db.execute("DELETE FROM placements WHERE kind <> 'root'")
     db.execute("DELETE FROM child_edges")
