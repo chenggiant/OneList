@@ -123,6 +123,29 @@ export function applyTextEdit(doc: RichText, newText: string): RichText {
   return { text: newText, marks: normalizeMarks(marks, newText.length) }
 }
 
+export function splitRichText(doc: RichText, offset: number): [RichText, RichText] {
+  const position = Math.max(0, Math.min(offset, doc.text.length))
+  const leftText = doc.text.slice(0, position)
+  const rightText = doc.text.slice(position)
+  const leftMarks: Mark[] = []
+  const rightMarks: Mark[] = []
+  for (const mark of doc.marks) {
+    if (mark.start < position) {
+      const end = Math.min(mark.end, position)
+      if (end > mark.start) leftMarks.push({ ...mark, start: mark.start, end })
+    }
+    if (mark.end > position) {
+      const start = Math.max(mark.start, position) - position
+      const end = mark.end - position
+      if (end > start) rightMarks.push({ ...mark, start, end })
+    }
+  }
+  return [
+    { text: leftText, marks: normalizeMarks(leftMarks, leftText.length) },
+    { text: rightText, marks: normalizeMarks(rightMarks, rightText.length) },
+  ]
+}
+
 export function reconcileReferences(doc: RichText, nodes: readonly Node[]): RichText {
   const marks = normalizeMarks(doc.marks, doc.text.length)
   const byTitle = new Map<string, Node>()

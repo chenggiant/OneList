@@ -2,7 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type K
 import { createRoot } from 'react-dom/client'
 import { noteFor, restoreCaret, restoreNoteCaret, selectionOffset } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
-import { type Command, type CommandResult, type Cursor, type Node, type NodeId, type PlacementId, type RichText, type Workspace } from './domain'
+import { type Command, type CommandResult, type Cursor, type Node, type NodeId, type Placement, type PlacementId, type RichText, type Workspace } from './domain'
 import { children, loadShowCompleted, nodeMap, path, saveShowCompleted, visible, type Row } from './workspace'
 import { rankBetween } from './rank'
 import { parseQuery, searchRows, suggestionsFor, trailingToken } from './search'
@@ -11,7 +11,7 @@ import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
 import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
 import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
-import { applyLink, applyTextEdit, diffText, insertReference, reconcileReferences, toggleFormat, type FormatKind } from './editor/richText'
+import { applyLink, applyTextEdit, diffText, insertReference, reconcileReferences, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, type LinkQueryState } from './editor/PlainTextEditor'
 import { Board } from './Board'
@@ -40,6 +40,19 @@ type QueueMeta = {
   target?: 'content' | 'note'
   focusSelection?: { start?: number; end?: number }
   preserveSelection?: boolean
+  splitPlacementId?: PlacementId
+}
+type OptimisticSplit = {
+  newPlacementId: PlacementId
+  newNodeId: NodeId
+  sourcePlacementId: PlacementId
+  sourceNodeId: NodeId
+  parentPlacementId: PlacementId
+  rank: string
+  offset: number
+  version: number
+  leftDoc: RichText
+  rightDoc: RichText
 }
 type QueueJob = {
   request: () => Promise<CommandResult>
@@ -55,6 +68,53 @@ function mergeNode(node: Node, pending: PendingMap): Node {
   const entry = pending[node.id]
   if (!entry) return node
   return { ...node, text: entry.text?.doc ?? node.text, note: entry.note?.doc ?? node.note }
+}
+
+function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, splits: OptimisticSplit[]): Workspace {
+  const hasPending = Object.keys(pending).length > 0
+  if (!splits.length) {
+    if (!hasPending) return workspace
+    return { ...workspace, nodes: workspace.nodes.map(node => mergeNode(node, pending)) }
+  }
+  const nodes = new Map<NodeId, Node>(workspace.nodes.map(node => [node.id, node]))
+  const placements = new Map<PlacementId, Placement>(workspace.placements.map(placement => [placement.id, placement]))
+  const splitVersion = new Map<NodeId, number>()
+  for (const split of splits) {
+    const source = nodes.get(split.sourceNodeId)
+    if (source) nodes.set(split.sourceNodeId, { ...source, text: split.leftDoc })
+    nodes.set(split.newNodeId, {
+      id: split.newNodeId,
+      text: split.rightDoc,
+      note: { text: '', marks: [] },
+      completedAt: null,
+      layoutMode: 'list',
+    })
+    if (!placements.has(split.newPlacementId)) {
+      placements.set(split.newPlacementId, {
+        id: split.newPlacementId,
+        parentPlacementId: split.parentPlacementId,
+        nodeId: split.newNodeId,
+        childEdgeId: null,
+        kind: 'mirror',
+        rank: split.rank,
+        collapsed: false,
+      })
+    }
+    splitVersion.set(split.sourceNodeId, Math.max(splitVersion.get(split.sourceNodeId) ?? -1, split.version))
+    splitVersion.set(split.newNodeId, split.version)
+  }
+  if (hasPending) {
+    for (const [id, entry] of Object.entries(pending)) {
+      const nodeId = id as NodeId
+      const node = nodes.get(nodeId)
+      if (!node) continue
+      const baseVersion = splitVersion.get(nodeId) ?? -1
+      const text = entry.text && entry.text.version > baseVersion ? entry.text.doc : node.text
+      const note = entry.note ? entry.note.doc : node.note
+      nodes.set(nodeId, { ...node, text, note })
+    }
+  }
+  return { ...workspace, nodes: [...nodes.values()], placements: [...placements.values()] }
 }
 
 function mirrorMenuButton(placementId: PlacementId) {
@@ -147,6 +207,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   current.current = workspace
   const [pending, setPending] = useState<PendingMap>({})
   const pendingRef = useRef<PendingMap>({})
+  const [optimisticSplits, setOptimisticSplits] = useState<OptimisticSplit[]>([])
+  const optimisticSplitsRef = useRef<OptimisticSplit[]>([])
   const [rootId, setRootId] = useState<PlacementId>(getRoute())
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null)
   const [error, setError] = useState('')
@@ -166,10 +228,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const typing = useRef(new TypingGroupTracker())
   const noteReturn = useRef(new Map<PlacementId, number>())
 
-  const effectiveWorkspace = useMemo<Workspace>(() => {
-    if (!Object.keys(pending).length) return workspace
-    return { ...workspace, nodes: workspace.nodes.map(node => mergeNode(node, pending)) }
-  }, [workspace, pending])
+  const effectiveWorkspace = useMemo<Workspace>(
+    () => buildEffectiveWorkspace(workspace, pending, optimisticSplits),
+    [workspace, pending, optimisticSplits],
+  )
   const effectiveNodes = useMemo(() => nodeMap(effectiveWorkspace), [effectiveWorkspace])
   const effectiveNodeList = effectiveWorkspace.nodes
   const routedRoot = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
@@ -201,6 +263,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setPending(next)
   }
 
+  function publishOptimisticSplits(next: OptimisticSplit[]) {
+    optimisticSplitsRef.current = next
+    setOptimisticSplits(next)
+  }
+
+  function addOptimisticSplit(split: OptimisticSplit) {
+    publishOptimisticSplits([...optimisticSplitsRef.current, split])
+  }
+
+  function removeOptimisticSplit(newPlacementId: PlacementId) {
+    const previous = optimisticSplitsRef.current
+    if (!previous.some(split => split.newPlacementId === newPlacementId)) return
+    publishOptimisticSplits(previous.filter(split => split.newPlacementId !== newPlacementId))
+  }
+
   function setPendingField(nodeId: NodeId, field: 'text' | 'note', doc: RichText, version: number) {
     const previous = pendingRef.current
     const entry = previous[nodeId] ?? {}
@@ -222,12 +299,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   function effectiveNodeById(nodeId: NodeId) {
-    const base = current.current.nodes.find(node => node.id === nodeId)
-    return base ? mergeNode(base, pendingRef.current) : undefined
+    return effectiveNodes.get(nodeId)
   }
 
   function currentNodeList() {
-    return current.current.nodes.map(node => mergeNode(node, pendingRef.current))
+    return effectiveWorkspace.nodes
   }
 
   async function pump() {
@@ -241,6 +317,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           if (job.epoch !== epochRef.current) continue
           current.current = result.snapshot
           setWorkspace(result.snapshot)
+          if (job.meta.splitPlacementId && result.snapshot.placements.some(placement => placement.id === job.meta.splitPlacementId)) {
+            removeOptimisticSplit(job.meta.splitPlacementId)
+          }
           if (job.meta.upTo !== undefined) clearPendingUpTo(job.meta.upTo)
           if (job.meta.restore !== false && result.cursor.placementId) {
             if (job.meta.upTo === undefined || localVersion.current <= job.meta.upTo) {
@@ -271,6 +350,36 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           if (job.epoch !== epochRef.current) continue
           setError(caught instanceof Error ? caught.message : 'Command failed')
           if (job.meta.upTo !== undefined) clearPendingUpTo(job.meta.upTo)
+          if (job.meta.splitPlacementId) {
+            const splitId = job.meta.splitPlacementId
+            const split = optimisticSplitsRef.current.find(candidate => candidate.newPlacementId === splitId)
+            removeOptimisticSplit(splitId)
+            if (split) {
+              const affected = new Set<NodeId>([split.newNodeId, split.sourceNodeId])
+              jobsRef.current = jobsRef.current.filter(queued => {
+                if (!queued.command || (queued.command.op !== 'editText' && queued.command.op !== 'editNote')) return true
+                if (!affected.has(queued.command.nodeId)) return true
+                return (queued.meta.upTo ?? 0) <= split.version
+              })
+              const previous = pendingRef.current
+              const next: PendingMap = {}
+              let changed = false
+              for (const [id, entry] of Object.entries(previous)) {
+                if (affected.has(id as NodeId)) {
+                  changed = true
+                  continue
+                }
+                next[id] = entry
+              }
+              if (changed) publishPending(next)
+              setPendingFocus({
+                placementId: split.sourcePlacementId,
+                start: split.offset,
+                end: split.offset,
+                target: 'content',
+              })
+            }
+          }
         }
       }
     } finally {
@@ -310,7 +419,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   function commit(
     command: Command,
     caret?: Cursor,
-    options: { restore?: boolean; target?: 'content' | 'note'; focusSelection?: { start?: number; end?: number }; preserveSelection?: boolean } = {},
+    options: {
+      restore?: boolean
+      target?: 'content' | 'note'
+      focusSelection?: { start?: number; end?: number }
+      preserveSelection?: boolean
+      splitPlacementId?: PlacementId
+    } = {},
   ) {
     typing.current.boundary()
     const upTo = localVersion.current
@@ -322,6 +437,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         target: options.target ?? 'content',
         focusSelection: options.focusSelection,
         preserveSelection: options.preserveSelection,
+        splitPlacementId: options.splitPlacementId,
       },
     )
   }
@@ -457,6 +573,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     current.current = imported
     setWorkspace(imported)
     publishPending({})
+    publishOptimisticSplits([])
     setPendingFocus(null)
     setPicker(null)
     setEditorSuggestions(null)
@@ -835,7 +952,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       placementId: row.placement.id,
       source,
       event,
-      getMove: target => resolveDrop(current.current, row.placement.id, target),
+      getMove: target => resolveDrop(effectiveWorkspace, row.placement.id, target),
       onDrop: (move, selection) => movePlacement(row.placement.id, move.parentPlacementId, move.rank, selection),
     })
   }
@@ -915,7 +1032,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       event.preventDefault()
       const offset = selection.start
       const text = currentText || node.text.text
-      const latest = current.current
+      const latest = effectiveWorkspace
       const hasChildren = children(latest, placement.id).length > 0
       const atEnd = offset === text.length
       const parentId = placement.collapsed || !hasChildren || !atEnd ? placement.parentPlacementId ?? latest.rootPlacementId : placement.id
@@ -924,15 +1041,34 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const before = parentId === placement.id ? undefined : siblings[index]?.rank
       const after = parentId === placement.id ? siblings[0]?.rank : siblings[index + 1]?.rank
       const rank = rankBetween(before, after)
+      const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
+      const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
+      const doc = node.text.text === text ? node.text : applyTextEdit(node.text, text)
+      const [leftDoc, rightDoc] = splitRichText(doc, offset)
+      const optimisticSplit: OptimisticSplit = {
+        newPlacementId,
+        newNodeId,
+        sourcePlacementId: placement.id,
+        sourceNodeId: node.id,
+        parentPlacementId: parentId,
+        rank,
+        offset,
+        version: localVersion.current,
+        leftDoc,
+        rightDoc,
+      }
+      addOptimisticSplit(optimisticSplit)
+      setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
       commit(
-        { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank },
+        { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
         { placementId: placement.id, start: offset, end: offset },
+        { splitPlacementId: newPlacementId },
       )
       return
     }
     if (event.key === 'Tab') {
       event.preventDefault()
-      const latest = current.current
+      const latest = effectiveWorkspace
       const parentId = placement.parentPlacementId ?? latest.rootPlacementId
       if (!event.shiftKey) {
         const siblings = children(latest, parentId)
@@ -957,7 +1093,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const list = displayRows
       const index = list.findIndex(candidate => candidate.placement.id === placement.id)
       const previous = list[index - 1]
-      const latest = current.current
+      const latest = effectiveWorkspace
       const hasChildren = children(latest, placement.id).length > 0
       if (previous && !node.text.text && !hasChildren) {
         const previousNode = effectiveNodeById(previous.node.id) ?? previous.node
