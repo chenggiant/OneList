@@ -27,6 +27,13 @@ export function linkQuery(text: string, caret: number) {
   if (tokenStart < 0) return null
   const query = text.slice(tokenStart + 2, caret)
   if (query.includes(']]') || query.includes('[[') || query.includes('\n')) return null
+  const tail = text.slice(caret)
+  const close = tail.indexOf(']]')
+  if (close >= 0) {
+    const nextOpen = tail.indexOf('[[')
+    const newline = tail.indexOf('\n')
+    if ((nextOpen < 0 || close < nextOpen) && (newline < 0 || close < newline)) return null
+  }
   return { tokenStart, tokenEnd: caret, query }
 }
 

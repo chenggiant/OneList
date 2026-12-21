@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Node, Workspace } from './domain'
 import {
   hasPositiveTerms,
   highlight,
   removeQueryToken,
-  replaceTrailingToken,
+  replaceTokenAtCaret,
   suggestionsFor,
-  trailingToken,
+  tokenAtCaret,
   type HighlightPart,
   type Query,
 } from './search'
@@ -31,9 +31,12 @@ export function SearchControls({
   onShowCompletedChange,
 }: SearchControlsProps) {
   const input = useRef<HTMLInputElement>(null)
+  const pendingCaret = useRef<number | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [dismissedValue, setDismissedValue] = useState<string | null>(null)
-  const trailing = useMemo(() => trailingToken(value), [value])
+  const [caret, setCaret] = useState<number | null>(null)
+  const resolvedCaret = Math.min(caret ?? value.length, value.length)
+  const trailing = useMemo(() => tokenAtCaret(value, resolvedCaret), [value, resolvedCaret])
   const suggestions = useMemo(
     () => (trailing ? suggestionsFor(workspace, trailing.kind, trailing.prefix) : []),
     [trailing, workspace],
@@ -41,6 +44,27 @@ export function SearchControls({
   const open = suggestions.length > 0 && dismissedValue !== value
   const active = open ? Math.min(activeIndex, suggestions.length - 1) : -1
   useEffect(() => setActiveIndex(0), [value])
+  useEffect(() => {
+    const syncSelection = () => {
+      const element = input.current
+      if (element && document.activeElement === element) {
+        setCaret(element.selectionStart ?? element.value.length)
+      }
+    }
+    document.addEventListener('selectionchange', syncSelection)
+    return () => document.removeEventListener('selectionchange', syncSelection)
+  }, [])
+  useLayoutEffect(() => {
+    const position = pendingCaret.current
+    if (position === null) return
+    pendingCaret.current = null
+    const element = input.current
+    if (!element) return
+    element.focus()
+    const clamped = Math.min(position, element.value.length)
+    element.setSelectionRange(clamped, clamped)
+    setCaret(clamped)
+  }, [value])
 
   function update(next: string) {
     setDismissedValue(null)
@@ -48,12 +72,15 @@ export function SearchControls({
   }
 
   function choose(suggestion: string) {
-    update(replaceTrailingToken(value, suggestion))
-    requestAnimationFrame(() => {
-      input.current?.focus()
-      const end = input.current?.value.length ?? 0
-      input.current?.setSelectionRange(end, end)
-    })
+    const replaced = replaceTokenAtCaret(value, resolvedCaret, suggestion)
+    pendingCaret.current = replaced.caret
+    setCaret(replaced.caret)
+    setDismissedValue(replaced.value)
+    onChange(replaced.value)
+  }
+
+  function syncCaret(element: HTMLInputElement) {
+    setCaret(element.selectionStart ?? element.value.length)
   }
 
   return (
@@ -67,7 +94,14 @@ export function SearchControls({
           aria-label="Search"
           placeholder="Search, #tag, @mention, is:completed, -exclude"
           value={value}
-          onChange={(event) => update(event.target.value)}
+          onChange={(event) => {
+            syncCaret(event.target)
+            update(event.target.value)
+          }}
+          onSelect={(event) => syncCaret(event.currentTarget)}
+          onKeyUp={(event) => syncCaret(event.currentTarget)}
+          onClick={(event) => syncCaret(event.currentTarget)}
+          onFocus={(event) => syncCaret(event.currentTarget)}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.keyCode === 229 || !open) return
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

@@ -1,4 +1,4 @@
-const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
+const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
 const INDEX = new Map([...ALPHABET].map((character, index) => [character, index]))
 
 function assertRank(value: string, label: string): void {

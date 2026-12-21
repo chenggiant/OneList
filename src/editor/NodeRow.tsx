@@ -49,6 +49,8 @@ type Props = {
   onLinkQuery: (state: LinkQueryState | null) => void
   onSuggest: (placementId: PlacementId, text: string, caret: number) => void
   onTextBlur: (placementId: PlacementId) => void
+  onRowFocus: (placementId: PlacementId) => void
+  onRowBlur: (placementId: PlacementId) => void
   onFilterToken: (token: string) => void
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
@@ -78,6 +80,8 @@ export function NodeRow({
   onLinkQuery,
   onSuggest,
   onTextBlur,
+  onRowFocus,
+  onRowBlur,
   onFilterToken,
   onNoteChange,
   onNoteExit,
@@ -101,6 +105,11 @@ export function NodeRow({
       data-board-role={chrome.boardRole}
       data-drag-kind={chrome.dragKind}
       data-drag-id={chrome.dragId}
+      onFocus={() => onRowFocus(placement.id)}
+      onBlur={event => {
+        const next = event.relatedTarget
+        if (!(next instanceof Node) || !event.currentTarget.contains(next)) onRowBlur(placement.id)
+      }}
     >
       <div className="line" style={{ marginLeft: indent * 30 }}>
         {hasChildren

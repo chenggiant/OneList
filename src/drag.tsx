@@ -1,5 +1,5 @@
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import type { Placement, PlacementId, Workspace } from './domain'
+import type { NodeId, Placement, PlacementId, Workspace } from './domain'
 import { selectionOffset } from './caret'
 import { rankBetween } from './rank'
 
@@ -29,6 +29,27 @@ function hasInvalidParent(workspace: Workspace, movingId: PlacementId, parentId:
     seen.add(current.id)
     current = current.parentPlacementId ? placements.get(current.parentPlacementId) : undefined
   }
+  const movingNodeId = placements.get(movingId)?.nodeId
+  const parentNodeId = placements.get(parentId)?.nodeId
+  if (!movingNodeId || !parentNodeId) return false
+  if (movingNodeId === parentNodeId) return true
+  const childrenByNode = new Map<NodeId, NodeId[]>()
+  for (const edge of workspace.edges) {
+    const list = childrenByNode.get(edge.parentNodeId)
+    if (list) list.push(edge.childNodeId)
+    else childrenByNode.set(edge.parentNodeId, [edge.childNodeId])
+  }
+  const visited = new Set<NodeId>([movingNodeId])
+  const stack: NodeId[] = [movingNodeId]
+  while (stack.length) {
+    const nodeId = stack.pop()!
+    for (const childId of childrenByNode.get(nodeId) ?? []) {
+      if (childId === parentNodeId) return true
+      if (visited.has(childId)) continue
+      visited.add(childId)
+      stack.push(childId)
+    }
+  }
   return false
 }
 
@@ -44,8 +65,10 @@ function siblingMove(
   const movingIndex = siblings.findIndex(placement => placement.id === movingId)
   const targetIndex = siblings.findIndex(placement => placement.id === target.id)
   if (targetIndex < 0) return null
-  if (position === 'before' && movingIndex === targetIndex - 1) return null
-  if (position === 'after' && movingIndex === targetIndex + 1) return null
+  if (movingIndex >= 0) {
+    if (position === 'before' && movingIndex === targetIndex - 1) return null
+    if (position === 'after' && movingIndex === targetIndex + 1) return null
+  }
   const withoutMoving = siblings.filter(placement => placement.id !== movingId)
   const index = withoutMoving.findIndex(placement => placement.id === target.id)
   const before = position === 'before' ? withoutMoving[index - 1]?.rank : target.rank

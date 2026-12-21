@@ -39,7 +39,7 @@ export type Command =
   | { op: 'toggleCompleted'; nodeId: NodeId }
   | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
   | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
-  | { op: 'deletePlacement'; placementId: PlacementId; mode?: 'location' | 'allMirrors' }
+  | { op: 'deletePlacement'; placementId: PlacementId; mode?: 'location' | 'allMirrors'; beforeCursor?: Cursor }
 export type CommandResult = { snapshot: Workspace; cursor: Cursor }
 
 export function isWorkspace(value: unknown): value is Workspace {

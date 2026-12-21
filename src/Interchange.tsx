@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { isWorkspace, type Workspace } from './domain'
+import { focusFirstFocusable, trapTabKey } from './Modal'
 import './interchange.css'
 
 type ImportFormat = 'auto' | 'opml' | 'plain'
@@ -84,6 +85,7 @@ function errorMessage(error: unknown): string {
 
 function InterchangeDialog({ close, onImported }: { close: () => void; onImported: (workspace: Workspace) => void }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
   const [format, setFormat] = useState<ImportFormat>('auto')
   const [content, setContent] = useState('')
   const [busy, setBusy] = useState(false)
@@ -92,9 +94,16 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current
-    if (dialog && !dialog.open) dialog.showModal()
+    previousFocus.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null
+    if (dialog && !dialog.open) {
+      dialog.showModal()
+      focusFirstFocusable(dialog)
+    }
     return () => {
       if (dialog?.open) dialog.close()
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
     }
   }, [])
 
@@ -171,6 +180,7 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
         event.preventDefault()
         if (!busy) close()
       }}
+      onKeyDown={(event) => trapTabKey(event, dialogRef.current)}
       onClick={(event) => {
         if (event.target === dialogRef.current && !busy) close()
       }}

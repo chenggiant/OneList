@@ -47,7 +47,7 @@ export type HighlightPart = {
   token?: string
 }
 
-export type SearchOptions = { showCompleted?: boolean }
+export type SearchOptions = { showCompleted?: boolean; keepPlacementId?: PlacementId }
 export type MatchedFields = { text: boolean; note: boolean }
 export type SearchResult = {
   query: Query
@@ -214,6 +214,29 @@ export function replaceTrailingToken(raw: string, replacement: string): string {
   return before + replacement + ' '
 }
 
+export function tokenAtCaret(raw: string, caret: number) {
+  const position = Math.max(0, Math.min(caret, raw.length))
+  const token = trailingToken(raw.slice(0, position))
+  if (!token) return null
+  let end = position
+  while (end < raw.length && /[\p{L}\p{N}\p{M}_-]/u.test(raw[end])) end++
+  return { ...token, end }
+}
+
+export function replaceTokenAtCaret(raw: string, caret: number, replacement: string) {
+  const token = tokenAtCaret(raw, caret)
+  if (!token) {
+    const value = raw.trim() ? raw.replace(/\s+$/, '') + ' ' + replacement + ' ' : replacement + ' '
+    return { value, caret: value.length }
+  }
+  const before = raw.slice(0, token.start)
+  const after = raw.slice(token.end)
+  const separator = after.length === 0 || !/^\s/.test(after)
+  const value = before + replacement + (separator ? ' ' : '') + after
+  const nextCaret = before.length + replacement.length + (separator ? 1 : 0)
+  return { value, caret: nextCaret }
+}
+
 export function trailingToken(textBeforeCaret: string): {
   kind: 'tag' | 'mention'
   symbol: '#' | '@'
@@ -325,6 +348,13 @@ export function searchRows(
   const index = workspaceIndex(workspace)
   const showCompleted = options.showCompleted ?? true
   const explicitCompletion = query.completion.length > 0 || query.excludedCompletion.length > 0
+  const keepId = options.keepPlacementId
+  const keepPath = new Set<PlacementId>()
+  let keepCurrent: PlacementId | null = keepId ?? null
+  while (keepCurrent && keepCurrent !== rootId && index.placements.has(keepCurrent) && !keepPath.has(keepCurrent)) {
+    keepPath.add(keepCurrent)
+    keepCurrent = index.placements.get(keepCurrent)!.parentPlacementId
+  }
   const order: Row[] = []
   const seen = new Set<PlacementId>()
   const stack: Row[] = []
@@ -339,7 +369,7 @@ export function searchRows(
     if (seen.has(row.placement.id)) continue
     seen.add(row.placement.id)
     const completed = Boolean(row.node.completedAt)
-    if (completed && !showCompleted && !explicitCompletion) continue
+    if (completed && !showCompleted && !explicitCompletion && !keepPath.has(row.placement.id)) continue
     order.push(row)
     const kids = index.childrenByParent.get(row.placement.id) ?? []
     for (let i = kids.length - 1; i >= 0; i--) {
@@ -360,14 +390,16 @@ export function searchRows(
     })
   }
   const included = new Set<PlacementId>()
-  for (const hitId of hits) {
-    let current: PlacementId | null = hitId
+  const includePath = (start: PlacementId) => {
+    let current: PlacementId | null = start
     while (current && current !== rootId && index.placements.has(current)) {
       if (included.has(current)) break
       included.add(current)
       current = index.placements.get(current)!.parentPlacementId
     }
   }
+  for (const hitId of hits) includePath(hitId)
+  if (keepId && index.placements.has(keepId)) includePath(keepId)
   return {
     query,
     rows: order.filter((row) => included.has(row.placement.id)),

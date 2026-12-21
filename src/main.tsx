@@ -18,6 +18,7 @@ import { Board } from './Board'
 import { beginPointerDrag, DragHandle, resolveDrop, type DragSelection } from './drag'
 import { SearchControls } from './SearchControls'
 import { Interchange } from './Interchange'
+import { ModalFrame } from './Modal'
 import './board.css'
 import './editor/editor.css'
 
@@ -56,6 +57,10 @@ function mergeNode(node: Node, pending: PendingMap): Node {
   return { ...node, text: entry.text?.doc ?? node.text, note: entry.note?.doc ?? node.note }
 }
 
+function mirrorMenuButton(placementId: PlacementId) {
+  return document.getElementById('item-' + placementId)?.querySelector<HTMLElement>('[data-testid="mirror-menu-button"]') ?? null
+}
+
 function MirrorPicker({
   source,
   locations,
@@ -67,24 +72,29 @@ function MirrorPicker({
   onChoose: (destinationId: PlacementId) => void
   onClose: () => void
 }) {
-  return <div className="modal-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
-    <div className="mirror-picker" role="dialog" aria-modal="true" aria-label="Choose mirror location" data-testid="mirror-picker">
-      <header>
-        <strong>Create mirror</strong>
-        <button type="button" aria-label="Close mirror location picker" onClick={onClose}>×</button>
-      </header>
-      <p className="picker-source">Choose where to show “{source.node.text.text || 'Untitled'}”.</p>
-      <div className="mirror-destinations">
-        {locations.map(location => <button
-          type="button"
-          key={location.id}
-          data-testid="mirror-destination"
-          data-placement-id={location.id}
-          onClick={() => onChoose(location.id)}
-        >{location.label}</button>)}
-      </div>
+  return <ModalFrame
+    role="dialog"
+    ariaLabel="Choose mirror location"
+    testId="mirror-picker"
+    className="mirror-picker"
+    onClose={onClose}
+    fallbackFocus={() => mirrorMenuButton(source.placement.id)}
+  >
+    <header>
+      <strong>Create mirror</strong>
+      <button type="button" aria-label="Close mirror location picker" onClick={onClose}>×</button>
+    </header>
+    <p className="picker-source">Choose where to show “{source.node.text.text || 'Untitled'}”.</p>
+    <div className="mirror-destinations">
+      {locations.map(location => <button
+        type="button"
+        key={location.id}
+        data-testid="mirror-destination"
+        data-placement-id={location.id}
+        onClick={() => onChoose(location.id)}
+      >{location.label}</button>)}
     </div>
-  </div>
+  </ModalFrame>
 }
 
 function ConfirmDelete({
@@ -96,16 +106,39 @@ function ConfirmDelete({
   onCancel: () => void
   onConfirm: () => void
 }) {
-  return <div className="modal-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) onCancel() }}>
-    <div className="confirm-dialog" role="alertdialog" aria-modal="true" aria-label="Delete all mirrors" data-testid="delete-mirrors-dialog">
-      <header><strong>Delete every location?</strong></header>
-      <p>This removes “{row.node.text.text || 'Untitled'}” everywhere, including its descendants.</p>
-      <footer>
-        <button type="button" onClick={onCancel}>Cancel</button>
-        <button type="button" className="danger" onClick={onConfirm}>Delete all mirrors</button>
-      </footer>
-    </div>
-  </div>
+  return <ModalFrame
+    role="alertdialog"
+    ariaLabel="Delete all mirrors"
+    testId="delete-mirrors-dialog"
+    className="confirm-dialog"
+    onClose={onCancel}
+    fallbackFocus={() => mirrorMenuButton(row.placement.id)}
+  >
+    <header><strong>Delete every location?</strong></header>
+    <p>This removes “{row.node.text.text || 'Untitled'}” everywhere, including its descendants.</p>
+    <footer>
+      <button type="button" onClick={onCancel}>Cancel</button>
+      <button type="button" className="danger" onClick={onConfirm}>Delete all mirrors</button>
+    </footer>
+  </ModalFrame>
+}
+
+function fallbackRowAfter(targetId: PlacementId, previousRows: Row[], nextRows: Row[]): Row | undefined {
+  const nextById = new Map(nextRows.map(row => [row.placement.id, row]))
+  const oldIndex = previousRows.findIndex(row => row.placement.id === targetId)
+  if (oldIndex >= 0) {
+    for (let index = oldIndex + 1; index < previousRows.length; index++) {
+      const candidate = previousRows[index]
+      const next = nextById.get(candidate.placement.id)
+      if (next) return next
+    }
+    for (let index = oldIndex - 1; index >= 0; index--) {
+      const candidate = previousRows[index]
+      const next = nextById.get(candidate.placement.id)
+      if (next) return next
+    }
+  }
+  return nextRows[0]
 }
 
 function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
@@ -119,6 +152,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
   const [query, setQuery] = useState('')
+  const [editingPlacementId, setEditingPlacementId] = useState<PlacementId | null>(null)
   const [showCompleted, setShowCompleted] = useState<boolean>(() => loadShowCompleted())
   const [picker, setPicker] = useState<PickerState | null>(null)
   const [editorSuggestions, setEditorSuggestions] = useState<EditorSuggestion | null>(null)
@@ -149,8 +183,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const parsedQuery = useMemo(() => parseQuery(query), [query])
   const baseRows = useMemo(() => visible(effectiveWorkspace, root, { showCompleted }), [effectiveWorkspace, root, showCompleted])
   const filtered = useMemo(
-    () => query.trim() ? searchRows(effectiveWorkspace, root, query, { showCompleted }) : null,
-    [effectiveWorkspace, root, query, showCompleted],
+    () => query.trim()
+      ? searchRows(effectiveWorkspace, root, query, {
+          showCompleted,
+          keepPlacementId: editingPlacementId ?? undefined,
+        })
+      : null,
+    [effectiveWorkspace, root, query, showCompleted, editingPlacementId],
   )
   const displayRows = filtered ? filtered.rows : baseRows
   const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board' && !query.trim())
@@ -297,16 +336,31 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     })
   }
 
+  const lastRowsRef = useRef<Row[]>(displayRows)
   useLayoutEffect(() => {
-    if (!pendingFocus) return
+    const previousRows = lastRowsRef.current
+    lastRowsRef.current = displayRows
+    const nextIds = new Set(displayRows.map(row => row.placement.id))
+    if (!pendingFocus) {
+      const active = document.activeElement
+      if (editingPlacementId
+        && !nextIds.has(editingPlacementId)
+        && (!active || active === document.body)) {
+        const fallback = fallbackRowAfter(editingPlacementId, previousRows, displayRows)
+        if (fallback) restoreCaret(fallback.placement.id)
+      }
+      return
+    }
     const focus = pendingFocus
     setPendingFocus(null)
     if (focus.target === 'note' && noteFor(focus.placementId)) {
       restoreNoteCaret(focus.placementId, focus.start, focus.end)
       return
     }
-    restoreCaret(focus.placementId, focus.start, focus.end)
-  }, [workspace, pending, pendingFocus, openNotes, rootId])
+    if (restoreCaret(focus.placementId, focus.start, focus.end)) return
+    const fallback = fallbackRowAfter(focus.placementId, previousRows, displayRows)
+    if (fallback) restoreCaret(fallback.placement.id, focus.start, focus.end)
+  }, [workspace, pending, pendingFocus, openNotes, rootId, query, showCompleted, displayRows, editingPlacementId])
 
   useEffect(() => {
     const sync = () => {
@@ -338,13 +392,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return
-      if (event.target instanceof HTMLInputElement && event.target.type === 'search') return
       const key = event.key.toLowerCase()
       if (key !== 'z' && key !== 'y') return
+      const activeElement = document.activeElement instanceof Element ? document.activeElement : null
+      const editable = activeElement?.closest('input, textarea, select, [contenteditable="true"]') ?? null
+      const onNodeContent = Boolean(activeElement?.closest('[data-testid="node-content"]'))
+      const onNodeNote = activeElement instanceof HTMLTextAreaElement && activeElement.dataset.testid === 'node-note'
+      if (editable && !onNodeContent && !onNodeNote) return
       event.preventDefault()
       const redo = key === 'y' || event.shiftKey
-      const active = document.activeElement
-      const target = active instanceof HTMLTextAreaElement && active.dataset.testid === 'node-note' ? 'note' : 'content'
+      const target = onNodeNote ? 'note' : 'content'
       typing.current.boundary()
       setPicker(null)
       setEditorSuggestions(null)
@@ -360,6 +417,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const next = '#/' + id
     if (location.hash !== next) location.hash = next
     setRootId(id)
+    setEditingPlacementId(null)
     setPicker(null)
     setEditorSuggestions(null)
     setMirrorMenuFor(null)
@@ -370,12 +428,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setPicker(null)
     setEditorSuggestions(null)
     setMirrorMenuFor(null)
+    setEditingPlacementId(null)
     const latest = current.current
-    const visibleMatch = visible(latest, root).find(row => row.placement.nodeId === nodeId)
     const target = effectiveNodeById(nodeId)
     const offset = target?.text.text.length ?? 0
+    if (query.trim()) setQuery('')
+    if (target?.completedAt && !showCompleted) {
+      setShowCompleted(true)
+      saveShowCompleted(true)
+    }
+    const visibleMatch = visible(latest, root).find(row => row.placement.nodeId === nodeId)
     if (visibleMatch) {
-      restoreCaret(visibleMatch.placement.id, offset)
+      setPendingFocus({ placementId: visibleMatch.placement.id, start: offset, end: offset, target: 'content' })
       return
     }
     const placement = latest.placements.find(candidate => candidate.nodeId === nodeId && candidate.kind !== 'root')
@@ -401,6 +465,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setConfirmDelete(null)
     setOpenNotes(new Set())
     setQuery('')
+    setEditingPlacementId(null)
     setRootId(imported.rootPlacementId)
     setError('')
     history.replaceState(null, '', '#/' + imported.rootPlacementId)
@@ -713,7 +778,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const caret = previous
       ? { placementId: previous.placement.id, start: previous.node.text.text.length, end: previous.node.text.text.length }
       : { placementId: null, start: 0, end: 0 }
-    commit({ op: 'deletePlacement', placementId: row.placement.id, mode: 'location' }, caret)
+    commit({
+      op: 'deletePlacement',
+      placementId: row.placement.id,
+      mode: 'location',
+      beforeCursor: { placementId: row.placement.id, start: 0, end: 0 },
+    }, caret)
   }
 
   function confirmDeleteAll(row: Row) {
@@ -723,11 +793,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function deleteAllMirrors(row: Row) {
     setConfirmDelete(null)
-    commit({ op: 'deletePlacement', placementId: row.placement.id, mode: 'allMirrors' }, {
-      placementId: null,
-      start: 0,
-      end: 0,
-    })
+    const forbidden = nodeDescendants(row.node.id)
+    const index = displayRows.findIndex(item => item.placement.id === row.placement.id)
+    const next = displayRows.slice(index + 1).find(candidate => !forbidden.has(candidate.node.id))
+      ?? displayRows.slice(0, Math.max(0, index)).reverse().find(candidate => !forbidden.has(candidate.node.id))
+    const caret = next
+      ? { placementId: next.placement.id, start: next.node.text.text.length, end: next.node.text.text.length }
+      : { placementId: null, start: 0, end: 0 }
+    commit({
+      op: 'deletePlacement',
+      placementId: row.placement.id,
+      mode: 'allMirrors',
+      beforeCursor: { placementId: row.placement.id, start: 0, end: 0 },
+    }, caret)
   }
 
   function createMirrorAt(row: Row, destinationId: PlacementId) {
@@ -846,17 +924,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const before = parentId === placement.id ? undefined : siblings[index]?.rank
       const after = parentId === placement.id ? siblings[0]?.rank : siblings[index + 1]?.rank
       const rank = rankBetween(before, after)
-      const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
-      const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
-      const optimistic = structuredClone(latest)
-      const optimisticNode = optimistic.nodes.find(candidate => candidate.id === node.id)
-      if (optimisticNode) optimisticNode.text = applyTextEdit(node.text, text.slice(0, offset))
-      optimistic.nodes.push({ id: newNodeId, text: { text: text.slice(offset), marks: [] }, note: { text: '', marks: [] }, completedAt: null, layoutMode: 'list' })
-      optimistic.placements.push({ id: newPlacementId, parentPlacementId: parentId, nodeId: newNodeId, childEdgeId: null, kind: 'mirror', rank, collapsed: false })
-      current.current = optimistic
-      setWorkspace(optimistic)
-      setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
-      commit({ op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId })
+      commit(
+        { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank },
+        { placementId: placement.id, start: offset, end: offset },
+      )
       return
     }
     if (event.key === 'Tab') {
@@ -891,7 +962,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (previous && !node.text.text && !hasChildren) {
         const previousNode = effectiveNodeById(previous.node.id) ?? previous.node
         commit(
-          { op: 'deletePlacement', placementId: placement.id, mode: 'location' },
+          {
+            op: 'deletePlacement',
+            placementId: placement.id,
+            mode: 'location',
+            beforeCursor: { placementId: placement.id, start: 0, end: 0 },
+          },
           { placementId: previous.placement.id, start: previousNode.text.text.length, end: previousNode.text.text.length },
         )
       }
@@ -943,7 +1019,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onTextKeyDown={rowCommand}
       onLinkQuery={handleLinkQuery}
       onSuggest={updateEditorSuggestions}
-      onTextBlur={placementId => setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)}
+      onTextBlur={placementId => {
+        setEditorSuggestions(previous => previous?.placementId === placementId ? null : previous)
+        setPicker(previous => previous?.placementId === placementId ? null : previous)
+      }}
+      onRowFocus={placementId => setEditingPlacementId(placementId)}
+      onRowBlur={placementId => setEditingPlacementId(previous => previous === placementId ? null : previous)}
       onFilterToken={addFilterToken}
       onNoteChange={handleNoteInput}
       onNoteExit={(placementId, node) => closeNote(placementId, node)}
@@ -973,6 +1054,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           value={query}
           onChange={value => {
             setQuery(value)
+            setEditingPlacementId(null)
             setEditorSuggestions(null)
             setPicker(null)
             setMirrorMenuFor(null)
