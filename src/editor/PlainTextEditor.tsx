@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type KeyboardEvent } from 'react'
 import { restoreCaret, selectionOffset, selectionRect } from '../caret'
+import { dateQuery, type InlineDateMatch } from '../dates'
 
 export type LinkQueryState = {
   placementId: string
@@ -12,6 +13,11 @@ export type LinkQueryState = {
 
 export type MirrorQueryState = LinkQueryState
 export type SlashQueryState = LinkQueryState
+export type DateQueryState = InlineDateMatch & {
+  placementId: string
+  nodeId: string
+  rect: { left: number; top: number; bottom: number; right: number; width: number; height: number }
+}
 export type PastedLine = { text: string; indent: number }
 
 export function parsePastedLines(raw: string): PastedLine[] {
@@ -42,11 +48,13 @@ type Props = {
   nodeId: string
   text: string
   isCodeBlock?: boolean
+  existingDateRanges?: ReadonlyArray<{ start: number; end: number }>
   onInput: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>, composing: boolean, currentText: string) => void
   onLinkQuery: (state: LinkQueryState | null) => void
   onMirrorQuery?: (state: MirrorQueryState | null) => void
   onSlashQuery?: (state: SlashQueryState | null) => void
+  onDateQuery?: (state: DateQueryState | null) => void
   onPasteFiles?: (files: File[]) => void
   onPasteLines?: (lines: PastedLine[]) => void
   onSuggest?: (text: string, caret: number) => void
@@ -133,11 +141,13 @@ export function PlainTextEditor({
   nodeId,
   text,
   isCodeBlock = false,
+  existingDateRanges,
   onInput,
   onKeyDown,
   onLinkQuery,
   onMirrorQuery,
   onSlashQuery,
+  onDateQuery,
   onPasteFiles,
   onPasteLines,
   onSuggest,
@@ -175,17 +185,39 @@ export function PlainTextEditor({
     })
   }
 
+  function publishDateTrigger(value: string, caret: number) {
+    if (!onDateQuery) return
+    const parsed = dateQuery(value, caret, existingDateRanges)
+    if (!parsed) {
+      onDateQuery(null)
+      return
+    }
+    const rect = selectionRect()
+    if (!rect) {
+      onDateQuery(null)
+      return
+    }
+    onDateQuery({
+      placementId,
+      nodeId,
+      ...parsed,
+      rect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right, width: rect.width, height: rect.height },
+    })
+  }
+
   function publishTextState(value: string, caret: number) {
     if (isCodeBlock) {
       onLinkQuery(null)
       onMirrorQuery?.(null)
       onSlashQuery?.(null)
+      onDateQuery?.(null)
       onSuggest?.('', 0)
       return
     }
     publishTrigger(linkQuery(value, caret), onLinkQuery)
     publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
     publishTrigger(slashQuery(value, caret), onSlashQuery)
+    publishDateTrigger(value, caret)
     onSuggest?.(value, caret)
   }
 
@@ -212,6 +244,7 @@ export function PlainTextEditor({
           publishTrigger(linkQuery(value, caret), onLinkQuery)
           publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
           publishTrigger(slashQuery(value, caret), onSlashQuery)
+          publishDateTrigger(value, caret)
         }
         onSuggest?.(value, caret)
       }}
@@ -254,6 +287,7 @@ export function PlainTextEditor({
         onLinkQuery(null)
         onMirrorQuery?.(null)
         onSlashQuery?.(null)
+        onDateQuery?.(null)
         onSuggest?.('', 0)
       }}
       onCompositionEnd={event => {

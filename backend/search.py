@@ -6,7 +6,19 @@ import json
 import re
 import sqlite3
 import unicodedata
+from datetime import date
 from typing import Any
+
+from backend.dates import (
+    date_range_has_month,
+    date_range_has_weekday,
+    date_ranges_overlap,
+    parse_month_name,
+    parse_numeric_date,
+    parse_single_date_expression,
+    parse_weekday_name,
+    parse_year_token,
+)
 
 IGNORED_PATTERN = re.compile(
     r"(?:https?://|www\.)[^\s<>()]+|`[^`\n]*`|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}",
@@ -122,6 +134,8 @@ def _empty_clause() -> dict[str, Any]:
         "excludedCompletion": [],
         "properties": [],
         "excludedProperties": [],
+        "dateFilters": [],
+        "excludedDateFilters": [],
         "excluded": [],
         "excludedTags": [],
         "excludedMentions": [],
@@ -141,6 +155,8 @@ def _clause_has_terms(clause: dict[str, Any]) -> bool:
             "excludedCompletion",
             "properties",
             "excludedProperties",
+            "dateFilters",
+            "excludedDateFilters",
             "excluded",
             "excludedTags",
             "excludedMentions",
@@ -155,6 +171,8 @@ def _property_for(lower: str) -> str | None:
         return "hasFile"
     if lower == "has:image":
         return "hasImage"
+    if lower == "has:date":
+        return "hasDate"
     if lower in {"is:mirror", "is:mirrored"}:
         return "isMirror"
     if lower in {"is:backlinks", "is:backlink"}:
@@ -166,7 +184,113 @@ def _property_for(lower: str) -> str | None:
     return None
 
 
-def parse_query(raw: str) -> dict[str, Any]:
+def _parse_prefixed_date_filter(lower: str, today: date) -> dict[str, Any] | None:
+    if lower.startswith("date:") and len(lower) > 5:
+        parsed = parse_single_date_expression(lower[5:], today)
+        if parsed:
+            return {"op": "range", "start": parsed[0], "end": parsed[1]}
+        return None
+    if lower.startswith("date-before:") and len(lower) > 12:
+        parsed = parse_single_date_expression(lower[12:], today)
+        if parsed:
+            return {"op": "before", "date": parsed[0]}
+        return None
+    if lower.startswith("date-after:") and len(lower) > 11:
+        parsed = parse_single_date_expression(lower[11:], today)
+        if parsed:
+            return {"op": "after", "date": parsed[1]}
+        return None
+    if lower.startswith("day-of-week:") and len(lower) > 12:
+        weekday = parse_weekday_name(lower[12:])
+        if weekday is not None:
+            return {"op": "weekday", "weekday": weekday}
+        return None
+    return None
+
+
+SINGLE_NATURAL_DATES = {"today", "tomorrow", "yesterday"}
+
+
+def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today: date) -> tuple[dict[str, Any], int, bool] | None:
+    first = raw_tokens[index]
+    if first["raw"].startswith('"'):
+        return None
+    negated = first["value"].startswith("-") and len(first["value"]) > 1
+    first_word = first["value"][1:] if negated else first["value"]
+
+    def is_unquoted(idx: int) -> bool:
+        return idx < len(raw_tokens) and not raw_tokens[idx]["raw"].startswith('"')
+
+    # Bare date range `<left> - <right>` (1- or 2-token endpoints, unnegated)
+    if not negated:
+        for left_len in (2, 1):
+            dash_idx = index + left_len
+            if dash_idx >= len(raw_tokens) or raw_tokens[dash_idx]["raw"] != "-":
+                continue
+            if left_len == 2 and not is_unquoted(index + 1):
+                continue
+            left_text = " ".join(t["value"] for t in raw_tokens[index:dash_idx])
+            left_date = parse_single_date_expression(left_text, today)
+            if not left_date:
+                continue
+            for right_len in (2, 1):
+                right_end = dash_idx + 1 + right_len
+                if right_end > len(raw_tokens):
+                    continue
+                if any(not is_unquoted(k) for k in range(dash_idx + 1, right_end)):
+                    continue
+                right_text = " ".join(t["value"] for t in raw_tokens[dash_idx + 1 : right_end])
+                right_date = parse_single_date_expression(right_text, today)
+                if not right_date:
+                    continue
+                start_iso = min(left_date[0], right_date[0])
+                end_iso = max(left_date[1], right_date[1])
+                return {"op": "range", "start": start_iso, "end": end_iso}, left_len + 1 + right_len, False
+
+    # 3-token phrases
+    if is_unquoted(index + 1) and is_unquoted(index + 2):
+        phrase3 = f"{first_word} {raw_tokens[index + 1]['value']} {raw_tokens[index + 2]['value']}"
+        parsed3 = parse_single_date_expression(phrase3, today)
+        if parsed3:
+            return {"op": "range", "start": parsed3[0], "end": parsed3[1]}, 3, negated
+
+    # 2-token phrases
+    if is_unquoted(index + 1):
+        phrase2 = f"{first_word} {raw_tokens[index + 1]['value']}"
+        parsed2 = parse_single_date_expression(phrase2, today)
+        if parsed2:
+            return {"op": "range", "start": parsed2[0], "end": parsed2[1]}, 2, negated
+
+    lower = first_word.lower()
+    if lower in SINGLE_NATURAL_DATES:
+        parsed = parse_single_date_expression(lower, today)
+        assert parsed is not None
+        return {"op": "range", "start": parsed[0], "end": parsed[1]}, 1, negated
+    month = parse_month_name(first_word)
+    if month is not None:
+        return {"op": "month", "month": month}, 1, negated
+    weekday = parse_weekday_name(first_word)
+    if weekday is not None:
+        parsed = parse_single_date_expression(lower, today)
+        assert parsed is not None
+        return {"op": "range", "start": parsed[0], "end": parsed[1]}, 1, negated
+    numeric = parse_numeric_date(first_word, today)
+    if numeric:
+        return {"op": "range", "start": numeric, "end": numeric}, 1, negated
+    if not negated:
+        year = parse_year_token(first_word)
+        if year is not None:
+            return {
+                "op": "range",
+                "start": f"{year:04d}-01-01",
+                "end": f"{year:04d}-12-31",
+                "allowTextFallback": str(year),
+            }, 1, False
+    return None
+
+
+def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
+    today = today or date.today()
     query: dict[str, Any] = {
         "raw": raw,
         **_empty_clause(),
@@ -188,10 +312,14 @@ def parse_query(raw: str) -> dict[str, Any]:
         query["branches"].append(current)
         current = _empty_clause()
 
-    for index, token in enumerate(raw_tokens):
+    index = 0
+    while index < len(raw_tokens):
+        token = raw_tokens[index]
         value = token["value"]
         if not value:
+            index += 1
             continue
+        is_quoted = token["raw"].startswith('"')
         is_unquoted_or = token["raw"] == "OR" and value == "OR"
         is_unquoted_nested = token["raw"] == ">" and value == ">"
         has_next_term = any(
@@ -203,16 +331,22 @@ def parse_query(raw: str) -> dict[str, Any]:
         if is_unquoted_or and _clause_has_terms(current) and has_next_term:
             flush_branch()
             query["tokens"].append({**token, "kind": "or", "value": "OR"})
+            index += 1
             continue
         if is_unquoted_nested and _clause_has_terms(current) and has_next_term:
             pending_ancestors.append(current)
             current = _empty_clause()
             query["tokens"].append({**token, "kind": "nested", "value": ">"})
+            index += 1
             continue
+
         lower = value.lower()
         kind = "text"
         prop = _property_for(lower)
         neg_prop = _property_for(lower[1:]) if lower.startswith("-") else None
+        prefixed_date = None if is_quoted else _parse_prefixed_date_filter(lower, today)
+        neg_prefixed_date = _parse_prefixed_date_filter(lower[1:], today) if (not is_quoted and lower.startswith("-")) else None
+
         if lower in {"is:completed", "is:complete"}:
             kind = "completed"
             if "completed" not in current["completion"]:
@@ -249,12 +383,42 @@ def parse_query(raw: str) -> dict[str, Any]:
                 current["excludedProperties"].append(neg_prop)
             if neg_prop not in query["excludedProperties"]:
                 query["excludedProperties"].append(neg_prop)
+        elif prefixed_date:
+            kind = "date"
+            current["dateFilters"].append(prefixed_date)
+            query["dateFilters"].append(prefixed_date)
+        elif neg_prefixed_date:
+            kind = "excludedDate"
+            current["excludedDateFilters"].append(neg_prefixed_date)
+            query["excludedDateFilters"].append(neg_prefixed_date)
         elif lower.startswith("in:note:") and len(lower) > len("in:note:"):
             kind = "inNote"
             value = value[len("in:note:") :]
             current["noteText"].append(value.lower())
             query["noteText"].append(value.lower())
             query["text"].append(value.lower())
+        elif not is_quoted and _match_bare_date_phrase(raw_tokens, index, today):
+            bare_filter, consumed, negated = _match_bare_date_phrase(raw_tokens, index, today)  # type: ignore[misc]
+            end_token = raw_tokens[index + consumed - 1]
+            span_raw = raw[token["start"] : end_token["end"]]
+            if negated:
+                if "hasDate" not in current["properties"]:
+                    current["properties"].append("hasDate")
+                if "hasDate" not in query["properties"]:
+                    query["properties"].append("hasDate")
+                current["excludedDateFilters"].append(bare_filter)
+                query["excludedDateFilters"].append(bare_filter)
+                query["tokens"].append(
+                    {"raw": span_raw, "value": span_raw, "kind": "excludedDate", "start": token["start"], "end": end_token["end"]}
+                )
+            else:
+                current["dateFilters"].append(bare_filter)
+                query["dateFilters"].append(bare_filter)
+                query["tokens"].append(
+                    {"raw": span_raw, "value": span_raw, "kind": "date", "start": token["start"], "end": end_token["end"]}
+                )
+            index += consumed
+            continue
         elif value.startswith("-") and len(value) > 1:
             body = value[1:]
             if body.startswith("#") and len(body) > 1:
@@ -286,6 +450,7 @@ def parse_query(raw: str) -> dict[str, Any]:
             current["text"].append(lower)
             query["text"].append(lower)
         query["tokens"].append({**token, "kind": kind, "value": value})
+        index += 1
     flush_branch()
     return query
 
@@ -297,6 +462,11 @@ def _node_doc(node: dict[str, Any]) -> dict[str, Any]:
     note_tokens = extract_tokens(note)
     text_lower = text.lower()
     note_lower = note.lower()
+    dates = [
+        {"date": m["date"], "endDate": m.get("endDate")}
+        for m in [*(node["text"].get("marks") or []), *(node["note"].get("marks") or [])]
+        if isinstance(m, dict) and m.get("kind") == "date" and isinstance(m.get("date"), str)
+    ]
     return {
         "text": text,
         "note": note,
@@ -307,6 +477,7 @@ def _node_doc(node: dict[str, Any]) -> dict[str, Any]:
         "noteTokens": note_tokens,
         "tags": text_tokens["tags"] | note_tokens["tags"],
         "mentions": text_tokens["mentions"] | note_tokens["mentions"],
+        "dates": dates,
     }
 
 
@@ -325,13 +496,15 @@ def _matches_completion(node: dict[str, Any], clause: dict[str, Any]) -> bool:
     return True
 
 
-def _has_property(node: dict[str, Any], prop: str, ctx: dict[str, Any]) -> bool:
+def _has_property(node: dict[str, Any], doc: dict[str, Any], prop: str, ctx: dict[str, Any]) -> bool:
     if prop == "hasNote":
         return bool(node["note"].get("text", "").strip())
     if prop == "hasFile":
         return node["id"] in ctx["attachmentNodeIds"]
     if prop == "hasImage":
         return node["id"] in ctx["imageNodeIds"]
+    if prop == "hasDate":
+        return bool(doc["dates"])
     if prop == "isMirror":
         return ctx["occurrenceCounts"].get(node["id"], 0) > 1
     if prop == "isBacklinks":
@@ -343,12 +516,34 @@ def _has_property(node: dict[str, Any], prop: str, ctx: dict[str, Any]) -> bool:
     return False
 
 
+def _matches_date_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
+    op = flt["op"]
+    if op == "range":
+        if any(date_ranges_overlap(d["date"], d.get("endDate"), flt["start"], flt["end"]) for d in doc["dates"]):
+            return True
+        fallback = flt.get("allowTextFallback")
+        return bool(fallback and fallback in doc["combinedLower"])
+    if op == "month":
+        return any(date_range_has_month(d["date"], d.get("endDate"), flt["month"]) for d in doc["dates"])
+    if op == "before":
+        return any(d["date"] < flt["date"] for d in doc["dates"])
+    if op == "after":
+        return any((d.get("endDate") or d["date"]) > flt["date"] for d in doc["dates"])
+    if op == "weekday":
+        return any(date_range_has_weekday(d["date"], d.get("endDate"), flt["weekday"]) for d in doc["dates"])
+    return False
+
+
 def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str, Any], ctx: dict[str, Any]) -> bool:
     if not _matches_completion(node, clause):
         return False
-    if any(not _has_property(node, prop, ctx) for prop in clause["properties"]):
+    if any(not _has_property(node, doc, prop, ctx) for prop in clause["properties"]):
         return False
-    if any(_has_property(node, prop, ctx) for prop in clause["excludedProperties"]):
+    if any(_has_property(node, doc, prop, ctx) for prop in clause["excludedProperties"]):
+        return False
+    if any(not _matches_date_filter(doc, flt) for flt in clause["dateFilters"]):
+        return False
+    if any(_matches_date_filter(doc, flt) for flt in clause["excludedDateFilters"]):
         return False
     if any(tag not in doc["tags"] for tag in clause["tags"]):
         return False
@@ -429,10 +624,15 @@ def _empty_result(root: str, query: dict[str, Any], show_completed: bool) -> dic
     }
 
 
-def search_workspace(db: sqlite3.Connection, raw_query: str, show_completed: bool = True) -> dict[str, Any]:
+def search_workspace(
+    db: sqlite3.Connection,
+    raw_query: str,
+    show_completed: bool = True,
+    today: date | None = None,
+) -> dict[str, Any]:
     """Project matching placements and their complete ancestor paths."""
 
-    query = parse_query(raw_query)
+    query = parse_query(raw_query, today=today)
     root_row = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
     root = root_row["root_placement_id"] if root_row else "home"
     if not raw_query.strip() or not query["tokens"]:

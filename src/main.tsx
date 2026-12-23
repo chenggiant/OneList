@@ -22,6 +22,7 @@ import {
   type CommandResult,
   type Cursor,
   type LayoutMode,
+  type Mark,
   type Node,
   type NodeId,
   type Placement,
@@ -39,9 +40,11 @@ import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolb
 import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
-import { applyLink, applyTextEdit, diffText, insertReference, reconcileReferences, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { formatIsoDate } from './dates'
+import { applyLink, applyTextEdit, diffText, insertDateMark, insertReference, reconcileReferences, removeDateMark, replaceDateMark, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { TypingGroupTracker } from './editor/typing'
-import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
+import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
+import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
 import { Board, type BoardRowView } from './Board'
 import { beginPointerDrag, resolveDrop, type DragSelection } from './drag'
 import { deriveWorkspace } from './derived'
@@ -117,6 +120,24 @@ type SlashTriggerState = Omit<SlashQueryState, 'placementId' | 'nodeId'> & {
   nodeId: NodeId
   active: number
 }
+type DatePickerState =
+  | {
+      mode: 'insert'
+      placementId: PlacementId
+      nodeId: NodeId
+      tokenStart: number
+      tokenEnd: number
+      initialDate: string
+      initialEndDate?: string
+      rect: { left: number; bottom: number }
+    }
+  | {
+      mode: 'edit'
+      placementId: PlacementId
+      nodeId: NodeId
+      mark: Extract<Mark, { kind: 'date' }>
+      rect: { left: number; bottom: number }
+    }
 type EditorSuggestion = {
   placementId: PlacementId
   start: number
@@ -181,6 +202,7 @@ type RowHandlers = {
   onLinkQuery: (state: LinkQueryState | null) => void
   onMirrorQuery: (state: MirrorQueryState | null) => void
   onSlashQuery: (state: SlashQueryState | null) => void
+  onDateQuery: (state: DateQueryState | null) => void
   onSuggest: (placementId: PlacementId, text: string, caret: number) => void
   onTextBlur: (placementId: PlacementId) => void
   onRowFocus: (placementId: PlacementId) => void
@@ -188,6 +210,9 @@ type RowHandlers = {
   onFilterToken: (token: string) => void
   onToggleTag: (token: string) => void
   onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
+  onEditDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onSearchDate: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onRemoveDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) => void
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
@@ -225,6 +250,7 @@ type AppActions = {
   linkQuery: RowHandlers['onLinkQuery']
   mirrorQuery: RowHandlers['onMirrorQuery']
   slashQuery: RowHandlers['onSlashQuery']
+  dateQuery: RowHandlers['onDateQuery']
   suggest: RowHandlers['onSuggest']
   textBlur: (placementId: PlacementId) => void
   rowFocus: (placementId: PlacementId) => void
@@ -232,6 +258,9 @@ type AppActions = {
   filterToken: (token: string) => void
   toggleTag: (token: string) => void
   openTagColor: (tag: string, rect: { left: number; bottom: number }) => void
+  editDate: RowHandlers['onEditDate']
+  searchDate: RowHandlers['onSearchDate']
+  removeDate: RowHandlers['onRemoveDate']
   noteChange: RowHandlers['onNoteChange']
   noteExit: (placementId: PlacementId, node: Node) => void
   noteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
@@ -444,6 +473,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [selectedIds, setSelectedIds] = useState<Set<PlacementId>>(new Set())
   const [mirrorTrigger, setMirrorTrigger] = useState<MirrorTriggerState | null>(null)
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null)
+  const [dateSuggest, setDateSuggest] = useState<DateQueryState | null>(null)
+  const [datePicker, setDatePicker] = useState<DatePickerState | null>(null)
   const selectionAnchorRef = useRef<PlacementId | null>(null)
   const selectedIdsRef = useRef<Set<PlacementId>>(selectedIds)
   selectedIdsRef.current = selectedIds
@@ -484,6 +515,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onLinkQuery: state => actionsRef.current!.linkQuery(state),
     onMirrorQuery: state => actionsRef.current!.mirrorQuery(state),
     onSlashQuery: state => actionsRef.current!.slashQuery(state),
+    onDateQuery: state => actionsRef.current!.dateQuery(state),
     onSuggest: (placementId, text, caret) => actionsRef.current!.suggest(placementId, text, caret),
     onTextBlur: placementId => actionsRef.current!.textBlur(placementId),
     onRowFocus: placementId => actionsRef.current!.rowFocus(placementId),
@@ -491,6 +523,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onFilterToken: token => actionsRef.current!.filterToken(token),
     onToggleTag: token => actionsRef.current!.toggleTag(token),
     onOpenTagColor: (tag, rect) => actionsRef.current!.openTagColor(tag, rect),
+    onEditDate: (placementId, nodeId, mark, rect) => actionsRef.current!.editDate(placementId, nodeId, mark, rect),
+    onSearchDate: mark => actionsRef.current!.searchDate(mark),
+    onRemoveDate: (placementId, nodeId, mark) => actionsRef.current!.removeDate(placementId, nodeId, mark),
     onNoteChange: (placementId, node, value, after) => actionsRef.current!.noteChange(placementId, node, value, after),
     onNoteExit: (placementId, node) => actionsRef.current!.noteExit(placementId, node),
     onNoteNavigate: (placementId, node, direction, column) => actionsRef.current!.noteNavigate(placementId, node, direction, column),
@@ -1008,8 +1043,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   useEffect(() => {
     let active = true
-    loadAllBacklinks().then(items => { if (active) setAllBacklinks(items) }).catch(() => {})
-    return () => { active = false }
+    const timer = setTimeout(() => {
+      loadAllBacklinks().then(items => { if (active) setAllBacklinks(items) }).catch(() => {})
+    }, 80)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
   }, [workspace])
 
   useEffect(() => {
@@ -1031,6 +1071,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setPicker(null)
       setMirrorTrigger(null)
       setSlashTrigger(null)
+      setDateSuggest(null)
+      setDatePicker(null)
       setEditorSuggestions(null)
       setMirrorMenuFor(null)
       setSelectedIds(new Set())
@@ -1175,6 +1217,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setPicker(null)
       setMirrorTrigger(null)
       setSlashTrigger(null)
+      setDateSuggest(null)
+      setDatePicker(null)
       setEditorSuggestions(null)
       setMirrorMenuFor(null)
       enqueue(() => historyCommand(redo ? 'redo' : 'undo'), { upTo: localVersion.current, restore: true, target })
@@ -1362,6 +1406,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     setPicker(null)
     setMirrorTrigger(null)
+    setDateSuggest(null)
     setEditorSuggestions(previous => previous?.placementId === state.placementId ? null : previous)
     setSlashTrigger(previous => ({
       ...state,
@@ -1371,6 +1416,127 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         ? previous.active
         : 0,
     }))
+  }
+
+  function handleDateQuery(state: DateQueryState | null) {
+    if (!state) {
+      setDateSuggest(null)
+      return
+    }
+    if (state.trigger === 'picker') {
+      setDateSuggest(null)
+      setPicker(null)
+      setMirrorTrigger(null)
+      setSlashTrigger(null)
+      setEditorSuggestions(previous => previous?.placementId === state.placementId ? null : previous)
+      setDatePicker({
+        mode: 'insert',
+        placementId: state.placementId as PlacementId,
+        nodeId: state.nodeId as NodeId,
+        tokenStart: state.tokenStart,
+        tokenEnd: state.tokenEnd,
+        initialDate: state.date,
+        rect: { left: state.rect.left, bottom: state.rect.bottom },
+      })
+      return
+    }
+    setDateSuggest(state)
+  }
+
+  function acceptDateSuggestion(target?: DateQueryState) {
+    const active = target ?? dateSuggest
+    if (!active) return
+    const placementId = active.placementId as PlacementId
+    const nodeId = active.nodeId as NodeId
+    const sourceNode = effectiveNodeById(nodeId)
+    if (!sourceNode) {
+      setDateSuggest(null)
+      return
+    }
+    const inserted = insertDateMark(sourceNode.text, active.tokenStart, active.tokenEnd, active.date, active.endDate)
+    const doc = reconcileReferences(inserted.doc, currentNodeList())
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    setDateSuggest(null)
+    setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId,
+        beforeCursor: { placementId, start: active.tokenStart, end: active.tokenEnd },
+      },
+      { placementId, start: inserted.caret, end: inserted.caret },
+      { restore: false },
+    )
+  }
+
+  function openDatePickerFromSuggestion() {
+    if (!dateSuggest) return
+    const active = dateSuggest
+    setDateSuggest(null)
+    setDatePicker({
+      mode: 'insert',
+      placementId: active.placementId as PlacementId,
+      nodeId: active.nodeId as NodeId,
+      tokenStart: active.tokenStart,
+      tokenEnd: active.tokenEnd,
+      initialDate: active.date,
+      initialEndDate: active.endDate,
+      rect: { left: active.rect.left, bottom: active.rect.bottom },
+    })
+  }
+
+  function confirmDatePicker(date: string, endDate?: string) {
+    if (!datePicker) return
+    const currentPicker = datePicker
+    const sourceNode = effectiveNodeById(currentPicker.nodeId)
+    setDatePicker(null)
+    if (!sourceNode) return
+    const result = currentPicker.mode === 'insert'
+      ? insertDateMark(sourceNode.text, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate)
+      : replaceDateMark(sourceNode.text, currentPicker.mark, date, endDate)
+    const doc = reconcileReferences(result.doc, currentNodeList())
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    setPendingFocus({ placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId: currentPicker.placementId,
+      },
+      { placementId: currentPicker.placementId, start: result.caret, end: result.caret },
+      { restore: false },
+    )
+  }
+
+  function removeDateTag(placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) {
+    const sourceNode = effectiveNodeById(nodeId)
+    setDatePicker(null)
+    if (!sourceNode) return
+    const removed = removeDateMark(sourceNode.text, mark)
+    const doc = reconcileReferences(removed.doc, currentNodeList())
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    setPendingFocus({ placementId, start: removed.caret, end: removed.caret, target: 'content' })
+    commit(
+      { op: 'editText', nodeId: sourceNode.id, text: doc, placementId },
+      { placementId, start: removed.caret, end: removed.caret },
+      { restore: false },
+    )
+  }
+
+  function searchDateTag(mark: Extract<Mark, { kind: 'date' }>) {
+    const q = mark.endDate && mark.endDate !== mark.date
+      ? `${mark.date} - ${mark.endDate}`
+      : `date:${mark.date}`
+    updateQuery(q)
+    setEditingPlacementId(null)
+    setDateSuggest(null)
+    setDatePicker(null)
   }
 
   function requestUploadForNode(nodeId: NodeId) {
@@ -1544,11 +1710,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const sourceNode = effectiveNodeById(trigger.nodeId)
     const sourceRow = displayRows.find(r => r.placement.id === trigger.placementId)
     setSlashTrigger(null)
+    let cleanedLength = sourceNode?.text.text.length ?? 0
     if (sourceNode) {
       const text = sourceNode.text.text
       const start = Math.max(0, Math.min(trigger.tokenStart, text.length))
       const end = Math.max(start, Math.min(trigger.tokenEnd, text.length))
       const cleaned = (text.slice(0, start) + text.slice(end)).replace(/\s+$/, '')
+      cleanedLength = cleaned.length
       const nextDoc = reconcileReferences(applyTextEdit(sourceNode.text, cleaned), currentNodeList())
       const version = ++localVersion.current
       setPendingField(sourceNode.id, 'text', nextDoc, version)
@@ -1575,6 +1743,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       )
     } else if (commandId === 'codeBlock' && sourceRow) {
       toggleCodeBlockRow(sourceRow)
+    } else if (commandId === 'date' && sourceNode) {
+      const insertAt = cleanedLength
+      setDatePicker({
+        mode: 'insert',
+        placementId: trigger.placementId,
+        nodeId: trigger.nodeId,
+        tokenStart: insertAt,
+        tokenEnd: insertAt,
+        initialDate: formatIsoDate(new Date()),
+        rect: { left: trigger.rect.left, bottom: trigger.rect.bottom },
+      })
     } else if (commandId === 'note' && sourceNode) {
       openNote(trigger.placementId, sourceNode)
     } else if (commandId === 'move' && sourceRow) {
@@ -2490,6 +2669,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
     }
 
+    if (dateSuggest && dateSuggest.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
+      if (event.key === 'Tab' && !event.shiftKey) {
+        event.preventDefault()
+        acceptDateSuggestion(dateSuggest)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setDateSuggest(null)
+        return
+      }
+      if (event.key === 'Enter') {
+        setDateSuggest(null)
+      }
+    }
+
     if (editorSuggestions && editorSuggestions.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
       const items = editorSuggestions.items
       if (event.key === 'Escape') {
@@ -2725,6 +2920,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
       return
     }
+    if (event.key === 'Backspace' && selection.start === selection.end && selection.start > 0 && node.layoutMode !== 'code') {
+      const hitDate = node.text.marks.find(
+        (mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date' && mark.end === selection.start,
+      )
+      if (hitDate) {
+        event.preventDefault()
+        const newText = node.text.text.slice(0, hitDate.start) + node.text.text.slice(hitDate.end)
+        const doc = reconcileReferences(applyTextEdit(node.text, newText), currentNodeList())
+        const version = ++localVersion.current
+        setPendingField(node.id, 'text', doc, version)
+        setPendingFocus({ placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' })
+        commit(
+          { op: 'editText', nodeId: node.id, text: doc, placementId: placement.id },
+          { placementId: placement.id, start: hitDate.start, end: hitDate.start },
+          { focusSelection: { start: hitDate.start, end: hitDate.start } },
+        )
+        return
+      }
+    }
     if (event.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
       event.preventDefault()
       const list = displayRows
@@ -2902,6 +3116,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     linkQuery: handleLinkQuery,
     mirrorQuery: handleMirrorQuery,
     slashQuery: handleSlashQuery,
+    dateQuery: handleDateQuery,
     suggest: updateEditorSuggestions,
     textBlur: placementId => {
       if (pendingFormatsRef.current?.placementId === placementId) pendingFormatsRef.current = null
@@ -2909,12 +3124,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setPicker(previous => previous?.placementId === placementId ? null : previous)
       setMirrorTrigger(previous => previous?.placementId === placementId ? null : previous)
       setSlashTrigger(previous => previous?.placementId === placementId ? null : previous)
+      setDateSuggest(previous => previous?.placementId === placementId ? null : previous)
     },
     rowFocus: placementId => setEditingPlacementId(placementId),
     rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
     filterToken: addFilterToken,
     toggleTag: toggleTagFilter,
     openTagColor: (tag, rect) => setTagColorMenu({ tag, rect }),
+    editDate: (placementId, nodeId, mark, rect) => {
+      setDateSuggest(null)
+      setDatePicker({ mode: 'edit', placementId, nodeId, mark, rect })
+    },
+    searchDate: searchDateTag,
+    removeDate: removeDateTag,
     noteChange: handleNoteInput,
     noteExit: (placementId, node) => closeNote(placementId, node),
     noteNavigate: navigateFromNote,
@@ -3404,6 +3626,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           activeIndex={activeSlashIndex}
           onActive={index => setSlashTrigger(previous => previous ? { ...previous, active: index } : previous)}
           onChoose={executeSlashCommand}
+        />
+      )}
+      {dateSuggest && !datePicker && (
+        <DateSuggestionPopup
+          date={dateSuggest.date}
+          endDate={dateSuggest.endDate}
+          rect={{ left: dateSuggest.rect.left, bottom: dateSuggest.rect.bottom }}
+          onAccept={() => acceptDateSuggestion(dateSuggest)}
+          onOpenPicker={openDatePickerFromSuggestion}
+        />
+      )}
+      {datePicker && (
+        <DatePickerPopover
+          initialDate={datePicker.mode === 'insert' ? datePicker.initialDate : datePicker.mark.date}
+          initialEndDate={datePicker.mode === 'insert' ? datePicker.initialEndDate : datePicker.mark.endDate}
+          canRemove={datePicker.mode === 'edit'}
+          rect={datePicker.rect}
+          onConfirm={confirmDatePicker}
+          onRemove={
+            datePicker.mode === 'edit'
+              ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark)
+              : undefined
+          }
+          onClose={() => setDatePicker(null)}
         />
       )}
       <MultiSelectMenu

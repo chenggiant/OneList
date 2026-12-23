@@ -116,6 +116,60 @@
   color: var(--wf-text-tertiary);
 }
 
+.search-filter-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--wf-border-secondary);
+}
+
+.search-filter-date-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+
+.search-filter-chip {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 16px;
+  background: var(--wf-gray-100);
+  color: var(--wf-text-secondary);
+}
+
+.search-filter-chip:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+}
+
+.search-filter-chip.active {
+  background: rgba(73, 186, 242, 0.18);
+  color: var(--wf-text-primary);
+  font-weight: 500;
+}
+
+.search-filter-date-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+
+.search-filter-op-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--wf-text-tertiary);
+  background: transparent;
+}
+
+.search-filter-op-btn:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+}
+
 .search-clear {
   width: 18px;
   height: 18px;

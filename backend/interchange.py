@@ -56,7 +56,7 @@ NOTE_ATTR = "_loomtree_note"
 NOTE_MARKS_ATTR = "_loomtree_note_marks"
 BACKLINKS_ATTR = "_loomtree_backlinks"
 
-MARK_KINDS = {"bold", "italic", "underline", "code", "link", "tag", "mention", "reference"}
+MARK_KINDS = {"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"}
 LAYOUT_MODES = {"list", "board", "code"}
 
 

@@ -6,6 +6,7 @@ export type Mark =
   | { kind: 'link'; start: number; end: number; href: string }
   | { kind: 'tag' | 'mention'; start: number; end: number; value: string }
   | { kind: 'reference'; start: number; end: number; target: NodeId }
+  | { kind: 'date'; start: number; end: number; date: string; endDate?: string }
 
 export type RichText = { text: string; marks: Mark[] }
 export type LayoutMode = 'list' | 'board' | 'code'

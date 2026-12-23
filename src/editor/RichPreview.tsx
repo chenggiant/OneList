@@ -1,10 +1,10 @@
 import type { MouseEvent, ReactNode } from 'react'
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
-import type { Query } from '../search'
+import { dateMarkMatchesQuery, type Query } from '../search'
 import { referenceTitle, safeHref } from './richText'
 
 type VElement = {
-  tag: 'b' | 'i' | 'u' | 'code' | 'a' | 'span' | 'mark'
+  tag: 'b' | 'i' | 'u' | 'code' | 'a' | 'span' | 'mark' | 'time'
   props: Record<string, unknown>
   children: VChild[]
 }
@@ -12,13 +12,14 @@ type VChild = string | VElement
 
 const KIND_ORDER: Record<Mark['kind'], number> = {
   reference: 0,
-  link: 1,
-  bold: 2,
-  italic: 3,
-  underline: 4,
-  code: 5,
-  tag: 6,
-  mention: 7,
+  date: 1,
+  link: 2,
+  bold: 3,
+  italic: 4,
+  underline: 5,
+  code: 6,
+  tag: 7,
+  mention: 8,
 }
 
 function sameProps(a: Record<string, unknown>, b: Record<string, unknown>) {
@@ -66,6 +67,7 @@ function toReact(children: VChild[], prefix: string): ReactNode[] {
     if (child.tag === 'i') return <i key={key} {...props}>{toReact(child.children, key)}</i>
     if (child.tag === 'u') return <u key={key} {...props}>{toReact(child.children, key)}</u>
     if (child.tag === 'code') return <code key={key} {...props}>{toReact(child.children, key)}</code>
+    if (child.tag === 'time') return <time key={key} {...props}>{toReact(child.children, key)}</time>
     if (child.tag === 'mark') return <mark key={key} {...props}>{toReact(child.children, key)}</mark>
     return <span key={key} {...props}>{toReact(child.children, key)}</span>
   })
@@ -205,6 +207,50 @@ function tagElement(
   }
 }
 
+function dateElement(
+  raw: string,
+  mark: Extract<Mark, { kind: 'date' }>,
+  matched: boolean,
+  onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void,
+  onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
+  onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
+  staticOnly = false,
+): VElement {
+  if (staticOnly) {
+    return {
+      tag: 'time',
+      props: { className: 'date-tag', 'data-date': mark.date, 'data-end-date': mark.endDate },
+      children: [raw],
+    }
+  }
+  const props: Record<string, unknown> = {
+    className: 'date-tag' + (matched ? ' date-match' : ''),
+    'data-testid': 'date-tag',
+    'data-date': mark.date,
+    'data-end-date': mark.endDate,
+    title: 'Click to edit · ⌥Click to search · ⌘Click to remove',
+    onMouseDown: (event: MouseEvent<HTMLElement>) => {
+      event.preventDefault()
+      event.stopPropagation()
+    },
+    onClick: (event: MouseEvent<HTMLElement>) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.metaKey || event.ctrlKey) {
+        onRemoveDate?.(mark)
+        return
+      }
+      if (event.altKey) {
+        onSearchDate?.(mark)
+        return
+      }
+      const rect = event.currentTarget.getBoundingClientRect()
+      onEditDate?.(mark, { left: rect.left, bottom: rect.bottom })
+    },
+  }
+  return { tag: 'time', props, children: [raw] }
+}
+
 export function buildPreviewNodes(
   doc: RichText,
   nodes: ReadonlyMap<NodeId, Node>,
@@ -215,6 +261,9 @@ export function buildPreviewNodes(
   staticOnly = false,
   tagColors?: ReadonlyMap<string, string>,
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void,
+  onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void,
+  onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
+  onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
 ) {
   const boundaries = new Set<number>([0, doc.text.length])
   for (const mark of doc.marks) {
@@ -229,7 +278,7 @@ export function buildPreviewNodes(
     const end = points[index + 1]
     if (end <= start) continue
     const category = (mark: Mark) =>
-      mark.kind === 'reference' ? 3 : mark.kind === 'link' ? 2 : (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code') ? 0 : 1
+      mark.kind === 'reference' || mark.kind === 'date' ? 3 : mark.kind === 'link' ? 2 : (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code') ? 0 : 1
     const active = doc.marks
       .filter(mark => mark.start <= start && mark.end >= end)
       .sort((a, b) => {
@@ -240,7 +289,10 @@ export function buildPreviewNodes(
         return KIND_ORDER[b.kind] - KIND_ORDER[a.kind] || b.end - a.end || a.start - b.start
       })
     const reference = active.find((mark): mark is Extract<Mark, { kind: 'reference' }> => mark.kind === 'reference')
-    const tagMark = !reference
+    const dateMark = !reference
+      ? active.find((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
+      : undefined
+    const tagMark = !reference && !dateMark
       ? active.find((mark): mark is Extract<Mark, { kind: 'tag' | 'mention' }> => mark.kind === 'tag' || mark.kind === 'mention')
       : undefined
 
@@ -254,6 +306,14 @@ export function buildPreviewNodes(
         else if (mark.kind === 'code') content = wrap(content, 'code', { className: 'inline-code' })
       }
       appendChild(children, content)
+      continue
+    }
+
+    if (dateMark) {
+      if (start !== dateMark.start) continue
+      const raw = doc.text.slice(dateMark.start, dateMark.end)
+      const matched = dateMarkMatchesQuery(dateMark, searchQuery)
+      appendChild(children, dateElement(raw, dateMark, matched, onEditDate, onSearchDate, onRemoveDate, staticOnly))
       continue
     }
 
@@ -309,6 +369,9 @@ type Props = {
   onNavigate?: (nodeId: NodeId) => void
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
+  onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
 }
 
 export function RichPreview({
@@ -320,12 +383,15 @@ export function RichPreview({
   onNavigate,
   onToggleTag,
   onOpenTagColor,
+  onEditDate,
+  onSearchDate,
+  onRemoveDate,
 }: Props) {
   const hasSearchText = Boolean(searchQuery?.text.length)
   if (!doc.marks.length && !hasSearchText) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
-      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor), 'rich')}
+      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate), 'rich')}
     </div>
   )
 }

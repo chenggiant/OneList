@@ -60,6 +60,8 @@ function sameMark(a: Mark, b: Mark): boolean {
       return b.kind === a.kind && a.value === b.value
     case 'reference':
       return b.kind === 'reference' && a.target === b.target
+    case 'date':
+      return b.kind === 'date' && a.date === b.date && a.endDate === b.endDate
   }
 }
 

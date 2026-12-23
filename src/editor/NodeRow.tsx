@@ -6,7 +6,7 @@ import { BulletMark, ExpandTriangle, RowDotsIcon } from '../icons'
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
 import { referenceTitle } from './richText'
 import { RichPreview } from './RichPreview'
-import { PlainTextEditor, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './PlainTextEditor'
+import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './PlainTextEditor'
 import { NoteEditor } from './NoteEditor'
 import { AttachmentsView } from './AttachmentsView'
 import { InlineBacklinks } from './InlineBacklinks'
@@ -77,6 +77,7 @@ type Props = {
   onLinkQuery: (state: LinkQueryState | null) => void
   onMirrorQuery: (state: MirrorQueryState | null) => void
   onSlashQuery: (state: SlashQueryState | null) => void
+  onDateQuery: (state: DateQueryState | null) => void
   onSuggest: (placementId: PlacementId, text: string, caret: number) => void
   onTextBlur: (placementId: PlacementId) => void
   onRowFocus: (placementId: PlacementId) => void
@@ -84,6 +85,9 @@ type Props = {
   onFilterToken: (token: string) => void
   onToggleTag: (token: string) => void
   onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
+  onEditDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onSearchDate: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onRemoveDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) => void
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
@@ -202,6 +206,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onLinkQuery === next.onLinkQuery
     && prev.onMirrorQuery === next.onMirrorQuery
     && prev.onSlashQuery === next.onSlashQuery
+    && prev.onDateQuery === next.onDateQuery
     && prev.onSuggest === next.onSuggest
     && prev.onTextBlur === next.onTextBlur
     && prev.onRowFocus === next.onRowFocus
@@ -209,6 +214,9 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onFilterToken === next.onFilterToken
     && prev.onToggleTag === next.onToggleTag
     && prev.onOpenTagColor === next.onOpenTagColor
+    && prev.onEditDate === next.onEditDate
+    && prev.onSearchDate === next.onSearchDate
+    && prev.onRemoveDate === next.onRemoveDate
     && prev.onNoteChange === next.onNoteChange
     && prev.onNoteExit === next.onNoteExit
     && prev.onNoteNavigate === next.onNoteNavigate
@@ -262,6 +270,7 @@ export const NodeRow = memo(function NodeRow({
   onLinkQuery,
   onMirrorQuery,
   onSlashQuery,
+  onDateQuery,
   onSuggest,
   onTextBlur,
   onRowFocus,
@@ -269,6 +278,9 @@ export const NodeRow = memo(function NodeRow({
   onFilterToken,
   onToggleTag,
   onOpenTagColor,
+  onEditDate,
+  onSearchDate,
+  onRemoveDate,
   onNoteChange,
   onNoteExit,
   onNoteNavigate,
@@ -280,6 +292,7 @@ export const NodeRow = memo(function NodeRow({
   const [copiedCode, setCopiedCode] = useState(false)
   const { placement, node } = row
   const isCodeBlock = node.layoutMode === 'code'
+  const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
   const hasReference = !isCodeBlock && displayDoc.marks.some(mark => mark.kind === 'reference')
   const noteVisible = Boolean(node.note.text) || noteOpen
@@ -449,11 +462,13 @@ export const NodeRow = memo(function NodeRow({
               nodeId={node.id}
               text={node.text.text}
               isCodeBlock={isCodeBlock}
+              existingDateRanges={existingDateRanges}
               onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
               onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
               onLinkQuery={onLinkQuery}
               onMirrorQuery={onMirrorQuery}
               onSlashQuery={onSlashQuery}
+              onDateQuery={onDateQuery}
               onPasteFiles={files => onPasteFiles(node.id, files)}
               onPasteLines={lines => onPasteLines(placement.id, node, lines)}
               onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
@@ -486,6 +501,9 @@ export const NodeRow = memo(function NodeRow({
                 onNavigate={onNavigate}
                 onToggleTag={onToggleTag}
                 onOpenTagColor={onOpenTagColor}
+                onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
+                onSearchDate={onSearchDate}
+                onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
               />
             )}
           </div>

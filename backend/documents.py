@@ -7,7 +7,9 @@ import re
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-MARK_KINDS = frozenset({"bold", "italic", "underline", "code", "link", "tag", "mention", "reference"})
+from backend.dates import is_valid_iso_date
+
+MARK_KINDS = frozenset({"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"})
 SIMPLE_MARKS = frozenset({"bold", "italic", "underline", "code"})
 MARK_FIELDS = {
     "bold": {"kind", "start", "end"},
@@ -18,6 +20,7 @@ MARK_FIELDS = {
     "tag": {"kind", "start", "end", "value"},
     "mention": {"kind", "start", "end", "value"},
     "reference": {"kind", "start", "end", "target"},
+    "date": {"kind", "start", "end", "date"},
 }
 SAFE_LINK_SCHEMES = frozenset({"http", "https", "mailto"})
 TITLE_LINK = re.compile(r"\[\[([^\[\]\r\n]+)\]\]")
@@ -111,7 +114,11 @@ def _validate_mark(mark: Any, text: str, utf16_len: int, index: int) -> dict[str
     kind = mark.get("kind")
     if not isinstance(kind, str) or kind not in MARK_KINDS:
         raise DocumentError(f"mark {index} has an unsupported kind")
-    if set(mark.keys()) != MARK_FIELDS[kind]:
+    keys = set(mark.keys())
+    if kind == "date":
+        if not (keys == {"kind", "start", "end", "date"} or keys == {"kind", "start", "end", "date", "endDate"}):
+            raise DocumentError(f"mark {index} has invalid fields")
+    elif keys != MARK_FIELDS[kind]:
         raise DocumentError(f"mark {index} has invalid fields")
     start = mark["start"]
     end = mark["end"]
@@ -131,6 +138,16 @@ def _validate_mark(mark: Any, text: str, utf16_len: int, index: int) -> dict[str
         if not isinstance(value, str) or not value.strip():
             raise DocumentError(f"mark {index} value must be a non-empty string")
         result["value"] = value
+    elif kind == "date":
+        date_val = mark["date"]
+        if not isinstance(date_val, str) or not is_valid_iso_date(date_val):
+            raise DocumentError(f"mark {index} date must be a valid YYYY-MM-DD string")
+        result["date"] = date_val
+        if "endDate" in mark:
+            end_val = mark["endDate"]
+            if not isinstance(end_val, str) or not is_valid_iso_date(end_val) or end_val < date_val:
+                raise DocumentError(f"mark {index} endDate must be a valid YYYY-MM-DD string >= date")
+            result["endDate"] = end_val
     else:
         target = mark["target"]
         if not isinstance(target, str) or not target.strip():

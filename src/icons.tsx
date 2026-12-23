@@ -40,6 +40,7 @@ const paths = {
   external: 'M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5',
   paperclip: 'm21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.6 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5',
   sliders: 'M4 7h16M7 12h10M10 17h4',
+  calendar: 'M4 6h16q1 0 1 1v13q0 1-1 1H4q-1 0-1-1V7q0-1 1-1M8 3v4m8-4v4M3 10h18',
 }
 
 export type Glyph = keyof typeof paths

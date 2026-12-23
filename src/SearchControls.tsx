@@ -12,6 +12,7 @@ import {
   type Query,
 } from './search'
 import { Icon } from './icons'
+import { addDays, DAY_OF_WEEK_NAMES, formatIsoDate } from './dates'
 import './search-controls.css'
 
 const SEARCH_OPERATORS = [
@@ -24,6 +25,11 @@ const SEARCH_OPERATORS = [
   'has:note',
   'has:file',
   'has:image',
+  'has:date',
+  'date:',
+  'date-before:',
+  'date-after:',
+  'day-of-week:',
   'in:note:',
 ] as const
 
@@ -33,16 +39,26 @@ const SEARCH_FILTER_PRESETS: Array<{ label: string; token: string; matches: stri
   { label: 'Has note', token: 'has:note', matches: ['has:note', 'in:note'] },
   { label: 'Has file', token: 'has:file', matches: ['has:file', 'has:attachment'] },
   { label: 'Has image', token: 'has:image', matches: ['has:image'] },
+  { label: 'Has date', token: 'has:date', matches: ['has:date'] },
   { label: 'Mirrored', token: 'is:mirror', matches: ['is:mirror', 'is:mirrored'] },
   { label: 'Has backlinks', token: 'is:backlinks', matches: ['is:backlinks', 'is:backlink'] },
   { label: 'Board', token: 'is:board', matches: ['is:board'] },
   { label: 'Code block', token: 'is:code-block', matches: ['is:code-block', 'is:codeblock', 'is:code'] },
 ]
 
+const DATE_FILTER_PRESETS: Array<{ label: string; token: string }> = [
+  { label: 'Today', token: 'today' },
+  { label: 'Tomorrow', token: 'tomorrow' },
+  { label: 'Yesterday', token: 'yesterday' },
+  { label: 'This week', token: 'this week' },
+  { label: 'Next week', token: 'next week' },
+  { label: 'This month', token: 'this month' },
+]
+
 function operatorTokenAtCaret(raw: string, caret: number) {
   const pos = Math.max(0, Math.min(caret, raw.length))
   const before = raw.slice(0, pos)
-  const match = /(^|\s)(-?(?:is|has|in):[^\s]*)$/i.exec(before)
+  const match = /(^|\s)(-?(?:is|has|in|date|date-before|date-after|day-of-week):[^\s]*)$/i.exec(before)
   if (!match) return null
   const rawPrefix = match[2]
   const start = pos - rawPrefix.length
@@ -50,6 +66,36 @@ function operatorTokenAtCaret(raw: string, caret: number) {
   while (end < raw.length && !/\s/.test(raw[end])) end++
   const negated = rawPrefix.startsWith('-')
   const base = (negated ? rawPrefix.slice(1) : rawPrefix).toLowerCase()
+
+  // Dynamic value suggestions after date: / date-before: / date-after: / day-of-week:
+  const dateOpMatch = /^(date|date-before|date-after):(.*)$/.exec(base)
+  if (dateOpMatch) {
+    const prefix = (negated ? '-' : '') + dateOpMatch[1] + ':'
+    const valPrefix = dateOpMatch[2]
+    const now = new Date()
+    const candidates = [
+      formatIsoDate(now),
+      formatIsoDate(addDays(now, 1)),
+      formatIsoDate(addDays(now, -1)),
+      'today',
+      'tomorrow',
+      'yesterday',
+    ]
+    const items = candidates
+      .filter((val) => val.startsWith(valPrefix) && val !== valPrefix)
+      .map((val) => prefix + val)
+    return items.length ? { start, end, items } : null
+  }
+  const dowMatch = /^day-of-week:(.*)$/.exec(base)
+  if (dowMatch) {
+    const prefix = (negated ? '-' : '') + 'day-of-week:'
+    const valPrefix = dowMatch[1]
+    const items = DAY_OF_WEEK_NAMES
+      .filter((day) => day.toLowerCase().startsWith(valPrefix) && day.toLowerCase() !== valPrefix)
+      .map((day) => prefix + day.toLowerCase())
+    return items.length ? { start, end, items } : null
+  }
+
   const pool = negated
     ? SEARCH_OPERATORS.filter((op) => !op.startsWith('in:')).map((op) => '-' + op)
     : [...SEARCH_OPERATORS]
@@ -314,6 +360,53 @@ export function SearchControls({
               </button>
             )
           })}
+          <div className="search-filter-divider" />
+          <div className="search-filter-menu-header">Dates</div>
+          <div className="search-filter-date-chips">
+            {DATE_FILTER_PRESETS.map((preset) => {
+              const isActive = activeTokenSet.has(preset.token)
+              return (
+                <button
+                  key={preset.token}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={isActive}
+                  className={'search-filter-chip' + (isActive ? ' active' : '')}
+                  data-testid="search-filter-option"
+                  data-filter-token={preset.token}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    update(toggleQueryToken(value, preset.token))
+                    input.current?.focus()
+                  }}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+          <div className="search-filter-date-ops">
+            {(['date:', 'date-before:', 'date-after:', 'day-of-week:'] as const).map((prefix) => (
+              <button
+                key={prefix}
+                type="button"
+                className="search-filter-op-btn"
+                data-testid="search-date-prefix"
+                data-filter-prefix={prefix}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const trimmed = value.trim()
+                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                  setFilterMenuOpen(false)
+                  pendingCaret.current = next.length
+                  update(next)
+                  input.current?.focus()
+                }}
+              >
+                {prefix}
+              </button>
+            ))}
+          </div>
         </div>
       )}
       {open && (

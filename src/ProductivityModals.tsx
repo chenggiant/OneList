@@ -292,6 +292,7 @@ const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ label: string; keys
     items: [
       { label: 'Insert internal link', keys: '[[' },
       { label: 'Mirror from existing node', keys: '((' },
+      { label: 'Insert date picker / tag', keys: '!! / today + Tab' },
       { label: 'Upload file command', keys: '/upload' },
       { label: 'Bold / Italic / Underline', keys: '⌘ B / I / U' },
       { label: 'Inline code', keys: '⇧ ⌘ C' },
@@ -416,13 +417,13 @@ export function InlineMirrorPicker({
   )
 }
 
-export type SlashCommandId = 'complete' | 'move' | 'board' | 'codeBlock' | 'note' | 'upload' | 'mirror' | 'delete'
+export type SlashCommandId = 'complete' | 'move' | 'board' | 'codeBlock' | 'date' | 'note' | 'upload' | 'mirror' | 'delete'
 
 export type SlashCommandItem = {
   id: SlashCommandId
   label: string
   keywords: string[]
-  icon: 'check' | 'move' | 'board' | 'list' | 'code' | 'edit' | 'paperclip' | 'copy' | 'trash'
+  icon: 'check' | 'move' | 'board' | 'list' | 'code' | 'calendar' | 'edit' | 'paperclip' | 'copy' | 'trash'
   testId: string
   danger?: boolean
 }
@@ -459,6 +460,13 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['code', 'code block', 'codeblock', 'pre', 'snippet', 'bullet'],
       icon: 'code',
       testId: 'slash-code-block',
+    },
+    {
+      id: 'date',
+      label: 'Add date',
+      keywords: ['date', 'today', 'tomorrow', 'calendar', 'schedule', 'deadline'],
+      icon: 'calendar',
+      testId: 'slash-add-date',
     },
     {
       id: 'note',
