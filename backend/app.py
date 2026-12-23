@@ -776,3 +776,60 @@ if TESTING:
             result = seed_tree(db, request.nodes)
             rebuild_backlinks_many(db, result["nodeIds"].values())
             return result
+
+
+BOOTSTRAP_DIR = ROOT / "bootstrap"
+BOOTSTRAP_OPML = BOOTSTRAP_DIR / "workspace.opml"
+BOOTSTRAP_META = BOOTSTRAP_DIR / "meta.json"
+
+
+def seed_bootstrap_if_empty() -> bool:
+    if not BOOTSTRAP_OPML.exists():
+        return False
+    with transaction() as db:
+        count = db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        if count > 0:
+            return False
+    from backend import interchange
+
+    interchange.import_opml(
+        {"opml": BOOTSTRAP_OPML.read_text(encoding="utf-8")},
+        transaction=transaction,
+        snapshot=snapshot,
+        history_payload=history_payload,
+        rebuild_backlinks=rebuild_backlinks,
+        root_id=ROOT_ID,
+    )
+    with transaction() as db:
+        if BOOTSTRAP_META.exists():
+            meta = json.loads(BOOTSTRAP_META.read_text(encoding="utf-8"))
+            for item in meta.get("starredItems", []):
+                db.execute(
+                    "INSERT OR IGNORE INTO starred_items(id, kind, placement_id, query, label, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        item["id"],
+                        item["kind"],
+                        item.get("placementId"),
+                        item.get("query", ""),
+                        item.get("label", ""),
+                        item.get("createdAt") or now(),
+                    ),
+                )
+            for tag, color in (meta.get("tagColors") or {}).items():
+                db.execute(
+                    "INSERT OR IGNORE INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?)",
+                    (tag, color, now()),
+                )
+        db.execute("DELETE FROM operation_typing")
+        db.execute("DELETE FROM operations")
+        db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
+    return True
+
+
+if (
+    not TESTING
+    and os.environ.get("LOOMTREE_SKIP_BOOTSTRAP") != "1"
+    and (DATABASE.resolve() == PERSONAL_DATABASE.resolve() or os.environ.get("LOOMTREE_BOOTSTRAP") == "1")
+):
+    seed_bootstrap_if_empty()

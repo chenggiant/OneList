@@ -1,0 +1,19 @@
+{
+  "starredItems": [
+    {
+      "id": "ef314357692641c9aac940cf740bded3",
+      "kind": "search",
+      "placementId": "home",
+      "query": "#today",
+      "label": "",
+      "createdAt": "2026-12-23T14:14:50.354460+00:00"
+    }
+  ],
+  "tagColors": {
+    "#p2": "orange",
+    "#work": "blue",
+    "@bob": "green",
+    "@now": "red",
+    "@tag": "yellow"
+  }
+}

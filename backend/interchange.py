@@ -135,7 +135,7 @@ def _validate_marks(raw: Any, text: str, label: str) -> list[dict[str, Any]]:
             or end > limit
         ):
             raise HTTPException(422, f"Invalid {label} range")
-        if kind in {"bold", "italic", "underline"}:
+        if kind in {"bold", "italic", "underline", "code"}:
             marks.append({"kind": kind, "start": start, "end": end})
         elif kind == "link":
             href = item.get("href")
@@ -147,6 +147,17 @@ def _validate_marks(raw: Any, text: str, label: str) -> list[dict[str, Any]]:
             if not isinstance(value, str):
                 raise HTTPException(422, f"Invalid {label} value")
             marks.append({"kind": kind, "start": start, "end": end, "value": value})
+        elif kind == "date":
+            date_val = item.get("date")
+            if not isinstance(date_val, str) or not date_val:
+                raise HTTPException(422, f"Invalid {label} date")
+            entry: dict[str, Any] = {"kind": kind, "start": start, "end": end, "date": date_val}
+            if "endDate" in item:
+                end_val = item.get("endDate")
+                if not isinstance(end_val, str) or not end_val:
+                    raise HTTPException(422, f"Invalid {label} endDate")
+                entry["endDate"] = end_val
+            marks.append(entry)
         else:
             target = item.get("target")
             if not isinstance(target, str) or not target:
