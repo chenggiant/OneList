@@ -1,29 +1,38 @@
-import type { Node, PlacementId, Workspace } from './domain.ts'
+import type { Node, NodeId, PlacementId, Workspace } from './domain.ts'
 import { workspaceIndex, type Row } from './workspace.ts'
 
 export type CompletionOperator = 'completed' | 'incomplete'
+export type PropertyOperator = 'hasNote' | 'hasFile' | 'hasImage' | 'isMirror' | 'isBacklinks' | 'isBoard' | 'isCodeBlock'
 export type QueryTokenKind =
   | 'text'
   | 'tag'
   | 'mention'
   | 'completed'
   | 'incomplete'
+  | 'property'
   | 'excluded'
   | 'excludedTag'
   | 'excludedMention'
   | 'excludedCompletion'
+  | 'excludedProperty'
+  | 'inNote'
   | 'or'
+  | 'nested'
 
 export type QueryToken = { raw: string; value: string; kind: QueryTokenKind; start: number; end: number }
 export type QueryClause = {
   text: string[]
+  noteText: string[]
   tags: string[]
   mentions: string[]
   completion: CompletionOperator[]
   excludedCompletion: CompletionOperator[]
+  properties: PropertyOperator[]
+  excludedProperties: PropertyOperator[]
   excluded: string[]
   excludedTags: string[]
   excludedMentions: string[]
+  ancestors: QueryClause[]
 }
 export type Query = QueryClause & {
   raw: string
@@ -51,7 +60,14 @@ export type HighlightPart = {
   token?: string
 }
 
-export type SearchOptions = { showCompleted?: boolean; keepPlacementId?: PlacementId }
+export type SearchOptions = {
+  showCompleted?: boolean
+  keepPlacementId?: PlacementId
+  keepPlacementIds?: ReadonlySet<PlacementId>
+  attachmentNodeIds?: ReadonlySet<NodeId>
+  imageNodeIds?: ReadonlySet<NodeId>
+  backlinkTargetIds?: ReadonlySet<NodeId>
+}
 export type MatchedFields = { text: boolean; note: boolean }
 export type SearchResult = {
   query: Query
@@ -62,8 +78,15 @@ export type SearchResult = {
 
 const IGNORED_PATTERN =
   /(?:https?:\/\/|www\.)[^\s<>()]+|`[^`\n]*`|[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}/gu
-const TAG_TOKEN_PATTERN = /(?<![\p{L}\p{N}\p{M}_#/])#([\p{L}\p{N}\p{M}_-]+)/gu
-const MENTION_TOKEN_PATTERN = /(?<![\p{L}\p{N}\p{M}_@./+-])@([\p{L}\p{N}\p{M}_-]+)/gu
+const TAG_BODY_CHAR = /[\p{L}\p{N}\p{M}_\-\p{Extended_Pictographic}\uFE0F\u200D\u20E3]/u
+const TAG_TOKEN_PATTERN =
+  /(?<![\p{L}\p{N}\p{M}_#/])#([\p{L}\p{N}\p{M}_\-\p{Extended_Pictographic}\uFE0F\u200D\u20E3]+)/gu
+const MENTION_TOKEN_PATTERN =
+  /(?<![\p{L}\p{N}\p{M}_@./+-])@([\p{L}\p{N}\p{M}_\-\p{Extended_Pictographic}\uFE0F\u200D\u20E3]+)/gu
+
+function hasTagContent(value: string): boolean {
+  return [...value].some(ch => ch !== '\uFE0F' && ch !== '\u200D')
+}
 
 function maskIgnored(text: string): string {
   let masked = ''
@@ -85,6 +108,7 @@ export function extractTokens(text: string): Extracted {
     pattern.lastIndex = 0
     for (const match of masked.matchAll(pattern)) {
       const value = text.slice(match.index + 1, match.index + match[0].length)
+      if (!hasTagContent(value)) continue
       tokens.push({
         kind,
         value,
@@ -138,27 +162,45 @@ export function tokenizeQuery(raw: string): RawQueryToken[] {
 function emptyClause(): QueryClause {
   return {
     text: [],
+    noteText: [],
     tags: [],
     mentions: [],
     completion: [],
     excludedCompletion: [],
+    properties: [],
+    excludedProperties: [],
     excluded: [],
     excludedTags: [],
     excludedMentions: [],
+    ancestors: [],
   }
 }
 
 function clauseHasTerms(clause: QueryClause): boolean {
   return (
     clause.text.length > 0
+    || clause.noteText.length > 0
     || clause.tags.length > 0
     || clause.mentions.length > 0
     || clause.completion.length > 0
     || clause.excludedCompletion.length > 0
+    || clause.properties.length > 0
+    || clause.excludedProperties.length > 0
     || clause.excluded.length > 0
     || clause.excludedTags.length > 0
     || clause.excludedMentions.length > 0
   )
+}
+
+function propertyFor(lower: string): PropertyOperator | null {
+  if (lower === 'has:note' || lower === 'in:note') return 'hasNote'
+  if (lower === 'has:file' || lower === 'has:attachment') return 'hasFile'
+  if (lower === 'has:image') return 'hasImage'
+  if (lower === 'is:mirror' || lower === 'is:mirrored') return 'isMirror'
+  if (lower === 'is:backlinks' || lower === 'is:backlink') return 'isBacklinks'
+  if (lower === 'is:board') return 'isBoard'
+  if (lower === 'is:code-block' || lower === 'is:codeblock' || lower === 'is:code') return 'isCodeBlock'
+  return null
 }
 
 function pushUnique<T>(list: T[], value: T) {
@@ -174,20 +216,44 @@ export function parseQuery(raw: string): Query {
   }
   const rawTokens = tokenizeQuery(raw)
   let current = emptyClause()
+  let pendingAncestors: QueryClause[] = []
+  const flushBranch = () => {
+    if (!clauseHasTerms(current)) {
+      pendingAncestors = []
+      return
+    }
+    if (pendingAncestors.length) {
+      current.ancestors = pendingAncestors
+      pendingAncestors = []
+    }
+    query.branches.push(current)
+    current = emptyClause()
+  }
+
   for (let index = 0; index < rawTokens.length; index++) {
     const token = rawTokens[index]
     if (!token.value) continue
     const isUnquotedOr = token.raw === 'OR' && token.value === 'OR'
-    const hasNextTerm = rawTokens.slice(index + 1).some((next) => next.value && !(next.raw === 'OR' && next.value === 'OR'))
+    const isUnquotedNested = token.raw === '>' && token.value === '>'
+    const hasNextTerm = rawTokens
+      .slice(index + 1)
+      .some((next) => next.value && !(next.raw === 'OR' && next.value === 'OR') && !(next.raw === '>' && next.value === '>'))
     if (isUnquotedOr && clauseHasTerms(current) && hasNextTerm) {
-      query.branches.push(current)
-      current = emptyClause()
+      flushBranch()
       query.tokens.push({ ...token, kind: 'or', value: 'OR' })
+      continue
+    }
+    if (isUnquotedNested && clauseHasTerms(current) && hasNextTerm) {
+      pendingAncestors.push(current)
+      current = emptyClause()
+      query.tokens.push({ ...token, kind: 'nested', value: '>' })
       continue
     }
     const lower = token.value.toLowerCase()
     let kind: QueryTokenKind = 'text'
     let value = token.value
+    const prop = propertyFor(lower)
+    const negProp = lower.startsWith('-') ? propertyFor(lower.slice(1)) : null
     if (lower === 'is:completed' || lower === 'is:complete') {
       kind = 'completed'
       pushUnique(current.completion, 'completed')
@@ -204,6 +270,21 @@ export function parseQuery(raw: string): Query {
       kind = 'excludedCompletion'
       pushUnique(current.excludedCompletion, 'incomplete')
       pushUnique(query.excludedCompletion, 'incomplete')
+    } else if (prop) {
+      kind = 'property'
+      pushUnique(current.properties, prop)
+      pushUnique(query.properties, prop)
+    } else if (negProp) {
+      kind = 'excludedProperty'
+      pushUnique(current.excludedProperties, negProp)
+      pushUnique(query.excludedProperties, negProp)
+    } else if (lower.startsWith('in:note:') && lower.length > 'in:note:'.length) {
+      kind = 'inNote'
+      value = token.value.slice('in:note:'.length)
+      const normalized = value.toLowerCase()
+      current.noteText.push(normalized)
+      query.noteText.push(normalized)
+      query.text.push(normalized)
     } else if (token.value.startsWith('-') && token.value.length > 1) {
       const body = token.value.slice(1)
       if (body.startsWith('#') && body.length > 1) {
@@ -243,7 +324,7 @@ export function parseQuery(raw: string): Query {
     }
     query.tokens.push({ ...token, kind, value })
   }
-  if (clauseHasTerms(current)) query.branches.push(current)
+  flushBranch()
   return query
 }
 
@@ -288,7 +369,7 @@ export function tokenAtCaret(raw: string, caret: number) {
   const token = trailingToken(raw.slice(0, position))
   if (!token) return null
   let end = position
-  while (end < raw.length && /[\p{L}\p{N}\p{M}_-]/u.test(raw[end])) end++
+  while (end < raw.length && TAG_BODY_CHAR.test(raw[end])) end++
   return { ...token, end }
 }
 
@@ -313,7 +394,7 @@ export function trailingToken(textBeforeCaret: string): {
   start: number
   end: number
 } | null {
-  const match = /([#@])([\p{L}\p{N}\p{M}_-]*)$/u.exec(textBeforeCaret)
+  const match = /([#@])([\p{L}\p{N}\p{M}_\-\p{Extended_Pictographic}\uFE0F\u200D\u20E3]*)$/u.exec(textBeforeCaret)
   if (!match || match.index === undefined) return null
   const symbol = match[1] as '#' | '@'
   const start = match.index
@@ -385,26 +466,82 @@ function matchesCompletion(node: Node, clause: QueryClause): boolean {
   return true
 }
 
-function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause): boolean {
+type MatchContext = {
+  occurrenceCounts: ReadonlyMap<NodeId, number>
+  attachmentNodeIds?: ReadonlySet<NodeId>
+  imageNodeIds?: ReadonlySet<NodeId>
+  backlinkTargetIds?: ReadonlySet<NodeId>
+}
+
+function hasProperty(node: Node, prop: PropertyOperator, ctx: MatchContext): boolean {
+  switch (prop) {
+    case 'hasNote':
+      return node.note.text.trim().length > 0
+    case 'hasFile':
+      return Boolean(ctx.attachmentNodeIds?.has(node.id))
+    case 'hasImage':
+      return Boolean(ctx.imageNodeIds?.has(node.id))
+    case 'isMirror':
+      return (ctx.occurrenceCounts.get(node.id) ?? 0) > 1
+    case 'isBacklinks':
+      return Boolean(ctx.backlinkTargetIds?.has(node.id))
+    case 'isBoard':
+      return node.layoutMode === 'board'
+    case 'isCodeBlock':
+      return node.layoutMode === 'code'
+  }
+}
+
+function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause, ctx: MatchContext): boolean {
   if (!matchesCompletion(node, clause)) return false
+  if (clause.properties.some((prop) => !hasProperty(node, prop, ctx))) return false
+  if (clause.excludedProperties.some((prop) => hasProperty(node, prop, ctx))) return false
   if (clause.tags.some((tag) => !doc.tags.has(tag))) return false
   if (clause.mentions.some((mention) => !doc.mentions.has(mention))) return false
   if (clause.text.some((term) => !doc.combinedLower.includes(term))) return false
+  if (clause.noteText.some((term) => !doc.noteLower.includes(term))) return false
   if (clause.excluded.some((term) => doc.combinedLower.includes(term))) return false
   if (clause.excludedTags.some((tag) => doc.tags.has(tag))) return false
   if (clause.excludedMentions.some((mention) => doc.mentions.has(mention))) return false
   return true
 }
 
-function matchesNode(node: Node, doc: NodeDoc, query: Query): boolean {
+function matchesAncestors(
+  ancestorNodes: readonly Node[],
+  required: readonly QueryClause[],
+  ctx: MatchContext,
+): boolean {
+  if (!required.length) return true
+  let reqIdx = 0
+  for (const anc of ancestorNodes) {
+    if (matchesClause(anc, nodeDoc(anc), required[reqIdx], ctx)) {
+      reqIdx += 1
+      if (reqIdx === required.length) return true
+    }
+  }
+  return false
+}
+
+function matchesNode(
+  node: Node,
+  doc: NodeDoc,
+  query: Query,
+  ctx: MatchContext,
+  ancestorNodes: readonly Node[],
+): boolean {
   if (!query.branches.length) return false
-  return query.branches.some((clause) => matchesClause(node, doc, clause))
+  return query.branches.some(
+    (clause) =>
+      matchesClause(node, doc, clause, ctx)
+      && matchesAncestors(ancestorNodes, clause.ancestors, ctx),
+  )
 }
 
 function fieldHasMatch(doc: NodeDoc, field: 'text' | 'note', query: Query): boolean {
   const lower = field === 'text' ? doc.textLower : doc.noteLower
   const tokens = field === 'text' ? doc.textTokens : doc.noteTokens
   if (query.text.some((term) => lower.includes(term))) return true
+  if (field === 'note' && query.noteText.some((term) => lower.includes(term))) return true
   if (query.tags.some((tag) => tokens.tags.has(tag))) return true
   if (query.mentions.some((mention) => tokens.mentions.has(mention))) return true
   return false
@@ -422,12 +559,28 @@ export function searchRows(
   const index = workspaceIndex(workspace)
   const showCompleted = options.showCompleted ?? true
   const explicitCompletion = query.completion.length > 0 || query.excludedCompletion.length > 0
-  const keepId = options.keepPlacementId
+  const occurrenceCounts = new Map<NodeId, number>()
+  for (const placement of workspace.placements) {
+    if (placement.nodeId) occurrenceCounts.set(placement.nodeId, (occurrenceCounts.get(placement.nodeId) ?? 0) + 1)
+  }
+  const ctx: MatchContext = {
+    occurrenceCounts,
+    attachmentNodeIds: options.attachmentNodeIds,
+    imageNodeIds: options.imageNodeIds,
+    backlinkTargetIds: options.backlinkTargetIds,
+  }
+  const keepIds = new Set<PlacementId>()
+  if (options.keepPlacementId) keepIds.add(options.keepPlacementId)
+  if (options.keepPlacementIds) {
+    for (const id of options.keepPlacementIds) keepIds.add(id)
+  }
   const keepPath = new Set<PlacementId>()
-  let keepCurrent: PlacementId | null = keepId ?? null
-  while (keepCurrent && keepCurrent !== rootId && index.placements.has(keepCurrent) && !keepPath.has(keepCurrent)) {
-    keepPath.add(keepCurrent)
-    keepCurrent = index.placements.get(keepCurrent)!.parentPlacementId
+  for (const id of keepIds) {
+    let keepCurrent: PlacementId | null = id
+    while (keepCurrent && keepCurrent !== rootId && index.placements.has(keepCurrent) && !keepPath.has(keepCurrent)) {
+      keepPath.add(keepCurrent)
+      keepCurrent = index.placements.get(keepCurrent)!.parentPlacementId
+    }
   }
   const order: Row[] = []
   const seen = new Set<PlacementId>()
@@ -452,11 +605,28 @@ export function searchRows(
       if (node) stack.push({ placement, node, depth: row.depth + 1 })
     }
   }
+  const needsAncestors = query.branches.some(branch => branch.ancestors.length > 0)
+  const ancestorsFor = (placementId: PlacementId): Node[] => {
+    if (!needsAncestors) return []
+    const list: Node[] = []
+    let cursor = index.placements.get(placementId)?.parentPlacementId ?? null
+    const visited = new Set<PlacementId>()
+    while (cursor && cursor !== rootId && !visited.has(cursor)) {
+      visited.add(cursor)
+      const p = index.placements.get(cursor)
+      if (!p) break
+      const n = p.nodeId ? index.nodes.get(p.nodeId) : undefined
+      if (n) list.push(n)
+      cursor = p.parentPlacementId
+    }
+    list.reverse()
+    return list
+  }
   const hits = new Set<PlacementId>()
   const matchedFields = new Map<PlacementId, MatchedFields>()
   for (const row of order) {
     const doc = nodeDoc(row.node)
-    if (!matchesNode(row.node, doc, query)) continue
+    if (!matchesNode(row.node, doc, query, ctx, ancestorsFor(row.placement.id))) continue
     hits.add(row.placement.id)
     matchedFields.set(row.placement.id, {
       text: fieldHasMatch(doc, 'text', query),
@@ -473,7 +643,9 @@ export function searchRows(
     }
   }
   for (const hitId of hits) includePath(hitId)
-  if (keepId && index.placements.has(keepId)) includePath(keepId)
+  for (const id of keepIds) {
+    if (index.placements.has(id)) includePath(id)
+  }
   return {
     query,
     rows: order.filter((row) => included.has(row.placement.id)),

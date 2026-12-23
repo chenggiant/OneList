@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from 'react'
 import { Icon } from './icons'
-import type { Placement, PlacementId } from './domain'
+import type { Attachment, BacklinkEntry, NodeId, Placement, PlacementId } from './domain'
 import type { Row } from './workspace'
 import type { WorkspaceDerived } from './derived'
 import { samePlacement, sameRow } from './derived'
@@ -15,6 +15,10 @@ export type BoardRowView = {
   mirrorMenuFor: PlacementId | null
   editorSuggestions: { placementId: PlacementId; items: string[]; index: number } | null
   searchQuery: Query
+  selectedIds: ReadonlySet<PlacementId>
+  attachmentsByNode: ReadonlyMap<NodeId, readonly Attachment[]>
+  backlinksByNode: ReadonlyMap<NodeId, readonly BacklinkEntry[]>
+  tagColors: ReadonlyMap<string, string>
 }
 
 export type BoardProps = {
@@ -117,7 +121,9 @@ function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
     || prev.onAddChild !== next.onAddChild) return false
   if (prev.row.placement.collapsed && !prev.includedIds) return true
   const nested = prev.row.node.layoutMode === 'board'
+    || next.row.node.layoutMode === 'board'
     || (prev.derived.childCounts.get(prev.row.placement.id) ?? 0) > 0
+    || (next.derived.childCounts.get(next.row.placement.id) ?? 0) > 0
   return !nested || prev.derived === next.derived
 }
 
@@ -197,10 +203,11 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
     if (!sameRow(prev.cards[index], next.cards[index])) return false
   }
   if (prev.column.placement.collapsed && !prev.includedIds) return true
-  const nested = (prev.mode === 'list' && prev.column.node.layoutMode === 'board')
+  const nested = (prev.mode === 'list' && (prev.column.node.layoutMode === 'board' || next.column.node.layoutMode === 'board'))
     || prev.cards.some(card => (!card.placement.collapsed || Boolean(prev.includedIds)) && (
       card.node.layoutMode === 'board'
       || (prev.derived.childCounts.get(card.placement.id) ?? 0) > 0
+      || (next.derived.childCounts.get(card.placement.id) ?? 0) > 0
     ))
   return !nested || prev.derived === next.derived
 }

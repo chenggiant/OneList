@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import type { NodeId, PlacementId } from '../domain'
-import { selectionOffset } from '../caret'
-import { safeHref, type FormatKind } from './richText'
+import type { Node, NodeId, PlacementId } from '../domain'
+import { restoreCaret, selectionOffset } from '../caret'
+import { Icon } from '../icons'
+import { activeLinkInRange, hasActiveFormat, safeHref, type FormatKind } from './richText'
 
 export type ToolbarSelection = {
   placementId: PlacementId
@@ -11,9 +12,15 @@ export type ToolbarSelection = {
   end: number
 }
 
-type FloatingSelection = ToolbarSelection & { left: number; top: number }
+type FloatingSelection = ToolbarSelection & {
+  centerX: number
+  rectTop: number
+  rectBottom: number
+}
 
 type Props = {
+  nodes: ReadonlyMap<NodeId, Node>
+  linkTriggerToken?: number
   onFormat: (selection: ToolbarSelection, kind: FormatKind) => void
   onLink: (selection: ToolbarSelection, href: string | null) => void
 }
@@ -22,12 +29,15 @@ function round(value: number) {
   return Math.round(value)
 }
 
-export function SelectionToolbar({ onFormat, onLink }: Props) {
+export function SelectionToolbar({ nodes, linkTriggerToken = 0, onFormat, onLink }: Props) {
   const [selection, setSelection] = useState<FloatingSelection | null>(null)
   const [linkOpen, setLinkOpen] = useState(false)
   const [url, setUrl] = useState('')
   const [error, setError] = useState('')
   const toolbarRef = useRef<HTMLDivElement>(null)
+  const linkOpenRef = useRef(false)
+  linkOpenRef.current = linkOpen
+  const lastLinkTokenRef = useRef(linkTriggerToken)
 
   function readSelection(): FloatingSelection | null {
     const active = document.activeElement
@@ -47,23 +57,23 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
     if (offsets.end <= offsets.start) return null
     const rect = range.getBoundingClientRect()
     const fallback = content.getBoundingClientRect()
-    const left = rect.width || rect.height ? rect.left : fallback.left
-    const top = rect.width || rect.height ? rect.top : fallback.top
-    const width = Math.max(240, 274)
+    const box = rect.width || rect.height ? rect : fallback
+    const centerX = round(Math.max(84, Math.min(box.left + box.width / 2, window.innerWidth - 84)))
     return {
       placementId: placementId as PlacementId,
       nodeId: nodeId as NodeId,
       start: offsets.start,
       end: offsets.end,
-      left: round(Math.max(8, Math.min(left, window.innerWidth - width - 8))),
-      top: round(Math.max(8, top - 44)),
+      centerX,
+      rectTop: round(box.top),
+      rectBottom: round(box.bottom),
     }
   }
 
   useEffect(() => {
     function sync() {
       const active = document.activeElement
-      if (active instanceof HTMLElement && toolbarRef.current?.contains(active)) return
+      if (linkOpenRef.current || (active instanceof HTMLElement && toolbarRef.current?.contains(active))) return
       const next = readSelection()
       if (!next) {
         setSelection(null)
@@ -76,8 +86,9 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
           && previous.nodeId === next.nodeId
           && previous.start === next.start
           && previous.end === next.end
-          && previous.left === next.left
-          && previous.top === next.top) return previous
+          && previous.centerX === next.centerX
+          && previous.rectTop === next.rectTop
+          && previous.rectBottom === next.rectBottom) return previous
         return next
       })
     }
@@ -91,7 +102,39 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
     }
   }, [])
 
+  useEffect(() => {
+    if (!linkOpen) return
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target
+      if (target instanceof Element && toolbarRef.current?.contains(target)) return
+      setLinkOpen(false)
+      setError('')
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [linkOpen])
+
+  useEffect(() => {
+    if (linkTriggerToken === lastLinkTokenRef.current) return
+    lastLinkTokenRef.current = linkTriggerToken
+    const fresh = readSelection() ?? selection
+    if (!fresh) return
+    const node = nodes.get(fresh.nodeId)
+    const existing = node ? activeLinkInRange(node.text, fresh.start, fresh.end) : null
+    setSelection(fresh)
+    setUrl(existing?.href ?? '')
+    setError('')
+    setLinkOpen(true)
+  }, [linkTriggerToken, nodes, selection])
+
   if (!selection) return null
+
+  const activeNode = nodes.get(selection.nodeId)
+  const isBold = activeNode ? hasActiveFormat(activeNode.text, 'bold', selection.start, selection.end) : false
+  const isItalic = activeNode ? hasActiveFormat(activeNode.text, 'italic', selection.start, selection.end) : false
+  const isUnderline = activeNode ? hasActiveFormat(activeNode.text, 'underline', selection.start, selection.end) : false
+  const isCode = activeNode ? hasActiveFormat(activeNode.text, 'code', selection.start, selection.end) : false
+  const existingLink = activeNode ? activeLinkInRange(activeNode.text, selection.start, selection.end) : null
 
   function keepSelection(event: MouseEvent) {
     event.preventDefault()
@@ -107,20 +150,36 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
   function openLinkForm() {
     const fresh = readSelection() ?? selection
     if (!fresh) return
+    const node = nodes.get(fresh.nodeId)
+    const currentLink = node ? activeLinkInRange(node.text, fresh.start, fresh.end) : null
     setSelection(fresh)
-    setLinkOpen(true)
+    setUrl(currentLink?.href ?? '')
+    setLinkOpen(previous => !previous)
     setError('')
+  }
+
+  function closeLinkForm(restore = true) {
+    const target = selection
+    setLinkOpen(false)
+    setUrl('')
+    setError('')
+    if (restore && target) {
+      restoreCaret(target.placementId, target.start, target.end)
+    }
   }
 
   function submitLink(event: React.FormEvent) {
     event.preventDefault()
     if (!selection) return
+    const target = selection
     const trimmed = url.trim()
     if (!trimmed) {
-      onLink(selection, null)
+      onLink(target, null)
       setLinkOpen(false)
+      setSelection(null)
       setUrl('')
       setError('')
+      restoreCaret(target.placementId, target.end, target.end)
       return
     }
     const href = safeHref(trimmed)
@@ -128,11 +187,32 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
       setError('Enter a safe http(s) or mailto link')
       return
     }
-    onLink(selection, href)
+    onLink(target, href)
     setLinkOpen(false)
+    setSelection(null)
     setUrl('')
     setError('')
+    restoreCaret(target.placementId, target.end, target.end)
   }
+
+  function handleUnlink() {
+    if (!selection) return
+    const target = selection
+    onLink(target, null)
+    setLinkOpen(false)
+    setSelection(null)
+    setUrl('')
+    setError('')
+    restoreCaret(target.placementId, target.start, target.end)
+  }
+
+  const placeAbove = selection.rectTop >= (linkOpen ? 150 : 54)
+  const clampedCenterX = linkOpen
+    ? Math.max(172, Math.min(selection.centerX, window.innerWidth - 172))
+    : selection.centerX
+  const positionStyle: CSSProperties = placeAbove
+    ? { left: clampedCenterX, bottom: Math.max(8, window.innerHeight - selection.rectTop + 8) }
+    : { left: clampedCenterX, top: Math.min(window.innerHeight - 60, selection.rectBottom + 8) }
 
   const toolbar = (
     <div
@@ -141,12 +221,70 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
       data-testid="selection-toolbar"
       role="toolbar"
       aria-label="Text formatting"
-      style={{ left: selection.left, top: selection.top }}
+      style={positionStyle}
     >
-      <button type="button" aria-label="Bold" title="Bold" data-testid="format-bold" onMouseDown={keepSelection} onClick={() => applyFormat('bold')}><b>B</b></button>
-      <button type="button" aria-label="Italic" title="Italic" data-testid="format-italic" onMouseDown={keepSelection} onClick={() => applyFormat('italic')}><i>I</i></button>
-      <button type="button" aria-label="Underline" title="Underline" data-testid="format-underline" onMouseDown={keepSelection} onClick={() => applyFormat('underline')}><u>U</u></button>
-      <button type="button" aria-label="Link" title="Link" data-testid="format-link" onMouseDown={keepSelection} onClick={openLinkForm}>URL</button>
+      <div className="selection-toolbar-buttons">
+        <button
+          type="button"
+          className={isBold ? 'active' : undefined}
+          aria-pressed={isBold}
+          aria-label="Bold"
+          title="Bold (⌘B)"
+          data-testid="format-bold"
+          onMouseDown={keepSelection}
+          onClick={() => applyFormat('bold')}
+        >
+          <b>B</b>
+        </button>
+        <button
+          type="button"
+          className={isItalic ? 'active' : undefined}
+          aria-pressed={isItalic}
+          aria-label="Italic"
+          title="Italic (⌘I)"
+          data-testid="format-italic"
+          onMouseDown={keepSelection}
+          onClick={() => applyFormat('italic')}
+        >
+          <i>I</i>
+        </button>
+        <button
+          type="button"
+          className={isUnderline ? 'active' : undefined}
+          aria-pressed={isUnderline}
+          aria-label="Underline"
+          title="Underline (⌘U)"
+          data-testid="format-underline"
+          onMouseDown={keepSelection}
+          onClick={() => applyFormat('underline')}
+        >
+          <u>U</u>
+        </button>
+        <button
+          type="button"
+          className={isCode ? 'active' : undefined}
+          aria-pressed={isCode}
+          aria-label="Inline code"
+          title="Inline code (⇧⌘C)"
+          data-testid="format-code"
+          onMouseDown={keepSelection}
+          onClick={() => applyFormat('code')}
+        >
+          <Icon name="code" size={14} />
+        </button>
+        <button
+          type="button"
+          className={existingLink || linkOpen ? 'active' : undefined}
+          aria-pressed={Boolean(existingLink)}
+          aria-label="Link"
+          title="Link (⌘K)"
+          data-testid="format-link"
+          onMouseDown={keepSelection}
+          onClick={openLinkForm}
+        >
+          <Icon name="link" size={14} />
+        </button>
+      </div>
       {linkOpen && (
         <form className="link-form" onSubmit={submitLink}>
           <input
@@ -159,13 +297,18 @@ export function SelectionToolbar({ onFormat, onLink }: Props) {
             onKeyDown={event => {
               if (event.key === 'Escape') {
                 event.preventDefault()
-                setLinkOpen(false)
-                setError('')
+                closeLinkForm(true)
               }
             }}
           />
-          <button type="submit" aria-label="Apply link" data-testid="apply-link">Apply</button>
           {error && <span className="link-error" role="alert">{error}</span>}
+          <div className="link-form-actions">
+            <button type="button" onClick={() => closeLinkForm(true)}>Cancel</button>
+            {existingLink && (
+              <button type="button" data-testid="unlink-button" onClick={handleUnlink}>Unlink</button>
+            )}
+            <button type="submit" className="primary" aria-label="Apply link" data-testid="apply-link">Apply</button>
+          </div>
         </form>
       )}
     </div>

@@ -7,12 +7,13 @@ import re
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-MARK_KINDS = frozenset({"bold", "italic", "underline", "link", "tag", "mention", "reference"})
-SIMPLE_MARKS = frozenset({"bold", "italic", "underline"})
+MARK_KINDS = frozenset({"bold", "italic", "underline", "code", "link", "tag", "mention", "reference"})
+SIMPLE_MARKS = frozenset({"bold", "italic", "underline", "code"})
 MARK_FIELDS = {
     "bold": {"kind", "start", "end"},
     "italic": {"kind", "start", "end"},
     "underline": {"kind", "start", "end"},
+    "code": {"kind", "start", "end"},
     "link": {"kind", "start", "end", "href"},
     "tag": {"kind", "start", "end", "value"},
     "mention": {"kind", "start", "end", "value"},

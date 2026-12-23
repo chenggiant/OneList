@@ -56,8 +56,8 @@ NOTE_ATTR = "_loomtree_note"
 NOTE_MARKS_ATTR = "_loomtree_note_marks"
 BACKLINKS_ATTR = "_loomtree_backlinks"
 
-MARK_KINDS = {"bold", "italic", "underline", "link", "tag", "mention", "reference"}
-LAYOUT_MODES = {"list", "board"}
+MARK_KINDS = {"bold", "italic", "underline", "code", "link", "tag", "mention", "reference"}
+LAYOUT_MODES = {"list", "board", "code"}
 
 
 @dataclass(slots=True)
@@ -334,8 +334,13 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
                 raise HTTPException(422, "Invalid layout mode")
             layout = layout_raw
         elif any(attrs.get(flag) is not None for flag in ("layoutMode", "_layout", "layout")):
-            layout_raw = attrs.get("layoutMode", attrs.get("_layout", attrs.get("layout", "")))
-            layout = "board" if layout_raw.strip().lower() == "board" else "list"
+            layout_raw = attrs.get("layoutMode", attrs.get("_layout", attrs.get("layout", ""))).strip().lower()
+            if layout_raw == "board":
+                layout = "board"
+            elif layout_raw in {"code", "code-block", "codeblock"}:
+                layout = "code"
+            else:
+                layout = "list"
 
         collapsed = False
         if COLLAPSED_ATTR in attrs:

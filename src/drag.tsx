@@ -144,49 +144,63 @@ export function beginPointerDrag(options: {
   placementId: PlacementId
   source: HTMLElement
   event: ReactPointerEvent
+  thresholdPx?: number
+  onDragActivated?: () => void
   getMove: (target: DropTarget) => ResolvedMove | null
   onDrop: (move: ResolvedMove, selection: DragSelection) => void
 }): void {
-  const { kind, placementId, source, event, getMove, onDrop } = options
+  const { kind, placementId, source, event, thresholdPx = 0, onDragActivated, getMove, onDrop } = options
   if (event.button !== 0) return
   const selection = captureSelectionFor(placementId)
-  event.preventDefault()
-  event.stopPropagation()
   const pointerId = event.pointerId
+  const startX = event.clientX
+  const startY = event.clientY
   const rect = source.getBoundingClientRect()
-  const offsetX = event.clientX - rect.left
-  const offsetY = event.clientY - rect.top
+  const offsetX = startX - rect.left
+  const offsetY = startY - rect.top
 
-  const preview = source.cloneNode(true) as HTMLElement
-  for (const element of [preview, ...preview.querySelectorAll<HTMLElement>('*')]) {
-    for (const attribute of [
-      'id',
-      'data-testid',
-      'data-placement-id',
-      'data-node-id',
-      'data-depth',
-      'data-collapsed',
-      'data-drag-kind',
-      'data-drag-id',
-      'data-drop',
-      'data-dragging',
-      'contenteditable',
-      'role',
-      'tabindex',
-    ]) element.removeAttribute(attribute)
+  let activated = thresholdPx <= 0
+  let preview: HTMLElement | null = null
+
+  function mountPreview() {
+    const clone = source.cloneNode(true) as HTMLElement
+    for (const element of [clone, ...clone.querySelectorAll<HTMLElement>('*')]) {
+      for (const attribute of [
+        'id',
+        'data-testid',
+        'data-placement-id',
+        'data-node-id',
+        'data-depth',
+        'data-collapsed',
+        'data-drag-kind',
+        'data-drag-id',
+        'data-drop',
+        'data-dragging',
+        'contenteditable',
+        'role',
+        'tabindex',
+      ]) element.removeAttribute(attribute)
+    }
+    clone.classList.add('drag-preview')
+    clone.setAttribute('aria-hidden', 'true')
+    clone.style.position = 'fixed'
+    clone.style.left = '0'
+    clone.style.top = '0'
+    clone.style.width = `${rect.width}px`
+    clone.style.margin = '0'
+    clone.style.pointerEvents = 'none'
+    clone.style.transition = 'none'
+    clone.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`
+    document.body.appendChild(clone)
+    source.setAttribute('data-dragging', 'true')
+    preview = clone
   }
-  preview.classList.add('drag-preview')
-  preview.setAttribute('aria-hidden', 'true')
-  preview.style.position = 'fixed'
-  preview.style.left = '0'
-  preview.style.top = '0'
-  preview.style.width = `${rect.width}px`
-  preview.style.margin = '0'
-  preview.style.pointerEvents = 'none'
-  preview.style.transition = 'none'
-  preview.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`
-  document.body.appendChild(preview)
-  source.setAttribute('data-dragging', 'true')
+
+  if (activated) {
+    event.preventDefault()
+    event.stopPropagation()
+    mountPreview()
+  }
 
   let finished = false
   let currentKey = ''
@@ -210,7 +224,8 @@ export function beginPointerDrag(options: {
     window.removeEventListener('pointercancel', onCancel, true)
     window.removeEventListener('keydown', onKeyDown, true)
     window.removeEventListener('blur', onCancel)
-    preview.remove()
+    preview?.remove()
+    preview = null
     source.removeAttribute('data-dragging')
     clearHighlight()
   }
@@ -219,13 +234,22 @@ export function beginPointerDrag(options: {
     if (finished) return
     finished = true
     cleanup()
-    if (drop && currentMove) onDrop(currentMove, selection)
+    if (drop && activated && currentMove) onDrop(currentMove, selection)
   }
 
   function onMove(moveEvent: PointerEvent) {
     if (moveEvent.pointerId !== pointerId) return
+    if (!activated) {
+      const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY)
+      if (dist < thresholdPx) return
+      activated = true
+      onDragActivated?.()
+      mountPreview()
+    }
     moveEvent.preventDefault()
-    preview.style.transform = `translate3d(${moveEvent.clientX - offsetX}px, ${moveEvent.clientY - offsetY}px, 0)`
+    if (preview) {
+      preview.style.transform = `translate3d(${moveEvent.clientX - offsetX}px, ${moveEvent.clientY - offsetY}px, 0)`
+    }
     const hit = findDropTarget(kind, moveEvent.clientX, moveEvent.clientY)
     if (!hit) {
       if (currentKey) clearTarget()
@@ -247,7 +271,7 @@ export function beginPointerDrag(options: {
 
   function onUp(upEvent: PointerEvent) {
     if (upEvent.pointerId !== pointerId) return
-    upEvent.preventDefault()
+    if (activated) upEvent.preventDefault()
     finish(true)
   }
 

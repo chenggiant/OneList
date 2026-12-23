@@ -1,10 +1,10 @@
 import type { MouseEvent, ReactNode } from 'react'
-import type { Mark, Node, NodeId, RichText } from '../domain'
+import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
 import type { Query } from '../search'
 import { referenceTitle, safeHref } from './richText'
 
 type VElement = {
-  tag: 'b' | 'i' | 'u' | 'a' | 'span' | 'mark'
+  tag: 'b' | 'i' | 'u' | 'code' | 'a' | 'span' | 'mark'
   props: Record<string, unknown>
   children: VChild[]
 }
@@ -16,8 +16,9 @@ const KIND_ORDER: Record<Mark['kind'], number> = {
   bold: 2,
   italic: 3,
   underline: 4,
-  tag: 5,
-  mention: 6,
+  code: 5,
+  tag: 6,
+  mention: 7,
 }
 
 function sameProps(a: Record<string, unknown>, b: Record<string, unknown>) {
@@ -64,6 +65,7 @@ function toReact(children: VChild[], prefix: string): ReactNode[] {
     if (child.tag === 'b') return <b key={key} {...props}>{toReact(child.children, key)}</b>
     if (child.tag === 'i') return <i key={key} {...props}>{toReact(child.children, key)}</i>
     if (child.tag === 'u') return <u key={key} {...props}>{toReact(child.children, key)}</u>
+    if (child.tag === 'code') return <code key={key} {...props}>{toReact(child.children, key)}</code>
     if (child.tag === 'mark') return <mark key={key} {...props}>{toReact(child.children, key)}</mark>
     return <span key={key} {...props}>{toReact(child.children, key)}</span>
   })
@@ -73,19 +75,26 @@ function anchorForReference(
   doc: RichText,
   mark: Extract<Mark, { kind: 'reference' }>,
   nodes: ReadonlyMap<NodeId, Node>,
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>,
   onNavigate?: (nodeId: NodeId) => void,
+  staticOnly = false,
 ): VElement {
   const title = referenceTitle(doc, mark, nodes)
   const raw = doc.text.slice(mark.start, mark.end)
+  if (staticOnly) {
+    return { tag: 'span', props: { className: 'internal-link' }, children: [title] }
+  }
+  const targetPlacementId = placementByNode?.get(mark.target)
   const props: Record<string, unknown> = {
     className: 'internal-link',
     'data-testid': 'internal-link',
     'data-node-id': mark.target,
-    href: '#/',
+    href: targetPlacementId ? '#/' + targetPlacementId : '#/',
     title: raw,
   }
   if (onNavigate) {
     props.onClick = (event: MouseEvent<HTMLAnchorElement>) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       event.preventDefault()
       event.stopPropagation()
       onNavigate(mark.target)
@@ -128,18 +137,22 @@ function tagElement(
   kind: 'tag' | 'mention',
   matched: boolean,
   onToggleTag?: (token: string) => void,
+  tagColors?: ReadonlyMap<string, string>,
+  onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void,
 ): VElement {
   const sigil = raw[0] ?? (kind === 'tag' ? '#' : '@')
   const body = raw.slice(1)
+  const color = tagColors?.get(raw.toLowerCase())
   const props: Record<string, unknown> = {
-    className: `${kind} inline-tag${matched ? ' tag-match' : ''}`,
+    className: `${kind} inline-tag${color ? ` tag-colored tag-color-${color}` : ''}${matched ? ' tag-match' : ''}`,
     'data-testid': 'inline-tag',
     'data-token': raw,
+    'data-tag-color': color || undefined,
     title: `Filter ${raw}`,
   }
   if (onToggleTag) {
     props.onMouseDown = (event: MouseEvent<HTMLSpanElement>) => {
-      if (event.ctrlKey || event.metaKey) return
+      if (event.ctrlKey || event.metaKey || event.button !== 0) return
       event.preventDefault()
       event.stopPropagation()
     }
@@ -150,13 +163,45 @@ function tagElement(
       onToggleTag(raw)
     }
   }
+  if (onOpenTagColor) {
+    props.onContextMenu = (event: MouseEvent<HTMLSpanElement>) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const rect = event.currentTarget.getBoundingClientRect()
+      onOpenTagColor(raw, { left: rect.left, bottom: rect.bottom })
+    }
+  }
+  const children: VChild[] = [
+    { tag: 'span', props: { className: 'tag-sigil' }, children: [sigil] },
+    { tag: 'span', props: { className: 'tag-text' }, children: [body] },
+  ]
+  if (onOpenTagColor) {
+    children.push({
+      tag: 'span',
+      props: {
+        className: 'tag-color-trigger',
+        'data-testid': 'tag-color-trigger',
+        role: 'button',
+        'aria-label': `Colorize ${raw}`,
+        title: `Colorize ${raw}`,
+        onMouseDown: (event: MouseEvent<HTMLSpanElement>) => {
+          event.preventDefault()
+          event.stopPropagation()
+        },
+        onClick: (event: MouseEvent<HTMLSpanElement>) => {
+          event.preventDefault()
+          event.stopPropagation()
+          const rect = event.currentTarget.getBoundingClientRect()
+          onOpenTagColor(raw, { left: rect.left, bottom: rect.bottom })
+        },
+      },
+      children: [],
+    })
+  }
   return {
     tag: 'span',
     props,
-    children: [
-      { tag: 'span', props: { className: 'tag-sigil' }, children: [sigil] },
-      { tag: 'span', props: { className: 'tag-text' }, children: [body] },
-    ],
+    children,
   }
 }
 
@@ -166,6 +211,10 @@ export function buildPreviewNodes(
   onNavigate?: (nodeId: NodeId) => void,
   searchQuery?: Query,
   onToggleTag?: (token: string) => void,
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>,
+  staticOnly = false,
+  tagColors?: ReadonlyMap<string, string>,
+  onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void,
 ) {
   const boundaries = new Set<number>([0, doc.text.length])
   for (const mark of doc.marks) {
@@ -180,7 +229,7 @@ export function buildPreviewNodes(
     const end = points[index + 1]
     if (end <= start) continue
     const category = (mark: Mark) =>
-      mark.kind === 'reference' ? 3 : mark.kind === 'link' ? 2 : (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline') ? 0 : 1
+      mark.kind === 'reference' ? 3 : mark.kind === 'link' ? 2 : (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code') ? 0 : 1
     const active = doc.marks
       .filter(mark => mark.start <= start && mark.end >= end)
       .sort((a, b) => {
@@ -197,11 +246,12 @@ export function buildPreviewNodes(
 
     if (reference) {
       if (start !== reference.start) continue
-      let content: VChild = anchorForReference(doc, reference, nodes, onNavigate)
+      let content: VChild = anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly)
       for (const mark of active) {
         if (mark.kind === 'bold') content = wrap(content, 'b')
         else if (mark.kind === 'italic') content = wrap(content, 'i')
         else if (mark.kind === 'underline') content = wrap(content, 'u')
+        else if (mark.kind === 'code') content = wrap(content, 'code', { className: 'inline-code' })
       }
       appendChild(children, content)
       continue
@@ -216,7 +266,7 @@ export function buildPreviewNodes(
         || (tagMark.kind === 'mention' && searchQuery?.mentions.includes(normalized))
         || textTerms.some(term => raw.toLowerCase().includes(term)),
       )
-      appendChild(children, tagElement(raw, tagMark.kind, matched, onToggleTag))
+      appendChild(children, tagElement(raw, tagMark.kind, matched, onToggleTag, tagColors, onOpenTagColor))
       continue
     }
 
@@ -228,16 +278,19 @@ export function buildPreviewNodes(
         if (mark.kind === 'bold') content = wrap(content, 'b')
         else if (mark.kind === 'italic') content = wrap(content, 'i')
         else if (mark.kind === 'underline') content = wrap(content, 'u')
+        else if (mark.kind === 'code') content = wrap(content, 'code', { className: 'inline-code' })
         else if (mark.kind === 'link') {
           const href = safeHref(mark.href)
           if (href) {
-            content = wrap(content, 'a', {
-              className: 'external-link',
-              'data-testid': 'external-link',
-              href,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-            })
+            content = staticOnly
+              ? wrap(content, 'span', { className: 'external-link' })
+              : wrap(content, 'a', {
+                  className: 'external-link',
+                  'data-testid': 'external-link',
+                  href,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                })
           }
         }
       }
@@ -250,17 +303,33 @@ export function buildPreviewNodes(
 type Props = {
   doc: RichText
   nodes: ReadonlyMap<NodeId, Node>
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>
+  tagColors?: ReadonlyMap<string, string>
   searchQuery?: Query
   onNavigate?: (nodeId: NodeId) => void
   onToggleTag?: (token: string) => void
+  onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
 }
 
-export function RichPreview({ doc, nodes, searchQuery, onNavigate, onToggleTag }: Props) {
+export function RichPreview({
+  doc,
+  nodes,
+  placementByNode,
+  tagColors,
+  searchQuery,
+  onNavigate,
+  onToggleTag,
+  onOpenTagColor,
+}: Props) {
   const hasSearchText = Boolean(searchQuery?.text.length)
   if (!doc.marks.length && !hasSearchText) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
-      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag), 'rich')}
+      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor), 'rich')}
     </div>
   )
+}
+
+export function renderInlineRichText(doc: RichText, nodes: ReadonlyMap<NodeId, Node>): ReactNode[] {
+  return toReact(buildPreviewNodes(doc, nodes, undefined, undefined, undefined, undefined, true), 'inline')
 }

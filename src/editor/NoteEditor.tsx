@@ -5,9 +5,12 @@ type Props = {
   placementId: string
   text: string
   searchQuery?: Query
+  tagColors?: ReadonlyMap<string, string>
   onChange: (value: string, after: { start: number; end: number }) => void
   onExit: (reason: 'escape' | 'shiftEnter') => void
+  onNavigate?: (direction: 'up' | 'down' | 'left' | 'right', column: number) => void
   onToggleTag?: (token: string) => void
+  onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
 }
 
 function resize(textarea: HTMLTextAreaElement) {
@@ -23,6 +26,8 @@ function renderNotePreview(
   text: string,
   searchQuery: Query | undefined,
   onToggleTag: ((token: string) => void) | undefined,
+  tagColors: ReadonlyMap<string, string> | undefined,
+  onOpenTagColor: ((tag: string, rect: { left: number; bottom: number }) => void) | undefined,
 ): ReactNode[] | null {
   if (!text) return null
   const extracted = text.includes('#') || text.includes('@') ? extractTokens(text) : null
@@ -71,15 +76,17 @@ function renderNotePreview(
     } else {
       const sigil = span.raw[0]
       const body = span.raw.slice(1)
+      const color = tagColors?.get(span.raw.toLowerCase())
       nodes.push(
         <span
           key={`nt-${index}`}
-          className={`${span.kind} inline-tag${span.matched ? ' tag-match' : ''}`}
+          className={`${span.kind} inline-tag${color ? ` tag-colored tag-color-${color}` : ''}${span.matched ? ' tag-match' : ''}`}
           data-testid="inline-tag"
           data-token={span.raw}
+          data-tag-color={color || undefined}
           title={`Filter ${span.raw}`}
           onMouseDown={event => {
-            if (event.ctrlKey || event.metaKey) return
+            if (event.ctrlKey || event.metaKey || event.button !== 0) return
             event.preventDefault()
             event.stopPropagation()
           }}
@@ -88,6 +95,13 @@ function renderNotePreview(
             event.preventDefault()
             event.stopPropagation()
             onToggleTag?.(span.raw)
+          }}
+          onContextMenu={event => {
+            if (!onOpenTagColor) return
+            event.preventDefault()
+            event.stopPropagation()
+            const rect = event.currentTarget.getBoundingClientRect()
+            onOpenTagColor(span.raw, { left: rect.left, bottom: rect.bottom })
           }}
         >
           <span className="tag-sigil">{sigil}</span>
@@ -101,12 +115,12 @@ function renderNotePreview(
   return nodes
 }
 
-export function NoteEditor({ placementId, text, searchQuery, onChange, onExit, onToggleTag }: Props) {
+export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange, onExit, onNavigate, onToggleTag, onOpenTagColor }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
   const preview = useMemo(
-    () => renderNotePreview(text, searchQuery, onToggleTag),
-    [text, searchQuery, onToggleTag],
+    () => renderNotePreview(text, searchQuery, onToggleTag, tagColors, onOpenTagColor),
+    [text, searchQuery, onToggleTag, tagColors, onOpenTagColor],
   )
 
   useLayoutEffect(() => {
@@ -151,6 +165,41 @@ export function NoteEditor({ placementId, text, searchQuery, onChange, onExit, o
             event.preventDefault()
             event.stopPropagation()
             onExit('shiftEnter')
+            return
+          }
+          if (!onNavigate || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return
+          const element = event.currentTarget
+          const start = element.selectionStart ?? 0
+          const end = element.selectionEnd ?? 0
+          if (start !== end) return
+          const value = element.value
+          if (event.key === 'ArrowUp') {
+            if (!value.slice(0, start).includes('\n')) {
+              event.preventDefault()
+              event.stopPropagation()
+              onNavigate('up', start)
+            }
+            return
+          }
+          if (event.key === 'ArrowDown') {
+            if (!value.slice(end).includes('\n')) {
+              event.preventDefault()
+              event.stopPropagation()
+              const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1
+              onNavigate('down', start - lineStart)
+            }
+            return
+          }
+          if (event.key === 'ArrowLeft' && start === 0) {
+            event.preventDefault()
+            event.stopPropagation()
+            onNavigate('left', 0)
+            return
+          }
+          if (event.key === 'ArrowRight' && end === value.length) {
+            event.preventDefault()
+            event.stopPropagation()
+            onNavigate('right', 0)
           }
         }}
       />

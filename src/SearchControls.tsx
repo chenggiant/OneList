@@ -6,12 +6,60 @@ import {
   removeQueryToken,
   replaceTokenAtCaret,
   suggestionsFor,
+  toggleQueryToken,
   tokenAtCaret,
   type HighlightPart,
   type Query,
 } from './search'
 import { Icon } from './icons'
 import './search-controls.css'
+
+const SEARCH_OPERATORS = [
+  'is:complete',
+  'is:incomplete',
+  'is:mirror',
+  'is:backlinks',
+  'is:board',
+  'is:code-block',
+  'has:note',
+  'has:file',
+  'has:image',
+  'in:note:',
+] as const
+
+const SEARCH_FILTER_PRESETS: Array<{ label: string; token: string; matches: string[] }> = [
+  { label: 'Completed', token: 'is:complete', matches: ['is:complete', 'is:completed'] },
+  { label: 'Incomplete', token: '-is:complete', matches: ['-is:complete', '-is:completed', 'is:incomplete', 'is:open', 'is:todo'] },
+  { label: 'Has note', token: 'has:note', matches: ['has:note', 'in:note'] },
+  { label: 'Has file', token: 'has:file', matches: ['has:file', 'has:attachment'] },
+  { label: 'Has image', token: 'has:image', matches: ['has:image'] },
+  { label: 'Mirrored', token: 'is:mirror', matches: ['is:mirror', 'is:mirrored'] },
+  { label: 'Has backlinks', token: 'is:backlinks', matches: ['is:backlinks', 'is:backlink'] },
+  { label: 'Board', token: 'is:board', matches: ['is:board'] },
+  { label: 'Code block', token: 'is:code-block', matches: ['is:code-block', 'is:codeblock', 'is:code'] },
+]
+
+function operatorTokenAtCaret(raw: string, caret: number) {
+  const pos = Math.max(0, Math.min(caret, raw.length))
+  const before = raw.slice(0, pos)
+  const match = /(^|\s)(-?(?:is|has|in):[^\s]*)$/i.exec(before)
+  if (!match) return null
+  const rawPrefix = match[2]
+  const start = pos - rawPrefix.length
+  let end = pos
+  while (end < raw.length && !/\s/.test(raw[end])) end++
+  const negated = rawPrefix.startsWith('-')
+  const base = (negated ? rawPrefix.slice(1) : rawPrefix).toLowerCase()
+  const pool = negated
+    ? SEARCH_OPERATORS.filter((op) => !op.startsWith('in:')).map((op) => '-' + op)
+    : [...SEARCH_OPERATORS]
+  const items = pool.filter((op) => {
+    const candidate = negated ? op.slice(1) : op
+    return candidate.startsWith(base) && candidate !== base
+  })
+  if (!items.length) return null
+  return { start, end, items }
+}
 
 type SearchControlsProps = {
   value: string
@@ -20,6 +68,8 @@ type SearchControlsProps = {
   query: Query
   showCompleted: boolean
   onShowCompletedChange: (value: boolean) => void
+  isStarredSearch?: boolean
+  onToggleStarSearch?: () => void
 }
 
 export function SearchControls({
@@ -29,21 +79,50 @@ export function SearchControls({
   query,
   showCompleted,
   onShowCompletedChange,
+  isStarredSearch,
+  onToggleStarSearch,
 }: SearchControlsProps) {
+  const container = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const pendingCaret = useRef<number | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [dismissedValue, setDismissedValue] = useState<string | null>(null)
   const [caret, setCaret] = useState<number | null>(null)
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false)
   const resolvedCaret = Math.min(caret ?? value.length, value.length)
   const trailing = useMemo(() => tokenAtCaret(value, resolvedCaret), [value, resolvedCaret])
-  const suggestions = useMemo(
-    () => (trailing ? suggestionsFor(workspace, trailing.kind, trailing.prefix) : []),
-    [trailing, workspace],
+  const operatorMatch = useMemo(
+    () => (trailing ? null : operatorTokenAtCaret(value, resolvedCaret)),
+    [trailing, value, resolvedCaret],
   )
-  const open = suggestions.length > 0 && dismissedValue !== value
+  const suggestions = useMemo(
+    () => (trailing ? suggestionsFor(workspace, trailing.kind, trailing.prefix) : operatorMatch?.items ?? []),
+    [trailing, operatorMatch, workspace],
+  )
+  const open = suggestions.length > 0 && dismissedValue !== value && !filterMenuOpen
   const active = open ? Math.min(activeIndex, suggestions.length - 1) : -1
   useEffect(() => setActiveIndex(0), [value])
+  useEffect(() => {
+    if (!filterMenuOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof globalThis.Node && container.current?.contains(target)) return
+      setFilterMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setFilterMenuOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [filterMenuOpen])
   useEffect(() => {
     const syncSelection = () => {
       const element = input.current
@@ -72,6 +151,18 @@ export function SearchControls({
   }
 
   function choose(suggestion: string) {
+    if (!trailing && operatorMatch) {
+      const before = value.slice(0, operatorMatch.start)
+      const after = value.slice(operatorMatch.end)
+      const addSpace = !suggestion.endsWith(':') && (after.length === 0 || !/^\s/.test(after))
+      const nextValue = before + suggestion + (addSpace ? ' ' : '') + after
+      const nextCaret = before.length + suggestion.length + (addSpace ? 1 : 0)
+      pendingCaret.current = nextCaret
+      setCaret(nextCaret)
+      setDismissedValue(nextValue)
+      onChange(nextValue)
+      return
+    }
     const replaced = replaceTokenAtCaret(value, resolvedCaret, suggestion)
     pendingCaret.current = replaced.caret
     setCaret(replaced.caret)
@@ -84,12 +175,16 @@ export function SearchControls({
   }
 
   const hasValue = value.trim().length > 0
+  const activeTokenSet = useMemo(
+    () => new Set(query.tokens.map((token) => token.raw.toLowerCase())),
+    [query.tokens],
+  )
   const filterTokens = query.tokens
     .map((token, index) => ({ token, index }))
-    .filter(({ token }) => token.kind !== 'or')
+    .filter(({ token }) => token.kind !== 'or' && token.kind !== 'nested')
 
   return (
-    <div className="search-controls" data-testid="search-controls">
+    <div ref={container} className="search-controls" data-testid="search-controls">
       <div className={'search-field' + (hasValue ? ' active' : '')}>
         <Icon name="search" size={14} />
         <input
@@ -119,15 +214,49 @@ export function SearchControls({
                 choose(suggestions[active])
               } else if (event.key === 'Escape') {
                 event.preventDefault()
+                event.stopPropagation()
+                event.nativeEvent.stopPropagation()
                 setDismissedValue(value)
               }
             } else if (event.key === 'Escape') {
               event.preventDefault()
+              event.stopPropagation()
+              event.nativeEvent.stopPropagation()
+              if (filterMenuOpen) {
+                setFilterMenuOpen(false)
+                return
+              }
               if (value) update('')
               event.currentTarget.blur()
             }
           }}
         />
+        <button
+          type="button"
+          className={'search-filter-toggle' + (filterMenuOpen ? ' active' : '')}
+          data-testid="search-filters-button"
+          aria-expanded={filterMenuOpen}
+          aria-label="Search filters"
+          title="Search filters"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => setFilterMenuOpen((previous) => !previous)}
+        >
+          <Icon name="sliders" size={13} />
+        </button>
+        {hasValue && onToggleStarSearch && (
+          <button
+            type="button"
+            className={'search-star' + (isStarredSearch ? ' starred' : '')}
+            data-testid="star-search-button"
+            aria-pressed={Boolean(isStarredSearch)}
+            aria-label={isStarredSearch ? 'Unstar search' : 'Star search'}
+            title={isStarredSearch ? 'Unstar search' : 'Star search'}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onToggleStarSearch}
+          >
+            <Icon name="star" size={14} filled={isStarredSearch} />
+          </button>
+        )}
         {value.length > 0 && (
           <button
             type="button"
@@ -154,6 +283,39 @@ export function SearchControls({
       >
         <Icon name="check" size={17} />
       </button>
+      {filterMenuOpen && (
+        <div
+          className="search-filter-menu"
+          role="menu"
+          aria-label="Search filters"
+          data-testid="search-filter-menu"
+        >
+          <div className="search-filter-menu-header">Filter search</div>
+          {SEARCH_FILTER_PRESETS.map((preset) => {
+            const isActive = preset.matches.some((token) => activeTokenSet.has(token))
+            return (
+              <button
+                key={preset.token}
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={isActive}
+                className={'search-filter-item' + (isActive ? ' active' : '')}
+                data-testid="search-filter-option"
+                data-filter-token={preset.token}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const matchedExisting = preset.matches.find((token) => activeTokenSet.has(token))
+                  update(toggleQueryToken(value, matchedExisting ?? preset.token))
+                  input.current?.focus()
+                }}
+              >
+                <span>{preset.label}</span>
+                <code className="search-filter-code">{preset.token}</code>
+              </button>
+            )
+          })}
+        </div>
+      )}
       {open && (
         <div className="search-suggestions" role="listbox" aria-label="Tag and mention suggestions" data-testid="search-suggestions">
           {suggestions.map((suggestion, index) => (

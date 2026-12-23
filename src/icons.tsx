@@ -36,6 +36,10 @@ const paths = {
   bullet: 'M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
   doc: 'M5 3h10l4 4v14H5ZM14 3v5h5M9 12h6m-6 4h5',
   edit: 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4',
+  expandFull: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  external: 'M14 4h6v6M10 14 20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5',
+  paperclip: 'm21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.6 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5',
+  sliders: 'M4 7h16M7 12h10M10 17h4',
 }
 
 export type Glyph = keyof typeof paths
@@ -94,7 +98,7 @@ export function BulletMark({ mirrored = false }: { mirrored?: boolean }) {
   }
   return (
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18">
-      <circle cx="9" cy="9" r="3.4" fill="currentColor" />
+      <circle cx="9" cy="9" r="3.5" fill="currentColor" />
     </svg>
   )
 }

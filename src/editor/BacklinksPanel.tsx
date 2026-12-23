@@ -1,67 +1,69 @@
 import { useEffect, useState } from 'react'
-import type { Node, NodeId } from '../domain'
-
-type Backlink = {
-  source_node_id: string
-  target_node_id: string
-  start_offset: number
-  end_offset: number
-  display_text: string
-}
+import type { BacklinkEntry, Node, NodeId, PlacementId, Workspace } from '../domain'
+import { InlineBacklinks } from './InlineBacklinks'
 
 type Props = {
   nodeId: NodeId
+  workspace: Workspace
   nodes: ReadonlyMap<NodeId, Node>
   revision: unknown
+  prefetched?: readonly BacklinkEntry[]
   onOpenSource: (nodeId: NodeId) => void
+  onZoom: (placementId: PlacementId) => void
 }
 
-export function BacklinksPanel({ nodeId, nodes, revision, onOpenSource }: Props) {
-  const [links, setLinks] = useState<Backlink[]>([])
-  const [loaded, setLoaded] = useState(false)
+export function BacklinksPanel({
+  nodeId,
+  workspace,
+  nodes,
+  revision,
+  prefetched,
+  onOpenSource,
+  onZoom,
+}: Props) {
+  const [links, setLinks] = useState<BacklinkEntry[]>(() => (prefetched ? [...prefetched] : []))
+  const [loaded, setLoaded] = useState(Boolean(prefetched))
+
+  useEffect(() => {
+    if (prefetched) {
+      setLinks([...prefetched])
+      setLoaded(true)
+    }
+  }, [prefetched])
 
   useEffect(() => {
     let active = true
     fetch('/api/nodes/' + encodeURIComponent(nodeId) + '/backlinks', { headers: { Accept: 'application/json' } })
-      .then(response => response.ok ? response.json() : Promise.reject(Error('Unable to load backlinks')))
-      .then((data: Backlink[]) => {
+      .then(response => (response.ok ? response.json() : Promise.reject(Error('Unable to load backlinks'))))
+      .then((data: BacklinkEntry[]) => {
         if (!active) return
         setLinks(Array.isArray(data) ? data : [])
         setLoaded(true)
       })
       .catch(() => {
         if (!active) return
-        setLinks([])
+        if (!prefetched) setLinks([])
         setLoaded(true)
       })
-    return () => { active = false }
+    return () => {
+      active = false
+    }
   }, [nodeId, revision])
 
   if (!loaded || links.length === 0) return null
 
   return (
-    <section className="backlinks" data-testid="backlinks" aria-label="Backlinks">
-      <h2>Backlinks ({links.length})</h2>
-      <ul>
-        {links.map(link => {
-          const source = nodes.get(link.source_node_id as NodeId)
-          const title = source?.text.text || 'Untitled'
-          return (
-            <li key={link.source_node_id + ':' + link.start_offset}>
-              <button
-                type="button"
-                data-testid="backlink-item"
-                data-source-node-id={link.source_node_id}
-                title={link.display_text}
-                onClick={() => onOpenSource(link.source_node_id as NodeId)}
-              >
-                <span className="backlink-title">{title}</span>
-                <span className="backlink-ref">{link.display_text}</span>
-              </button>
-            </li>
-          )
-        })}
-      </ul>
-    </section>
+    <div className="wf-zoomed-backlinks">
+      <InlineBacklinks
+        entries={links}
+        workspace={workspace}
+        nodes={nodes}
+        depth={0}
+        defaultOpen
+        testId="backlinks"
+        onOpenSource={onOpenSource}
+        onZoom={onZoom}
+      />
+    </div>
   )
 }

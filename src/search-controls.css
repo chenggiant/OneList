@@ -9,11 +9,11 @@
 .search-field {
   display: flex;
   align-items: center;
-  gap: 7px;
-  width: 210px;
+  gap: 6px;
+  width: 230px;
   height: 34px;
-  padding: 0 11px;
-  margin-right: 4px;
+  padding: 0 10px 0 11px;
+  margin-right: 6px;
   border: 1px solid var(--wf-border-secondary);
   border-radius: 20px;
   background: var(--wf-bg-primary);
@@ -30,7 +30,7 @@
 .search-field input {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 16px;
   color: var(--wf-text-primary);
   padding: 0;
@@ -42,6 +42,78 @@
 
 .search-field input::-webkit-search-cancel-button {
   display: none;
+}
+
+.search-filter-toggle {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--wf-text-tertiary);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.search-filter-toggle:hover,
+.search-filter-toggle.active {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+}
+
+.search-filter-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 230px;
+  padding: 6px;
+  border: 1px solid var(--wf-border-secondary);
+  border-radius: 8px;
+  background: var(--wf-bg-primary);
+  box-shadow: var(--wf-shadow-m);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.search-filter-menu-header {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--wf-text-tertiary);
+}
+
+.search-filter-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 13px;
+  color: var(--wf-text-primary);
+  text-align: left;
+}
+
+.search-filter-item:hover {
+  background: var(--wf-gray-200);
+}
+
+.search-filter-item.active {
+  background: rgba(73, 186, 242, 0.14);
+  color: var(--wf-text-primary);
+  font-weight: 500;
+}
+
+.search-filter-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--wf-text-tertiary);
 }
 
 .search-clear {
@@ -88,7 +160,8 @@
 .filter-pill.excluded,
 .filter-pill.excludedTag,
 .filter-pill.excludedMention,
-.filter-pill.excludedCompletion {
+.filter-pill.excludedCompletion,
+.filter-pill.excludedProperty {
   text-decoration: line-through;
 }
 

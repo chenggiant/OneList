@@ -51,6 +51,7 @@ function sameMark(a: Mark, b: Mark): boolean {
     case 'bold':
     case 'italic':
     case 'underline':
+    case 'code':
       return true
     case 'link':
       return b.kind === 'link' && a.href === b.href

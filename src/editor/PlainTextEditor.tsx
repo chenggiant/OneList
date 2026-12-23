@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type KeyboardEvent } from 'react'
-import { selectionOffset, selectionRect } from '../caret'
+import { restoreCaret, selectionOffset, selectionRect } from '../caret'
 
 export type LinkQueryState = {
   placementId: string
@@ -10,13 +10,45 @@ export type LinkQueryState = {
   rect: { left: number; top: number; bottom: number; right: number; width: number; height: number }
 }
 
+export type MirrorQueryState = LinkQueryState
+export type SlashQueryState = LinkQueryState
+export type PastedLine = { text: string; indent: number }
+
+export function parsePastedLines(raw: string): PastedLine[] {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const nonEmpty: Array<{ text: string; spaces: number }> = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let spaces = 0
+    for (const ch of line) {
+      if (ch === '\t') spaces += 2
+      else if (ch === ' ') spaces += 1
+      else break
+    }
+    const stripped = trimmed.replace(/^(?:[-*•]\s+)/, '')
+    nonEmpty.push({ text: stripped || trimmed, spaces })
+  }
+  if (nonEmpty.length < 2) return []
+  const minSpaces = Math.min(...nonEmpty.map(item => item.spaces))
+  return nonEmpty.map(item => ({
+    text: item.text,
+    indent: Math.floor((item.spaces - minSpaces) / 2),
+  }))
+}
+
 type Props = {
   placementId: string
   nodeId: string
   text: string
+  isCodeBlock?: boolean
   onInput: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>, composing: boolean, currentText: string) => void
   onLinkQuery: (state: LinkQueryState | null) => void
+  onMirrorQuery?: (state: MirrorQueryState | null) => void
+  onSlashQuery?: (state: SlashQueryState | null) => void
+  onPasteFiles?: (files: File[]) => void
+  onPasteLines?: (lines: PastedLine[]) => void
   onSuggest?: (text: string, caret: number) => void
   onBlur?: () => void
 }
@@ -37,7 +69,80 @@ export function linkQuery(text: string, caret: number) {
   return { tokenStart, tokenEnd: caret, query }
 }
 
-export function PlainTextEditor({ placementId, nodeId, text, onInput, onKeyDown, onLinkQuery, onSuggest, onBlur }: Props) {
+export function mirrorQuery(text: string, caret: number) {
+  const prefix = text.slice(0, caret)
+  const tokenStart = prefix.lastIndexOf('((')
+  if (tokenStart < 0) return null
+  const query = text.slice(tokenStart + 2, caret)
+  if (query.includes('))') || query.includes('((') || query.includes('\n')) return null
+  const tail = text.slice(caret)
+  const close = tail.indexOf('))')
+  if (close >= 0) {
+    const nextOpen = tail.indexOf('((')
+    const newline = tail.indexOf('\n')
+    if ((nextOpen < 0 || close < nextOpen) && (newline < 0 || close < newline)) return null
+  }
+  return { tokenStart, tokenEnd: caret, query }
+}
+
+export function slashQuery(text: string, caret: number) {
+  const prefix = text.slice(0, caret)
+  const match = /(?:^|\s)(\/([a-zA-Z]*(?: [a-zA-Z]*)?))$/.exec(prefix)
+  if (!match) return null
+  const raw = match[1]
+  const cmd = match[2]
+  const tokenStart = caret - raw.length
+  return { tokenStart, tokenEnd: caret, query: cmd }
+}
+
+export function syncPlainContentDom(element: HTMLElement, text: string, isCodeBlock: boolean) {
+  if (!isCodeBlock) {
+    if (element.textContent === text && element.children.length === 0) return
+    const focused = document.activeElement === element
+    const saved = focused ? selectionOffset() : null
+    element.textContent = text
+    if (saved) {
+      const placementId = element.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
+      if (placementId) restoreCaret(placementId, saved.start, saved.end)
+    }
+    return
+  }
+  const needsSentinel = text.endsWith('\n')
+  const last = element.lastChild
+  const hasSentinel = Boolean(last instanceof HTMLBRElement && last.dataset.codeSentinel === 'true')
+  if (element.textContent === text) {
+    if (needsSentinel && !hasSentinel) {
+      const br = document.createElement('br')
+      br.dataset.codeSentinel = 'true'
+      element.appendChild(br)
+    } else if (!needsSentinel && hasSentinel && last) {
+      last.remove()
+    }
+    return
+  }
+  element.textContent = text
+  if (needsSentinel) {
+    const br = document.createElement('br')
+    br.dataset.codeSentinel = 'true'
+    element.appendChild(br)
+  }
+}
+
+export function PlainTextEditor({
+  placementId,
+  nodeId,
+  text,
+  isCodeBlock = false,
+  onInput,
+  onKeyDown,
+  onLinkQuery,
+  onMirrorQuery,
+  onSlashQuery,
+  onPasteFiles,
+  onPasteLines,
+  onSuggest,
+  onBlur,
+}: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const composing = useRef(false)
   const before = useRef<{ start: number; end: number } | undefined>(undefined)
@@ -45,30 +150,42 @@ export function PlainTextEditor({ placementId, nodeId, text, onInput, onKeyDown,
   useLayoutEffect(() => {
     const element = ref.current
     if (!element || composing.current) return
-    if (element.textContent !== text) element.textContent = text
-  }, [text])
+    syncPlainContentDom(element, text, isCodeBlock)
+  }, [text, isCodeBlock])
 
-  function publishLinkQuery(value: string, caret: number) {
-    const query = linkQuery(value, caret)
-    if (!query) {
-      onLinkQuery(null)
+  function publishTrigger(
+    parsed: { tokenStart: number; tokenEnd: number; query: string } | null,
+    emit: ((state: LinkQueryState | null) => void) | undefined,
+  ) {
+    if (!emit) return
+    if (!parsed) {
+      emit(null)
       return
     }
     const rect = selectionRect()
     if (!rect) {
-      onLinkQuery(null)
+      emit(null)
       return
     }
-    onLinkQuery({
+    emit({
       placementId,
       nodeId,
-      ...query,
+      ...parsed,
       rect: { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right, width: rect.width, height: rect.height },
     })
   }
 
   function publishTextState(value: string, caret: number) {
-    publishLinkQuery(value, caret)
+    if (isCodeBlock) {
+      onLinkQuery(null)
+      onMirrorQuery?.(null)
+      onSlashQuery?.(null)
+      onSuggest?.('', 0)
+      return
+    }
+    publishTrigger(linkQuery(value, caret), onLinkQuery)
+    publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
+    publishTrigger(slashQuery(value, caret), onSlashQuery)
     onSuggest?.(value, caret)
   }
 
@@ -88,13 +205,55 @@ export function PlainTextEditor({ placementId, nodeId, text, onInput, onKeyDown,
         onKeyDown(event, composing.current, event.currentTarget.textContent ?? '')
       }}
       onKeyUp={event => {
-        if (composing.current || event.nativeEvent.isComposing || event.key === 'Escape') return
-        onSuggest?.(event.currentTarget.textContent ?? '', selectionOffset().end)
+        if (composing.current || event.nativeEvent.isComposing || event.key === 'Escape' || isCodeBlock) return
+        const value = event.currentTarget.textContent ?? ''
+        const caret = selectionOffset().end
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+          publishTrigger(linkQuery(value, caret), onLinkQuery)
+          publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
+          publishTrigger(slashQuery(value, caret), onSlashQuery)
+        }
+        onSuggest?.(value, caret)
+      }}
+      onPaste={event => {
+        const files = event.clipboardData?.files
+        if (files && files.length > 0 && onPasteFiles) {
+          event.preventDefault()
+          onPasteFiles(Array.from(files))
+          return
+        }
+        if (isCodeBlock) {
+          const raw = (event.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
+          event.preventDefault()
+          const element = event.currentTarget
+          const currentValue = element.textContent ?? ''
+          const sel = selectionOffset()
+          const nextValue = currentValue.slice(0, sel.start) + raw + currentValue.slice(sel.end)
+          const nextCaret = sel.start + raw.length
+          syncPlainContentDom(element, nextValue, true)
+          restoreCaret(placementId, nextCaret, nextCaret)
+          const after = { start: nextCaret, end: nextCaret }
+          onInput(nextValue, sel, after)
+          before.current = after
+          return
+        }
+        if (onPasteLines) {
+          const raw = event.clipboardData?.getData('text/plain') ?? ''
+          if (raw.includes('\n')) {
+            const parsed = parsePastedLines(raw)
+            if (parsed.length >= 2) {
+              event.preventDefault()
+              onPasteLines(parsed)
+            }
+          }
+        }
       }}
       onBlur={() => onBlur?.()}
       onCompositionStart={() => {
         composing.current = true
         onLinkQuery(null)
+        onMirrorQuery?.(null)
+        onSlashQuery?.(null)
         onSuggest?.('', 0)
       }}
       onCompositionEnd={event => {

@@ -1,10 +1,10 @@
 import type { Mark, Node, NodeId, RichText } from '../domain'
 
-export type FormatKind = 'bold' | 'italic' | 'underline'
+export type FormatKind = 'bold' | 'italic' | 'underline' | 'code'
 export type TextRange = { start: number; end: number }
 export type TextDiff = { start: number; oldEnd: number; newEnd: number }
 
-const FORMAT_KINDS: FormatKind[] = ['bold', 'italic', 'underline']
+const FORMAT_KINDS: FormatKind[] = ['bold', 'italic', 'underline', 'code']
 
 export function diffText(oldText: string, newText: string): TextDiff {
   const min = Math.min(oldText.length, newText.length)
@@ -200,6 +200,23 @@ function covers(ranges: TextRange[], start: number, end: number) {
     if (position >= end) return true
   }
   return position >= end
+}
+
+export function hasActiveFormat(doc: RichText, kind: FormatKind, start: number, end: number): boolean {
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  if (to <= from) return false
+  return covers(formatRanges(doc, kind), from, to)
+}
+
+export function activeLinkInRange(doc: RichText, start: number, end: number): Extract<Mark, { kind: 'link' }> | null {
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  if (to <= from) return null
+  for (const mark of doc.marks) {
+    if (mark.kind === 'link' && mark.start < to && mark.end > from) return mark
+  }
+  return null
 }
 
 export function toggleFormat(doc: RichText, kind: FormatKind, start: number, end: number): RichText {

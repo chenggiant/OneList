@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
+import re
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
@@ -44,8 +49,41 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTING = os.environ.get("APP_ENV") == "test"
 PERSONAL_DATABASE = ROOT / "data" / "loomtree.sqlite3"
 DATABASE = Path(os.environ.get("LOOMTREE_DB", PERSONAL_DATABASE))
+UPLOADS_DIR = DATABASE.parent / f"{DATABASE.stem}_uploads"
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+SAFE_INLINE_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
 if TESTING and DATABASE.resolve() == PERSONAL_DATABASE.resolve():
     raise RuntimeError("Set LOOMTREE_DB to an isolated test database")
+
+
+def _safe_filename(raw: str) -> str:
+    name = Path(unquote(raw or "")).name.strip()
+    name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", name)
+    return name[:180] or "attachment.bin"
+
+
+def _attachment_dto(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "nodeId": row["node_id"],
+        "filename": row["filename"],
+        "mimeType": row["mime_type"],
+        "sizeBytes": row["size_bytes"],
+        "displayWidth": row["display_width"],
+        "url": f"/api/attachments/{row['id']}/content",
+        "createdAt": row["created_at"],
+    }
+
+
+def _starred_dto(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "placementId": row["placement_id"],
+        "query": row["query"],
+        "label": row["label"],
+        "createdAt": row["created_at"],
+    }
 
 
 def connect() -> sqlite3.Connection:
@@ -286,7 +324,7 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
             raise HTTPException(400, "Unknown node")
         db.execute("UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?", (None if row["completed_at"] else now(), now(), command["nodeId"]))
     elif op == "setLayoutMode":
-        if command["layoutMode"] not in {"list", "board"}:
+        if command["layoutMode"] not in {"list", "board", "code"}:
             raise HTTPException(400, "Invalid layout mode")
         db.execute("UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?", (command["layoutMode"], now(), command["nodeId"]))
     elif op == "createMirror":
@@ -465,6 +503,228 @@ def backlinks(node_id: str) -> list[dict[str, Any]]:
         return [dict(row) for row in db.execute("SELECT source_node_id, target_node_id, start_offset, end_offset, display_text FROM backlinks WHERE target_node_id = ? ORDER BY source_node_id, start_offset", (node_id,)).fetchall()]
 
 
+@app.get("/api/backlinks")
+def all_backlinks() -> list[dict[str, Any]]:
+    with transaction() as db:
+        return [
+            dict(row)
+            for row in db.execute(
+                "SELECT source_node_id, target_node_id, start_offset, end_offset, display_text "
+                "FROM backlinks ORDER BY target_node_id, source_node_id, start_offset"
+            ).fetchall()
+        ]
+
+
+@app.get("/api/attachments")
+def list_attachments() -> list[dict[str, Any]]:
+    with transaction() as db:
+        rows = db.execute("SELECT * FROM attachments ORDER BY created_at, id").fetchall()
+        return [_attachment_dto(row) for row in rows]
+
+
+@app.post("/api/nodes/{node_id}/attachments")
+async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type == "application/json":
+        payload = await request.json()
+        filename = _safe_filename(str(payload.get("filename") or "attachment.bin"))
+        mime_type = str(payload.get("mimeType") or "").strip().lower()
+        data_b64 = payload.get("dataBase64")
+        if not isinstance(data_b64, str):
+            raise HTTPException(400, "Missing attachment data")
+        try:
+            raw_bytes = base64.b64decode(data_b64, validate=True)
+        except Exception as error:
+            raise HTTPException(400, "Invalid base64 attachment") from error
+    else:
+        filename = _safe_filename(request.headers.get("x-filename") or "attachment.bin")
+        mime_type = content_type
+        raw_bytes = await request.body()
+
+    if not raw_bytes:
+        raise HTTPException(400, "Empty attachment")
+    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(413, "Attachment exceeds 25 MB limit")
+
+    if not mime_type or mime_type == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(filename)
+        mime_type = (guessed or "application/octet-stream").lower()
+
+    attachment_id = new_id()
+    storage_name = f"{attachment_id}_{filename}"
+    timestamp = now()
+    default_width = 480 if mime_type.startswith("image/") else None
+
+    with transaction() as db:
+        exists = db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if not exists:
+            raise HTTPException(404, "Unknown node")
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        target_path = UPLOADS_DIR / storage_name
+        target_path.write_bytes(raw_bytes)
+        db.execute(
+            "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (attachment_id, node_id, filename, mime_type, len(raw_bytes), storage_name, default_width, timestamp),
+        )
+        row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        return _attachment_dto(row)
+
+
+@app.get("/api/attachments/{attachment_id}/content")
+def get_attachment_content(attachment_id: str, download: int = 0) -> FileResponse:
+    with transaction() as db:
+        row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Attachment not found")
+    file_path = UPLOADS_DIR / row["storage_name"]
+    if not file_path.is_file():
+        raise HTTPException(404, "Attachment file missing")
+    mime_type = row["mime_type"] or "application/octet-stream"
+    inline = not download and mime_type in SAFE_INLINE_IMAGE_TYPES
+    disposition = "inline" if inline else "attachment"
+    return FileResponse(
+        path=file_path,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{row["filename"]}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.patch("/api/attachments/{attachment_id}")
+def update_attachment(attachment_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    width = body.get("displayWidth")
+    if width is not None:
+        if not isinstance(width, (int, float)) or isinstance(width, bool):
+            raise HTTPException(400, "Invalid displayWidth")
+        width = max(120, min(1200, int(round(width))))
+    with transaction() as db:
+        row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Attachment not found")
+        db.execute("UPDATE attachments SET display_width = ? WHERE id = ?", (width, attachment_id))
+        updated = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        return _attachment_dto(updated)
+
+
+@app.delete("/api/attachments/{attachment_id}")
+def delete_attachment(attachment_id: str) -> dict[str, bool]:
+    storage_name: str | None = None
+    with transaction() as db:
+        row = db.execute("SELECT storage_name FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Attachment not found")
+        storage_name = row["storage_name"]
+        db.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+    if storage_name:
+        file_path = UPLOADS_DIR / storage_name
+        if file_path.is_file():
+            try:
+                file_path.unlink()
+            except OSError:
+                pass
+    return {"ok": True}
+
+
+@app.get("/api/starred")
+def list_starred() -> list[dict[str, Any]]:
+    with transaction() as db:
+        rows = db.execute("SELECT * FROM starred_items ORDER BY created_at, id").fetchall()
+        return [_starred_dto(row) for row in rows]
+
+
+@app.post("/api/starred")
+def create_starred(body: dict[str, Any]) -> dict[str, Any]:
+    kind = body.get("kind")
+    if kind not in {"page", "search"}:
+        raise HTTPException(400, "Invalid starred kind")
+    placement_id = body.get("placementId")
+    query = str(body.get("query") or "").strip()
+    label = str(body.get("label") or "").strip()
+    if kind == "search" and not query:
+        raise HTTPException(400, "Starred search requires a query")
+    with transaction() as db:
+        if placement_id is not None:
+            exists = db.execute("SELECT 1 FROM placements WHERE id = ?", (placement_id,)).fetchone()
+            if not exists:
+                raise HTTPException(404, "Unknown placement")
+        if kind == "page":
+            existing = db.execute(
+                "SELECT * FROM starred_items WHERE kind = 'page' AND placement_id IS ?",
+                (placement_id,),
+            ).fetchone()
+        else:
+            existing = db.execute(
+                "SELECT * FROM starred_items WHERE kind = 'search' AND placement_id IS ? AND lower(query) = lower(?)",
+                (placement_id, query),
+            ).fetchone()
+        if existing:
+            return _starred_dto(existing)
+        star_id = new_id()
+        db.execute(
+            "INSERT INTO starred_items(id, kind, placement_id, query, label, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (star_id, kind, placement_id, query if kind == "search" else "", label, now()),
+        )
+        created = db.execute("SELECT * FROM starred_items WHERE id = ?", (star_id,)).fetchone()
+        return _starred_dto(created)
+
+
+@app.patch("/api/starred/{star_id}")
+def rename_starred(star_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    label = str(body.get("label") or "").strip()
+    with transaction() as db:
+        row = db.execute("SELECT * FROM starred_items WHERE id = ?", (star_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Starred item not found")
+        db.execute("UPDATE starred_items SET label = ? WHERE id = ?", (label, star_id))
+        updated = db.execute("SELECT * FROM starred_items WHERE id = ?", (star_id,)).fetchone()
+        return _starred_dto(updated)
+
+
+@app.delete("/api/starred/{star_id}")
+def delete_starred(star_id: str) -> dict[str, bool]:
+    with transaction() as db:
+        row = db.execute("SELECT 1 FROM starred_items WHERE id = ?", (star_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Starred item not found")
+        db.execute("DELETE FROM starred_items WHERE id = ?", (star_id,))
+    return {"ok": True}
+
+
+VALID_TAG_COLORS = {"red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "gray"}
+
+
+@app.get("/api/tag-colors")
+def list_tag_colors() -> dict[str, str]:
+    with transaction() as db:
+        rows = db.execute("SELECT tag, color FROM tag_colors ORDER BY tag").fetchall()
+        return {row["tag"]: row["color"] for row in rows}
+
+
+@app.put("/api/tag-colors")
+def upsert_tag_color(body: dict[str, Any]) -> dict[str, str]:
+    raw_tag = str(body.get("tag") or "").strip().lower()
+    if not raw_tag or raw_tag[0] not in {"#", "@"} or len(raw_tag) < 2:
+        raise HTTPException(400, "Invalid tag")
+    raw_color = body.get("color")
+    color = None if raw_color is None or str(raw_color).strip() == "" else str(raw_color).strip().lower()
+    if color is not None and color not in VALID_TAG_COLORS:
+        raise HTTPException(400, "Invalid tag color")
+    with transaction() as db:
+        if color is None:
+            db.execute("DELETE FROM tag_colors WHERE tag = ?", (raw_tag,))
+        else:
+            db.execute(
+                "INSERT INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(tag) DO UPDATE SET color = excluded.color, updated_at = excluded.updated_at",
+                (raw_tag, color, now()),
+            )
+        rows = db.execute("SELECT tag, color FROM tag_colors ORDER BY tag").fetchall()
+        return {row["tag"]: row["color"] for row in rows}
+
+
 @app.post("/api/history/undo")
 def undo() -> dict[str, Any]:
     with transaction() as db:
@@ -497,12 +757,17 @@ if TESTING:
     @app.post("/api/test/reset")
     def reset() -> dict[str, bool]:
         with transaction() as db:
+            db.execute("DELETE FROM tag_colors")
+            db.execute("DELETE FROM starred_items")
+            db.execute("DELETE FROM attachments")
             db.execute("DELETE FROM operation_typing")
             db.execute("DELETE FROM operations")
             db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
             db.execute("DELETE FROM placements WHERE kind <> 'root'")
             db.execute("DELETE FROM child_edges")
             db.execute("DELETE FROM nodes")
+        if UPLOADS_DIR.exists():
+            shutil.rmtree(UPLOADS_DIR, ignore_errors=True)
         return {"ok": True}
 
     @app.post("/api/test/seed")

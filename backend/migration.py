@@ -105,6 +105,33 @@ SCHEMA_STATEMENTS = [
 )""",
     """CREATE INDEX IF NOT EXISTS backlinks_target_idx
   ON backlinks(target_node_id, source_node_id)""",
+    """CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  storage_name TEXT NOT NULL,
+  display_width INTEGER NULL,
+  created_at TEXT NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS attachments_node_idx
+  ON attachments(node_id, created_at)""",
+    """CREATE TABLE IF NOT EXISTS starred_items (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('page', 'search')),
+  placement_id TEXT NULL REFERENCES placements(id) ON DELETE CASCADE,
+  query TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS starred_items_kind_idx
+  ON starred_items(kind, created_at)""",
+    """CREATE TABLE IF NOT EXISTS tag_colors (
+  tag TEXT PRIMARY KEY,
+  color TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)""",
 ]
 
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";"
@@ -119,6 +146,9 @@ REQUIRED_TABLES = {
     "operation_typing",
     "history_state",
     "backlinks",
+    "attachments",
+    "starred_items",
+    "tag_colors",
 }
 
 
@@ -287,7 +317,7 @@ def _decode_legacy_node(row: sqlite3.Row, timestamp: str) -> dict[str, Any]:
     layout_mode = data.get(
         "layoutMode", data.get("layout_mode", data.get("layout", "list"))
     )
-    if layout_mode not in {"list", "board"}:
+    if layout_mode not in {"list", "board", "code"}:
         layout_mode = "list"
     created_at = data.get("createdAt", data.get("created_at"))
     if not isinstance(created_at, str):
@@ -384,6 +414,8 @@ def _migrate_legacy(db: sqlite3.Connection, tables: set[str]) -> None:
     _validate_legacy_edges(child_rows, node_ids)
 
     for table in (
+        "starred_items",
+        "attachments",
         "backlinks",
         "operation_typing",
         "operations",

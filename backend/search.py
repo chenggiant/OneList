@@ -23,17 +23,31 @@ def _mask_ignored(text: str) -> str:
     return "".join(chars)
 
 
+def _is_emoji_char(char: str) -> bool:
+    code = ord(char)
+    if code in {0xFE0F, 0x200D, 0x20E3}:
+        return True
+    if 0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF:
+        return True
+    return unicodedata.category(char) in {"So", "Me"}
+
+
 def _is_token_char(char: str) -> bool:
     return (
         char.isalnum()
         or char == "_"
         or char == "-"
         or unicodedata.category(char).startswith("M")
+        or _is_emoji_char(char)
     )
 
 
 def _is_word_char(char: str) -> bool:
     return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+
+def _has_tag_content(value: str) -> bool:
+    return any(ord(ch) not in {0xFE0F, 0x200D} for ch in value)
 
 
 def extract_tokens(text: str) -> dict[str, Any]:
@@ -63,6 +77,9 @@ def extract_tokens(text: str) -> dict[str, Any]:
             index += 1
             continue
         value = text[index + 1 : end]
+        if not _has_tag_content(value):
+            index = end
+            continue
         tokens.append(
             {
                 "kind": "tag" if symbol == "#" else "mention",
@@ -98,13 +115,17 @@ def tokenize_query(raw: str) -> list[dict[str, Any]]:
 def _empty_clause() -> dict[str, Any]:
     return {
         "text": [],
+        "noteText": [],
         "tags": [],
         "mentions": [],
         "completion": [],
         "excludedCompletion": [],
+        "properties": [],
+        "excludedProperties": [],
         "excluded": [],
         "excludedTags": [],
         "excludedMentions": [],
+        "ancestors": [],
     }
 
 
@@ -113,15 +134,36 @@ def _clause_has_terms(clause: dict[str, Any]) -> bool:
         clause[key]
         for key in (
             "text",
+            "noteText",
             "tags",
             "mentions",
             "completion",
             "excludedCompletion",
+            "properties",
+            "excludedProperties",
             "excluded",
             "excludedTags",
             "excludedMentions",
         )
     )
+
+
+def _property_for(lower: str) -> str | None:
+    if lower in {"has:note", "in:note"}:
+        return "hasNote"
+    if lower in {"has:file", "has:attachment"}:
+        return "hasFile"
+    if lower == "has:image":
+        return "hasImage"
+    if lower in {"is:mirror", "is:mirrored"}:
+        return "isMirror"
+    if lower in {"is:backlinks", "is:backlink"}:
+        return "isBacklinks"
+    if lower == "is:board":
+        return "isBoard"
+    if lower in {"is:code-block", "is:codeblock", "is:code"}:
+        return "isCodeBlock"
+    return None
 
 
 def parse_query(raw: str) -> dict[str, Any]:
@@ -133,22 +175,44 @@ def parse_query(raw: str) -> dict[str, Any]:
     }
     raw_tokens = tokenize_query(raw)
     current = _empty_clause()
+    pending_ancestors: list[dict[str, Any]] = []
+
+    def flush_branch() -> None:
+        nonlocal current, pending_ancestors
+        if not _clause_has_terms(current):
+            pending_ancestors = []
+            return
+        if pending_ancestors:
+            current["ancestors"] = pending_ancestors
+            pending_ancestors = []
+        query["branches"].append(current)
+        current = _empty_clause()
+
     for index, token in enumerate(raw_tokens):
         value = token["value"]
         if not value:
             continue
         is_unquoted_or = token["raw"] == "OR" and value == "OR"
+        is_unquoted_nested = token["raw"] == ">" and value == ">"
         has_next_term = any(
-            nxt["value"] and not (nxt["raw"] == "OR" and nxt["value"] == "OR")
+            nxt["value"]
+            and not (nxt["raw"] == "OR" and nxt["value"] == "OR")
+            and not (nxt["raw"] == ">" and nxt["value"] == ">")
             for nxt in raw_tokens[index + 1 :]
         )
         if is_unquoted_or and _clause_has_terms(current) and has_next_term:
-            query["branches"].append(current)
-            current = _empty_clause()
+            flush_branch()
             query["tokens"].append({**token, "kind": "or", "value": "OR"})
+            continue
+        if is_unquoted_nested and _clause_has_terms(current) and has_next_term:
+            pending_ancestors.append(current)
+            current = _empty_clause()
+            query["tokens"].append({**token, "kind": "nested", "value": ">"})
             continue
         lower = value.lower()
         kind = "text"
+        prop = _property_for(lower)
+        neg_prop = _property_for(lower[1:]) if lower.startswith("-") else None
         if lower in {"is:completed", "is:complete"}:
             kind = "completed"
             if "completed" not in current["completion"]:
@@ -173,6 +237,24 @@ def parse_query(raw: str) -> dict[str, Any]:
                 current["excludedCompletion"].append("incomplete")
             if "incomplete" not in query["excludedCompletion"]:
                 query["excludedCompletion"].append("incomplete")
+        elif prop:
+            kind = "property"
+            if prop not in current["properties"]:
+                current["properties"].append(prop)
+            if prop not in query["properties"]:
+                query["properties"].append(prop)
+        elif neg_prop:
+            kind = "excludedProperty"
+            if neg_prop not in current["excludedProperties"]:
+                current["excludedProperties"].append(neg_prop)
+            if neg_prop not in query["excludedProperties"]:
+                query["excludedProperties"].append(neg_prop)
+        elif lower.startswith("in:note:") and len(lower) > len("in:note:"):
+            kind = "inNote"
+            value = value[len("in:note:") :]
+            current["noteText"].append(value.lower())
+            query["noteText"].append(value.lower())
+            query["text"].append(value.lower())
         elif value.startswith("-") and len(value) > 1:
             body = value[1:]
             if body.startswith("#") and len(body) > 1:
@@ -204,8 +286,7 @@ def parse_query(raw: str) -> dict[str, Any]:
             current["text"].append(lower)
             query["text"].append(lower)
         query["tokens"].append({**token, "kind": kind, "value": value})
-    if _clause_has_terms(current):
-        query["branches"].append(current)
+    flush_branch()
     return query
 
 
@@ -244,14 +325,38 @@ def _matches_completion(node: dict[str, Any], clause: dict[str, Any]) -> bool:
     return True
 
 
-def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str, Any]) -> bool:
+def _has_property(node: dict[str, Any], prop: str, ctx: dict[str, Any]) -> bool:
+    if prop == "hasNote":
+        return bool(node["note"].get("text", "").strip())
+    if prop == "hasFile":
+        return node["id"] in ctx["attachmentNodeIds"]
+    if prop == "hasImage":
+        return node["id"] in ctx["imageNodeIds"]
+    if prop == "isMirror":
+        return ctx["occurrenceCounts"].get(node["id"], 0) > 1
+    if prop == "isBacklinks":
+        return node["id"] in ctx["backlinkTargetIds"]
+    if prop == "isBoard":
+        return node.get("layoutMode") == "board"
+    if prop == "isCodeBlock":
+        return node.get("layoutMode") == "code"
+    return False
+
+
+def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str, Any], ctx: dict[str, Any]) -> bool:
     if not _matches_completion(node, clause):
+        return False
+    if any(not _has_property(node, prop, ctx) for prop in clause["properties"]):
+        return False
+    if any(_has_property(node, prop, ctx) for prop in clause["excludedProperties"]):
         return False
     if any(tag not in doc["tags"] for tag in clause["tags"]):
         return False
     if any(mention not in doc["mentions"] for mention in clause["mentions"]):
         return False
     if any(term not in doc["combinedLower"] for term in clause["text"]):
+        return False
+    if any(term not in doc["noteLower"] for term in clause["noteText"]):
         return False
     if any(term in doc["combinedLower"] for term in clause["excluded"]):
         return False
@@ -262,17 +367,51 @@ def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str,
     return True
 
 
-def _matches_node(node: dict[str, Any], doc: dict[str, Any], query: dict[str, Any]) -> bool:
+def _matches_ancestors(
+    ancestor_nodes: list[dict[str, Any]],
+    required: list[dict[str, Any]],
+    docs: dict[str, dict[str, Any]],
+    ctx: dict[str, Any],
+) -> bool:
+    if not required:
+        return True
+    req_idx = 0
+    for anc in ancestor_nodes:
+        anc_doc = docs.get(anc["id"])
+        if anc_doc is None:
+            anc_doc = _node_doc(anc)
+            docs[anc["id"]] = anc_doc
+        if _matches_clause(anc, anc_doc, required[req_idx], ctx):
+            req_idx += 1
+            if req_idx == len(required):
+                return True
+    return False
+
+
+def _matches_node(
+    node: dict[str, Any],
+    doc: dict[str, Any],
+    query: dict[str, Any],
+    ctx: dict[str, Any],
+    ancestor_nodes: list[dict[str, Any]],
+    docs: dict[str, dict[str, Any]],
+) -> bool:
     branches = query.get("branches") or []
     if not branches:
         return False
-    return any(_matches_clause(node, doc, clause) for clause in branches)
+    return any(
+        _matches_clause(node, doc, clause, ctx)
+        and _matches_ancestors(ancestor_nodes, clause.get("ancestors") or [], docs, ctx)
+        for clause in branches
+    )
 
 
 def _field_has_match(doc: dict[str, Any], field: str, query: dict[str, Any]) -> bool:
     lower = doc["textLower"] if field == "text" else doc["noteLower"]
     tokens = doc["textTokens"] if field == "text" else doc["noteTokens"]
     if any(term in lower for term in query["text"]):
+        return True
+    if field == "note" and any(term in lower for term in query["noteText"]):
         return True
     if any(tag in tokens["tags"] for tag in query["tags"]):
         return True
@@ -351,6 +490,52 @@ def search_workspace(db: sqlite3.Connection, raw_query: str, show_completed: boo
         for child in reversed(children.get(placement_id, [])):
             stack.append((child, depth + 1))
 
+    occurrence_counts: dict[str, int] = {}
+    for placement in placements.values():
+        nid = placement["nodeId"]
+        if nid:
+            occurrence_counts[nid] = occurrence_counts.get(nid, 0) + 1
+
+    attachment_node_ids: set[str] = set()
+    image_node_ids: set[str] = set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").fetchone():
+        for row in db.execute("SELECT node_id, mime_type FROM attachments"):
+            attachment_node_ids.add(row["node_id"])
+            mime = (row["mime_type"] or "").lower()
+            if mime.startswith("image/") and mime != "image/svg+xml":
+                image_node_ids.add(row["node_id"])
+
+    backlink_target_ids: set[str] = set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backlinks'").fetchone():
+        for row in db.execute("SELECT DISTINCT target_node_id FROM backlinks"):
+            backlink_target_ids.add(row["target_node_id"])
+
+    ctx = {
+        "occurrenceCounts": occurrence_counts,
+        "attachmentNodeIds": attachment_node_ids,
+        "imageNodeIds": image_node_ids,
+        "backlinkTargetIds": backlink_target_ids,
+    }
+    needs_ancestors = any(branch.get("ancestors") for branch in query.get("branches") or [])
+
+    def ancestors_for(placement_id: str) -> list[dict[str, Any]]:
+        if not needs_ancestors:
+            return []
+        result: list[dict[str, Any]] = []
+        cursor = placements.get(placement_id, {}).get("parentPlacementId")
+        visited: set[str] = set()
+        while cursor and cursor != root and cursor not in visited:
+            visited.add(cursor)
+            p = placements.get(cursor)
+            if not p:
+                break
+            n = nodes.get(p["nodeId"]) if p["nodeId"] else None
+            if n:
+                result.append(n)
+            cursor = p["parentPlacementId"]
+        result.reverse()
+        return result
+
     hits: set[str] = set()
     matched_fields: dict[str, dict[str, bool]] = {}
     hit_details: list[dict[str, Any]] = []
@@ -359,7 +544,7 @@ def search_workspace(db: sqlite3.Connection, raw_query: str, show_completed: boo
         if doc is None:
             doc = _node_doc(node)
             docs[node["id"]] = doc
-        if not _matches_node(node, doc, query):
+        if not _matches_node(node, doc, query, ctx, ancestors_for(placement["id"]), docs):
             continue
         placement_id = placement["id"]
         hits.add(placement_id)
