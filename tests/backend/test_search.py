@@ -27,11 +27,15 @@ def test_parser_and_unicode_token_extractor_match_frontend_contract():
     assert query["excludedMentions"] == ["eve"]
     assert query["text"] == ["two words"]
 
-    doc = extract_tokens("Alpha #今天 #café @alice @用户_一 https://example.com/#今天 bob@example.com `#今天`")
-    assert {"今天", "café"}.issubset(doc["tags"])
-    assert {"alice", "用户_一"}.issubset(doc["mentions"])
+    doc = extract_tokens("Alpha #今天 #café #🔥 #idea💡 @alice @用户_一 @Patrick🦊 https://example.com/#今天 bob@example.com `#今天`")
+    assert {"今天", "café", "🔥", "idea💡"}.issubset(doc["tags"])
+    assert {"alice", "用户_一", "patrick🦊"}.issubset(doc["mentions"])
     assert "example" not in doc["tags"]
     assert "example" not in doc["mentions"]
+
+    emoji_query = parse_query("#🔥 #idea💡 @Patrick🦊")
+    assert emoji_query["tags"] == ["🔥", "idea💡"]
+    assert emoji_query["mentions"] == ["patrick🦊"]
 
 
 def test_search_api_prunes_collapsed_ancestors_and_matches_notes_exclusions_and_completion(monkeypatch, tmp_path):
@@ -182,3 +186,84 @@ def test_search_projection_benchmark_10k_nodes_and_1k_matches(monkeypatch, tmp_p
         timings.sort()
         p95 = timings[min(len(timings) - 1, int(len(timings) * 0.95))]
         assert p95 < 2000, f"backend search p95 {p95:.2f}ms exceeded 2000ms budget"
+
+
+def test_search_api_property_operators_in_note_and_nested_hierarchy(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [
+            {
+                "key": "projects", "text": "Projects #high", "children": [
+                    {
+                        "key": "seo", "text": "SEO checklist", "children": [
+                            {"key": "sam", "text": "Audit landing @sam #p1"},
+                        ],
+                    },
+                    {"key": "shared", "text": "Shared item"},
+                ],
+            },
+            {
+                "key": "personal", "text": "Personal", "children": [
+                    {"key": "milk", "text": "Buy milk #p1"},
+                ],
+            },
+        ]}).json()
+        pids = ids["placementIds"]
+        nids = ids["nodeIds"]
+
+        # Add note, board layout, mirror, attachment, and internal link (backlink)
+        assert client.post("/api/commands", json={
+            "op": "editNote", "nodeId": nids["seo"],
+            "note": {"text": "secret note body", "marks": []},
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "setLayoutMode", "nodeId": nids["projects"], "layoutMode": "board",
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "createMirror", "nodeId": nids["shared"],
+            "parentPlacementId": pids["personal"], "rank": "z",
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["milk"], "placementId": pids["milk"],
+            "text": {
+                "text": "Buy milk #p1 see [[SEO checklist]]",
+                "marks": [{"kind": "reference", "start": 17, "end": 34, "target": nids["seo"]}],
+            },
+        }).is_success
+        upload = client.post(
+            f"/api/nodes/{nids['sam']}/attachments",
+            content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+            headers={"Content-Type": "image/png", "X-Filename": "shot.png"},
+        )
+        assert upload.is_success
+
+        assert client.get("/api/search", params={"q": "has:note"}).json()["hits"] == [pids["seo"]]
+        assert client.get("/api/search", params={"q": "in:note:secret"}).json()["hits"] == [pids["seo"]]
+        assert client.get("/api/search", params={"q": "is:board"}).json()["hits"] == [pids["projects"]]
+        assert len(client.get("/api/search", params={"q": "is:mirror"}).json()["hits"]) == 2
+        assert client.get("/api/search", params={"q": "is:backlinks"}).json()["hits"] == [pids["seo"]]
+        assert client.get("/api/search", params={"q": "has:file"}).json()["hits"] == [pids["sam"]]
+        assert client.get("/api/search", params={"q": "has:image"}).json()["hits"] == [pids["sam"]]
+        assert client.get("/api/search", params={"q": "Projects > #p1"}).json()["hits"] == [pids["sam"]]
+        assert client.get("/api/search", params={"q": "#high > SEO > @sam"}).json()["hits"] == [pids["sam"]]
+        assert client.get("/api/search", params={"q": "Personal > #p1"}).json()["hits"] == [pids["milk"]]
+        assert client.get("/api/search", params={"q": "Personal > @sam"}).json()["hits"] == []
+
+        # Code block layoutMode + is:code-block search + inline code mark
+        assert client.post("/api/commands", json={
+            "op": "setLayoutMode", "nodeId": nids["shared"], "layoutMode": "code",
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["shared"], "placementId": pids["shared"],
+            "text": {"text": "def hello():\n    return 42", "marks": []},
+        }).is_success
+        code_hits = client.get("/api/search", params={"q": "is:code-block return"}).json()["hits"]
+        assert len(code_hits) == 2  # mirrored in projects and personal
+
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["sam"], "placementId": pids["sam"],
+            "text": {
+                "text": "Run npm test",
+                "marks": [{"kind": "code", "start": 4, "end": 12}],
+            },
+        }).is_success

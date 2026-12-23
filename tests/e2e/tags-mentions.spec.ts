@@ -128,4 +128,84 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
     await page.keyboard.press('Escape')
     await expect(page.getByTestId('editor-suggestions')).toHaveCount(0)
   })
+
+  test('Organise with Tags workflow: global tag colorization, multi-tag search, star search, swap tag in results, and Escape clears search', async ({
+    outlinerPage: page,
+    seedTree,
+  }) => {
+    const ids = await seedTree([
+      {
+        key: 'ideas',
+        text: 'Ideas',
+        children: [
+          { key: 'wfTables', text: 'Add WF Tables #idea #wf' },
+          { key: 'otherIdea', text: 'Garden shed #idea #home' },
+        ],
+      },
+      {
+        key: 'projects',
+        text: 'Projects',
+        children: [{ key: 'existing', text: 'Launch v2 #project #wf' }],
+      },
+    ])
+
+    // 1. Colorize #wf blue via hover trigger -> BOTH instances of #wf sync globally & persist across reload
+    const wfTag1 = nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]')
+    const wfTag2 = nodeRow(page, ids.existing).locator('[data-testid="inline-tag"][data-token="#wf"]')
+    await wfTag1.hover()
+    await wfTag1.getByTestId('tag-color-trigger').click()
+    await expect(page.getByTestId('tag-color-menu')).toBeVisible()
+    await page.getByTestId('tag-color-blue').click()
+    await expect(wfTag1).toHaveAttribute('data-tag-color', 'blue')
+    await expect(wfTag2).toHaveAttribute('data-tag-color', 'blue')
+
+    await page.reload()
+    await expect(nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]')).toHaveAttribute(
+      'data-tag-color',
+      'blue',
+    )
+    await expect(nodeRow(page, ids.existing).locator('[data-testid="inline-tag"][data-token="#wf"]')).toHaveAttribute(
+      'data-tag-color',
+      'blue',
+    )
+
+    // 2. Click #idea -> searches #idea; add #wf -> filters to Add WF Tables only
+    await nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#idea"]').click()
+    await expect(page.getByTestId('search-input')).toHaveValue('#idea ')
+    await expect(page.getByTestId('search-summary')).toContainText('2 Matches')
+
+    await nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]').click()
+    await expect(page.getByTestId('search-input')).toHaveValue('#idea #wf ')
+    await expect(page.getByTestId('search-summary')).toContainText('1 Match')
+    await expect(nodeRow(page, ids.otherIdea)).toHaveCount(0)
+
+    // 3. Star the multi-tag search -> appears in left sidebar Starred section
+    await page.getByTestId('star-search-button').click()
+    await expect(page.getByTestId('star-search-button')).toHaveAttribute('aria-pressed', 'true')
+    await page.getByRole('button', { name: 'Open sidebar' }).click()
+    await expect(page.getByTestId('sidebar-starred')).toContainText('#idea #wf')
+    await page.getByRole('button', { name: 'Close sidebar' }).click()
+
+    // 4. Edit inline inside search results: swap #idea -> #project, then press Escape to exit search
+    const tablesContent = nodeContent(page, ids.wfTables)
+    await tablesContent.click()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.type('Add WF Tables #project #wf')
+    await expect(tablesContent).toHaveText('Add WF Tables #project #wf')
+    // Press Escape while focused in the bullet to clear active search!
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('search-input')).toHaveValue('')
+    await expect(nodeRow(page, ids.otherIdea)).toBeVisible()
+
+    // 5. Search #project -> finds both Launch v2 and Add WF Tables; #wf keeps its blue color pill while #project is yellow-matched
+    await nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#project"]').click()
+    await expect(page.getByTestId('search-summary')).toContainText('2 Matches')
+    await expect(nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]')).toHaveAttribute(
+      'data-tag-color',
+      'blue',
+    )
+    await expect(nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#project"]')).toHaveClass(
+      /tag-match/,
+    )
+  })
 })

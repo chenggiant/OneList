@@ -269,3 +269,85 @@ test('OR union, is:complete alias, frequency-ordered suggestions, and toggleQuer
   assert.equal(toggleQueryToken('#P1 @alice ', '#p1'), '@alice ')
   assert.equal(toggleQueryToken('@alice ', '@alice'), '')
 })
+
+test('emoji tags and mentions parse, match, highlight, and autocomplete', () => {
+  const nodes = [
+    makeNode('e1', 'Urgent #🔥 task for @Patrick🦊'),
+    makeNode('e2', 'Brainstorm #idea💡 notes'),
+    makeNode('e3', 'Plain text only'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('pe1', 'home', 'e1', 'a'),
+    makePlacement('pe2', 'home', 'e2', 'b'),
+    makePlacement('pe3', 'home', 'e3', 'c'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+
+  assert.deepEqual([...searchRows(workspace, 'home', '#🔥').hits], ['pe1'])
+  assert.deepEqual([...searchRows(workspace, 'home', '#idea💡').hits], ['pe2'])
+  assert.deepEqual([...searchRows(workspace, 'home', '@Patrick🦊').hits], ['pe1'])
+  assert.deepEqual(suggestionsFor(workspace, 'tag', ''), ['#🔥', '#idea💡'])
+  assert.deepEqual(suggestionsFor(workspace, 'mention', ''), ['@Patrick🦊'])
+
+  const parts = highlight('Urgent #🔥 task', parseQuery('#🔥'))
+  assert.ok(parts.some(p => p.hit && p.kind === 'tag' && p.text === '#🔥'))
+})
+
+test('property operators (has:note, has:file, has:image, is:mirror, is:backlinks, is:board), in:note:, and nested > search', () => {
+  const boardNode = { ...makeNode('proj', 'Projects #high'), layoutMode: 'board' }
+  const nodes = [
+    boardNode,
+    makeNode('seo', 'SEO checklist', 'contains keyword secret'),
+    makeNode('sam', 'Audit landing page @sam #p1'),
+    makeNode('other', 'Personal'),
+    makeNode('otherTask', 'Buy milk #p1'),
+    makeNode('shared', 'Shared spec', 'note body'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('p-proj', 'home', 'proj', 'a'),
+    makePlacement('p-seo', 'p-proj', 'seo', 'a'),
+    makePlacement('p-sam', 'p-seo', 'sam', 'a'),
+    makePlacement('p-other', 'home', 'other', 'b'),
+    makePlacement('p-other-task', 'p-other', 'otherTask', 'a'),
+    makePlacement('p-shared-1', 'p-proj', 'shared', 'b'),
+    makePlacement('p-shared-2', 'p-other', 'shared', 'b'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+  const opts = {
+    attachmentNodeIds: new Set(['sam', 'otherTask']),
+    imageNodeIds: new Set(['sam']),
+    backlinkTargetIds: new Set(['seo']),
+  }
+
+  assert.deepEqual([...searchRows(workspace, 'home', 'has:note', opts).hits], ['p-seo', 'p-shared-1', 'p-shared-2'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-has:note', opts).hits], ['p-proj', 'p-sam', 'p-other', 'p-other-task'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'has:file', opts).hits], ['p-sam', 'p-other-task'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'has:image', opts).hits], ['p-sam'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'is:mirror', opts).hits], ['p-shared-1', 'p-shared-2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'is:backlinks', opts).hits], ['p-seo'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'is:board', opts).hits], ['p-proj'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'in:note:secret', opts).hits], ['p-seo'])
+
+  // Nested hierarchical search (`>`)
+  assert.deepEqual([...searchRows(workspace, 'home', 'Projects > #p1', opts).hits], ['p-sam'])
+  assert.deepEqual([...searchRows(workspace, 'home', '#high > SEO > @sam', opts).hits], ['p-sam'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Personal > #p1', opts).hits], ['p-other-task'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Projects > #p1 OR Personal > #p1', opts).hits], ['p-sam', 'p-other-task'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Personal > @sam', opts).hits], [])
+
+  // keepPlacementIds keeps newly created bullets mounted inside active search
+  const kept = searchRows(workspace, 'home', 'Projects > #p1', { ...opts, keepPlacementIds: new Set(['p-other-task']) })
+  assert.ok(kept.rows.some(r => r.placement.id === 'p-other-task'))
+
+  // is:code-block operator
+  const codeNode = { ...makeNode('snippet', 'function add(a, b) {\n  return a + b\n}'), layoutMode: 'code' }
+  const codeWorkspace = makeWorkspace(
+    [...nodes, codeNode],
+    [...placements, makePlacement('p-code', 'home', 'snippet', 'z')],
+  )
+  assert.deepEqual([...searchRows(codeWorkspace, 'home', 'is:code-block').hits], ['p-code'])
+  assert.deepEqual([...searchRows(codeWorkspace, 'home', 'is:code-block return').hits], ['p-code'])
+  assert.ok(!searchRows(codeWorkspace, 'home', '-is:code-block').hits.has('p-code'))
+})
