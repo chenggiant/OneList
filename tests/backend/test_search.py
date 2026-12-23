@@ -267,3 +267,61 @@ def test_search_api_property_operators_in_note_and_nested_hierarchy(monkeypatch,
                 "marks": [{"kind": "code", "start": 4, "end": 12}],
             },
         }).is_success
+
+
+def test_search_api_date_marks_validation_and_date_queries(monkeypatch, tmp_path):
+    with open_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/test/reset").is_success
+        ids = client.post("/api/test/seed", json={"nodes": [
+            {"key": "a", "text": "Release 2026-12-23"},
+            {"key": "b", "text": "Holiday 2026-12-25"},
+            {"key": "c", "text": "Sprint 2026-12-28 - 2027-01-01"},
+            {"key": "d", "text": "No date here"},
+        ]}).json()
+        pids = ids["placementIds"]
+        nids = ids["nodeIds"]
+
+        # Invalid date mark rejected
+        bad = client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["a"], "placementId": pids["a"],
+            "text": {"text": "Bad 2026-02-30", "marks": [{"kind": "date", "start": 4, "end": 14, "date": "2026-02-30"}]},
+        })
+        assert bad.status_code == 400
+
+        # Valid single & range date marks persisted
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["a"], "placementId": pids["a"],
+            "text": {"text": "Release 2026-12-23", "marks": [{"kind": "date", "start": 8, "end": 18, "date": "2026-12-23"}]},
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["b"], "placementId": pids["b"],
+            "text": {"text": "Holiday 2026-12-25", "marks": [{"kind": "date", "start": 8, "end": 18, "date": "2026-12-25"}]},
+        }).is_success
+        assert client.post("/api/commands", json={
+            "op": "editText", "nodeId": nids["c"], "placementId": pids["c"],
+            "text": {
+                "text": "Sprint 2026-12-28 - 2027-01-01",
+                "marks": [{"kind": "date", "start": 7, "end": 30, "date": "2026-12-28", "endDate": "2027-01-01"}],
+            },
+        }).is_success
+
+        assert client.get("/api/search", params={"q": "has:date"}).json()["hits"] == [pids["a"], pids["b"], pids["c"]]
+        assert client.get("/api/search", params={"q": "-has:date"}).json()["hits"] == [pids["d"]]
+        assert client.get("/api/search", params={"q": "date:2026-12-25"}).json()["hits"] == [pids["b"]]
+        assert client.get("/api/search", params={"q": "date:12/25/2026"}).json()["hits"] == [pids["b"]]
+        assert client.get("/api/search", params={"q": "date:2026-12-30"}).json()["hits"] == [pids["c"]]
+        assert client.get("/api/search", params={"q": "date-before:2026-12-25"}).json()["hits"] == [pids["a"]]
+        assert client.get("/api/search", params={"q": "date-after:2026-12-25"}).json()["hits"] == [pids["c"]]
+        assert client.get("/api/search", params={"q": "day-of-week:friday"}).json()["hits"] == [pids["b"], pids["c"]]
+        assert client.get("/api/search", params={"q": "2026-12-23 - 2026-12-26"}).json()["hits"] == [pids["a"], pids["b"]]
+
+        # Semantic month, month+day, month+year, year, and negated bare date queries (matching Workflowy)
+        assert client.get("/api/search", params={"q": "Dec"}).json()["hits"] == [pids["a"], pids["b"], pids["c"]]
+        assert client.get("/api/search", params={"q": "December"}).json()["hits"] == [pids["a"], pids["b"], pids["c"]]
+        assert client.get("/api/search", params={"q": "Jan"}).json()["hits"] == [pids["c"]]
+        assert client.get("/api/search", params={"q": "Dec 25"}).json()["hits"] == [pids["b"]]
+        assert client.get("/api/search", params={"q": "Dec 2026"}).json()["hits"] == [pids["a"], pids["b"], pids["c"]]
+        assert client.get("/api/search", params={"q": "2027"}).json()["hits"] == [pids["c"]]
+        assert client.get("/api/search", params={"q": "-Dec"}).json()["hits"] == []
+        assert client.get("/api/search", params={"q": "-Jan"}).json()["hits"] == [pids["a"], pids["b"]]
+        assert client.get("/api/search", params={"q": "-date:2026-12-25"}).json()["hits"] == [pids["a"], pids["c"], pids["d"]]

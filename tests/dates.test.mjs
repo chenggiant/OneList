@@ -1,0 +1,182 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  dateQuery,
+  dateRangeHasMonth,
+  dateRangeHasWeekday,
+  dateRangesOverlap,
+  formatDateRange,
+  parseDateInput,
+  parseNumericDate,
+  parseSingleDateExpression,
+} from '../src/dates.ts'
+import { parseQuery, searchRows } from '../src/search.ts'
+
+// Fixed anchor date: Wednesday, 2026-12-23
+const NOW = new Date(2026, 11, 23)
+
+function makeDateNode(id, text, marks = [], note = '', noteMarks = []) {
+  return {
+    id,
+    text: { text, marks },
+    note: { text: note, marks: noteMarks },
+    completedAt: null,
+    layoutMode: 'list',
+  }
+}
+
+function makePlacement(id, parent, nodeId, rank) {
+  return {
+    id,
+    parentPlacementId: parent,
+    nodeId,
+    childEdgeId: null,
+    kind: nodeId === null ? 'root' : 'mirror',
+    rank,
+    collapsed: false,
+  }
+}
+
+test('date parsing resolves YYYY-MM-DD, US numeric formats, natural language, month+day, weekdays, relative offsets, and ranges', () => {
+  assert.equal(parseNumericDate('2026-12-25', NOW), '2026-12-25')
+  assert.equal(parseNumericDate('2026/12/25', NOW), '2026-12-25')
+  assert.equal(parseNumericDate('12/25/2026', NOW), '2026-12-25')
+  assert.equal(parseNumericDate('12-25-26', NOW), '2026-12-25')
+  assert.equal(parseNumericDate('12/25', NOW), '2026-12-25')
+  assert.equal(parseNumericDate('2026-02-30', NOW), null)
+
+  assert.deepEqual(parseSingleDateExpression('today', NOW), { date: '2026-12-23' })
+  assert.deepEqual(parseSingleDateExpression('tomorrow', NOW), { date: '2026-12-24' })
+  assert.deepEqual(parseSingleDateExpression('yesterday', NOW), { date: '2026-12-22' })
+  assert.deepEqual(parseSingleDateExpression('this week', NOW), { date: '2026-12-20', endDate: '2026-12-26' })
+  assert.deepEqual(parseSingleDateExpression('next week', NOW), { date: '2026-12-27', endDate: '2027-01-02' })
+  assert.deepEqual(parseSingleDateExpression('last week', NOW), { date: '2026-12-13', endDate: '2026-12-19' })
+  assert.deepEqual(parseSingleDateExpression('this month', NOW), { date: '2026-12-01', endDate: '2026-12-31' })
+  assert.deepEqual(parseSingleDateExpression('next month', NOW), { date: '2027-01-01', endDate: '2027-01-31' })
+  assert.deepEqual(parseSingleDateExpression('next friday', NOW), { date: '2027-01-01' })
+  assert.deepEqual(parseSingleDateExpression('Dec 25', NOW), { date: '2026-12-25' })
+  assert.deepEqual(parseSingleDateExpression('December 25th', NOW), { date: '2026-12-25' })
+  assert.deepEqual(parseSingleDateExpression('Jan 5', NOW), { date: '2027-01-05' })
+  assert.deepEqual(parseSingleDateExpression('Dec 2026', NOW), { date: '2026-12-01', endDate: '2026-12-31' })
+  assert.deepEqual(parseSingleDateExpression('in 2 days', NOW), { date: '2026-12-25' })
+  assert.deepEqual(parseSingleDateExpression('1 day ago', NOW), { date: '2026-12-22' })
+
+  assert.deepEqual(parseDateInput('today - tomorrow', NOW), { date: '2026-12-23', endDate: '2026-12-24' })
+  assert.deepEqual(parseDateInput('2026-12-28 - 2026-12-23', NOW), { date: '2026-12-23', endDate: '2026-12-28' })
+  assert.equal(formatDateRange('2026-12-23', '2026-12-24'), '2026-12-23 - 2026-12-24')
+  assert.equal(formatDateRange('2026-12-23'), '2026-12-23')
+})
+
+test('dateQuery detects !! picker trigger and inline date phrases while ignoring existing date marks', () => {
+  const picker = dateQuery('Meeting !!', 10, [], NOW)
+  assert.equal(picker?.trigger, 'picker')
+  assert.equal(picker?.tokenStart, 8)
+
+  const today = dateQuery('Meet today', 10, [], NOW)
+  assert.equal(today?.trigger, 'inline')
+  assert.equal(today?.date, '2026-12-23')
+  assert.equal(today?.tokenStart, 5)
+
+  const monthDay = dateQuery('Meet Dec 25', 11, [], NOW)
+  assert.equal(monthDay?.trigger, 'inline')
+  assert.equal(monthDay?.date, '2026-12-25')
+
+  const rel = dateQuery('Follow up in 2 days', 19, [], NOW)
+  assert.equal(rel?.trigger, 'inline')
+  assert.equal(rel?.date, '2026-12-25')
+
+  const iso = dateQuery('Deadline 2026-12-25', 19, [], NOW)
+  assert.equal(iso?.trigger, 'inline')
+  assert.equal(iso?.date, '2026-12-25')
+
+  const range = dateQuery('Trip today - tomorrow', 21, [], NOW)
+  assert.equal(range?.trigger, 'inline')
+  assert.equal(range?.date, '2026-12-23')
+  assert.equal(range?.endDate, '2026-12-24')
+
+  // Suppress inside an already-converted date mark
+  assert.equal(dateQuery('Deadline 2026-12-25', 19, [{ start: 9, end: 19 }], NOW), null)
+})
+
+test('semantic date search matches Workflowy behavior for months, month+day, years, weekdays, relative offsets, and negated dates', () => {
+  // Mirrors the exact live Workflowy experiment T1..T5 on Wed 2026-12-23
+  const nodes = [
+    makeDateNode('t1', 'DT1 2026-12-23', [{ kind: 'date', start: 4, end: 14, date: '2026-12-23' }]),
+    makeDateNode('t2', 'DT2 2026-12-25', [{ kind: 'date', start: 4, end: 14, date: '2026-12-25' }]),
+    makeDateNode('t3', 'DT3 2027-01-05', [{ kind: 'date', start: 4, end: 14, date: '2027-01-05' }]),
+    makeDateNode('t4', 'DT4 2026-12-28 - 2027-01-02', [
+      { kind: 'date', start: 4, end: 27, date: '2026-12-28', endDate: '2027-01-02' },
+    ]),
+    makeDateNode('t5', 'DT5 plain December 2026-12-25 text'),
+  ]
+  const workspace = {
+    version: 2,
+    rootPlacementId: 'home',
+    nodes,
+    placements: [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p1', 'home', 't1', 'a'),
+      makePlacement('p2', 'home', 't2', 'b'),
+      makePlacement('p3', 'home', 't3', 'c'),
+      makePlacement('p4', 'home', 't4', 'd'),
+      makePlacement('p5', 'home', 't5', 'e'),
+    ],
+    edges: [],
+  }
+
+  // Months (semantic — matches date tags even when rendered as YYYY-MM-DD, skips plain text T5)
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec', { now: NOW }).hits], ['p1', 'p2', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'December', { now: NOW }).hits], ['p1', 'p2', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Jan', { now: NOW }).hits], ['p3', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'January', { now: NOW }).hits], ['p3', 'p4'])
+  // Quoted "December" searches literal text
+  assert.deepEqual([...searchRows(workspace, 'home', '"December"', { now: NOW }).hits], ['p5'])
+
+  // Month+Day, Month+Year, Years
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec 25', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'December 25', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Jan 5', { now: NOW }).hits], ['p3'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec 2026', { now: NOW }).hits], ['p1', 'p2', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Jan 2027', { now: NOW }).hits], ['p3', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', '2026', { now: NOW }).hits], ['p1', 'p2', 'p4', 'p5'])
+  assert.deepEqual([...searchRows(workspace, 'home', '2027', { now: NOW }).hits], ['p3', 'p4'])
+
+  // Bare weekdays resolve to current/upcoming weekday (matching Workflowy)
+  assert.deepEqual([...searchRows(workspace, 'home', 'Wed', { now: NOW }).hits], ['p1'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Fri', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Tue', { now: NOW }).hits], ['p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'day-of-week:wednesday', { now: NOW }).hits], ['p1', 'p4'])
+
+  // Natural periods & relative offsets
+  assert.deepEqual([...searchRows(workspace, 'home', 'today', { now: NOW }).hits], ['p1'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'in 2 days', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'this week', { now: NOW }).hits], ['p1', 'p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'next week', { now: NOW }).hits], ['p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'this month', { now: NOW }).hits], ['p1', 'p2', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'next month', { now: NOW }).hits], ['p3', 'p4'])
+
+  // Numeric & range queries
+  assert.deepEqual([...searchRows(workspace, 'home', '2026-12-25', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', '12/25', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', '12/23 - 12/26', { now: NOW }).hits], ['p1', 'p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec 23 - Dec 26', { now: NOW }).hits], ['p1', 'p2'])
+
+  // Operators
+  assert.deepEqual([...searchRows(workspace, 'home', 'has:date', { now: NOW }).hits], ['p1', 'p2', 'p3', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-has:date', { now: NOW }).hits], ['p5'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'date-before:2026-12-25', { now: NOW }).hits], ['p1'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'date-after:2026-12-25', { now: NOW }).hits], ['p3', 'p4'])
+
+  // Negated bare date expressions implicitly require has:date (matching Workflowy!), while -date: includes non-date nodes
+  assert.deepEqual([...searchRows(workspace, 'home', '-Dec', { now: NOW }).hits], ['p3'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-today', { now: NOW }).hits], ['p2', 'p3', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-this week', { now: NOW }).hits], ['p3', 'p4'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-date:2026-12-25', { now: NOW }).hits], ['p1', 'p3', 'p4', 'p5'])
+
+  assert.equal(parseQuery('this week', NOW).tokens.length, 1)
+  assert.equal(parseQuery('-this week', NOW).tokens.length, 1)
+  assert.equal(dateRangesOverlap('2026-12-23', '2026-12-25', '2026-12-25', '2026-12-27'), true)
+  assert.equal(dateRangeHasWeekday('2026-12-23', undefined, 3), true)
+  assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 12), true)
+  assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 1), true)
+})
