@@ -9,23 +9,27 @@ Note editing,editor,must,yes,yes,Shift+Enter toggles note editor and edits use h
 Completion state,editor,must,yes,yes,Cmd/Ctrl+Enter toggles completion and visibility filtering
 Inline bold italic underline,rich-text,must,yes,yes,Restricted inline document marks with selection toolbar
 Inline links,rich-text,must,yes,yes,External link mark with URL dialog and restored selection
-Tags and mentions,search,should,yes,yes,Inline clickable #tag and @mention tokens (non-underlined sigil) in text/notes/cards with click-to-toggle filter, frequency-ordered #/@ autocomplete, and yellow match highlight
+Tags and mentions,search,should,yes,yes,Inline clickable #tag and @mention tokens (including emoji tags) in text/notes/cards with click-to-toggle filter, frequency-ordered #/@ autocomplete, and yellow match highlight
 Search tree pruning,search,must,yes,yes,Pure projection keeps hits, complete ancestor paths, inline board matches, URL ?q= sync, and bottom match summary pill
 Search exclusion,search,should,yes,yes,-keyword/-#tag/-@mention exclusions, all-caps OR union, and is:complete/is:completed operators
 Drag reorder,tree,must,yes,yes,Rank update moves placement without renumbering unrelated siblings
 Cross-level move,tree,must,yes,yes,Node closure and placement DAG cycle guard in one transaction
-Mirror placements,mirrors,must,yes,yes,One node with independent placement collapse rank and breadcrumb path
+Mirror placements,mirrors,must,yes,yes,One node with independent placement collapse rank and breadcrumb path plus inline (( MIRROR FROM trigger
 Internal links,links,must,yes,yes,[[target]] reference marks resolve to node IDs
-Backlinks,links,must,yes,yes,Indexed reverse lookup rebuilt atomically on text changes
+Backlinks,links,must,yes,yes,Indexed reverse lookup with expandable inline N Backlink sections and ancestor breadcrumb previews inside the tree
 Board view,board,must,yes,yes,Direct children are columns and grandchildren are cards in node layout mode
 OPML import and export,interchange,must,yes,yes,Native _loomtree metadata lossless round trip and foreign OPML defaults
 Plain-text import and export,interchange,should,yes,yes,Indented text only with empty nodes and normalized whitespace
 Application undo redo,history,must,yes,yes,Persisted forward inverse operations and cursor snapshots
 IME composition guard,keyboard,must,yes,yes,Composition and keyCode 229 guard structural shortcuts
+Embedded images and file attachments,media,should,yes,yes,Local upload via bullet menu /upload drag-drop and paste with inline preview resize and full-screen lightbox
+Starred pages and searches,navigation,should,yes,yes,Header and search star toggles persisted in SQLite with collapsible sidebar Starred section and renameable saved searches
+Quick Jump menu,navigation,should,yes,yes,Cmd/Ctrl+K modal searching all placements and named starred searches with highlighted matches and breadcrumbs
+Keyboard shortcuts panel,navigation,should,yes,yes,Cmd/Ctrl+/ right-side Hotkeys drawer with grouped keycap reference
+Multi-node selection,editing,should,yes,yes,Alt+click Shift+click and Shift+Arrow multi-row selection with #C1E1F2 highlight and floating batch action menu
 Collaboration,excluded,skip,no,no,Out of scope for local-first LoomTree
 Auth and OAuth,excluded,skip,no,no,Out of scope for local-first LoomTree
 Billing and payments,excluded,skip,no,no,Out of scope for local-first LoomTree
 Cloud sync conflict resolution,excluded,skip,no,no,Out of scope for local-first LoomTree
-Uploads,excluded,skip,no,no,Out of scope for local-first LoomTree
 AI writing assistant,excluded,skip,no,no,Out of scope for local-first LoomTree
 Mobile apps,excluded,skip,no,no,Out of scope for local-first LoomTree

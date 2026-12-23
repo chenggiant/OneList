@@ -56,6 +56,8 @@ Browser contenteditable undo is never used as the source of truth. Each atomic c
 | Links | `POST /api/commands`, `GET /api/nodes/{id}/backlinks` | Parse and replace links atomically |
 | Board | Same command endpoint | Layout is a node field, card movement changes a child edge |
 | Import and export | `POST /api/import/{format}`, `GET /api/export/{format}` | Entire import is one explicit transaction |
+| Attachments | `POST /api/nodes/{id}/attachments`, `GET /api/attachments/{id}/content`, `PATCH /api/attachments/{id}`, `DELETE /api/attachments/{id}` | DB-adjacent isolated `uploads/` dir + transactional SQLite metadata |
+| Starred items | `GET /api/starred`, `POST /api/starred`, `PATCH /api/starred/{id}`, `DELETE /api/starred/{id}` | Persist starred placements and named searches locally in SQLite |
 | History | `POST /api/history/undo`, `POST /api/history/redo` | Apply inverse or forward ops and restore cursor |
 
 No route accepts an owner, tenant or auth token because LoomTree is single-user local software.

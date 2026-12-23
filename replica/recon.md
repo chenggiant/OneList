@@ -8,8 +8,8 @@ The implementation target is LoomTree. The original product name, logo, copy, an
 
 | scope | decision |
 |---|---|
-| In scope | Infinite hierarchy, collapse and expand, Zoom and breadcrumbs, keyboard editing, notes, completion and visibility, inline bold/italic/underline/link, search and tree pruning, drag reorder and reparent, mirrors, internal links and backlinks, Board layout, OPML and plain-text import/export, application Undo/Redo |
-| Out of scope | Collaboration, sharing permissions, billing, account registration and OAuth, cloud conflict resolution, uploads, AI writing, mobile apps |
+| In scope | Infinite hierarchy, collapse and expand, Zoom and breadcrumbs, keyboard editing, notes, completion and visibility, inline bold/italic/underline/link, search and tree pruning, drag reorder and reparent, mirrors (including inline `((`), internal links and inline backlinks with breadcrumbs, Board layout, local embedded images and file attachments, starred pages and searches, Quick Jump (`Cmd/Ctrl+K`), Keyboard Shortcuts drawer (`Cmd/Ctrl+/`), multi-node selection, emoji tags, OPML and plain-text import/export, application Undo/Redo |
+| Out of scope | Collaboration, sharing permissions, billing, account registration and OAuth, cloud conflict resolution, AI writing, mobile apps, Web Clipper |
 
 ## Sources
 
@@ -23,6 +23,8 @@ The implementation target is LoomTree. The original product name, logo, copy, an
 | [OPML announcement](https://blog.workflowy.com/workflowy-now-supports-opml-import-and-export/) | [DOCS] Historical clipboard OPML parsing behavior |
 | [Tags & Mentions guide](https://workflowy.com/features/tags/) / Help Center | [DOCS] `#` and `@` tag syntax, click-to-filter/toggle, multi-tag AND, autocomplete, `@` collaborator mentions |
 | [Search operators guide](https://workflowy.com/features/search/) / Help Center | [DOCS] `-` exclusion, all-caps `OR` union, exact `"..."` phrase match, `is:complete` / `has:note` filters |
+| [Files & Images guide](https://workflowy.com/help/) / Basic Guide `j5Ae3hhtNOODBiH9#/12f65acb314d` | [DOCS] and [VERIFIED] Upload entry points (`•••`, `/upload`, drag/drop, paste), inline `.file-preview`, resize bar, `⋮` menu, `rgba(0,0,0,0.8)` lightbox |
+| [Jump-To, Starred, Mirrors & Multi-Select](https://workflowy.com/help/) / Sandbox probe | [DOCS] and [VERIFIED] `Cmd/Ctrl+K` Jump-to, `Cmd/Ctrl+/` Hotkeys drawer, Starred pages & searches, `((` MIRROR FROM picker, multi-node selection + action flyout, emoji tags |
 | User-owned sandbox at `https://workflowy.com/#/c45b21684884` | [VERIFIED] Controlled browser probe in the userforgemini profile |
 
 ## Screen inventory as SPA modes
@@ -175,6 +177,75 @@ Verified interactively against `[SANDBOX] Workflowy Spec Probe` (`https://workfl
 - **Search box autocomplete**: Anchored below the search pill; `ArrowUp`/`ArrowDown` moves selection, `Enter` (or click) inserts the token at caret with a trailing space when at end of input, `Escape` closes the dropdown. (Existing LoomTree M3 contract also supports `Tab` in search autocomplete.) [VERIFIED] and [POLICY]
 - **Inline editor autocomplete**: Anchored directly below the active text caret (`selectionRect()`); `ArrowUp`/`ArrowDown` navigates, `Enter`/`Tab`/click accepts, `Escape` dismisses without modifying text. (Per existing M3 test contract `m3-search-projection.spec.ts`, editor acceptance inserts the exact token without a forced trailing space; Workflowy appends a trailing space.) [VERIFIED] and [POLICY]
 - **Single-user scope**: Workflowy's `PEOPLE` section in `@` autocomplete lists shared collaborators; because LoomTree is single-user local-first software, `@` autocomplete lists all `@mention` tags in the workspace without account/collaborator sections. [POLICY]
+
+### 6. Emoji Tags
+- `#` and `@` tags accept Unicode emoji/pictographic characters either standalone (`#️⃣`, `#🔥`, `@🎯`) or mixed with letters/numbers (`#idea💡`, `@Patrick🦊`). [DOCS] and [VERIFIED]
+- Emoji tags participate identically in inline rendering (non-underlined sigil, underlined body), click-to-filter/toggle, search projection, autocomplete suggestions, and yellow match highlighting. [VERIFIED]
+
+## Embedded Images & File Attachments Specification (Gap 4)
+
+Verified against Workflowy's Basic Guide (`j5Ae3hhtNOODBiH9#/12f65acb314d`), sandbox menus (`•••`, `/upload`), and official file-upload documentation.
+
+### 1. Upload Entry Points
+- **Bullet `•••` menu**: `Upload file` item opens a native file picker targeting that node. [VERIFIED]
+- **Inline `/` slash command**: Typing `/upload` opens a caret-anchored command menu with `Upload file` (`ACTIONS` section); selecting it strips `/upload` and opens the file picker. [VERIFIED]
+- **Drag-and-drop**: Dropping one or more local files onto a bullet row uploads and attaches them to that node. [DOCS]
+- **Clipboard image paste**: Pasting an image (`Cmd/Ctrl+V`) while focused in a node uploads and attaches it to that node without corrupting plain text. [DOCS] / [POLICY]
+
+### 2. Local Persistence & Isolation
+- Files are stored locally in a DB-adjacent `uploads/` directory (`<db_dir>/uploads/<attachment_id>_<sanitized_filename>`), so isolated `APP_ENV=test` SQLite databases keep isolated temp upload storage and never touch personal files. [POLICY]
+- Metadata lives in SQLite `attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at)` with `ON DELETE CASCADE` on `nodes(id)`. Serving uses `GET /api/attachments/{id}/content` with safe `Content-Disposition` headers. [POLICY]
+
+### 3. Inline Preview, Resize & Lightbox
+- Attachments render in a `.file-preview` container **outside** `div[data-testid="node-content"]` (preserving the M1 plain-text DOM contract). [POLICY]
+- **Image attachments (`image/*`)**:
+  - Render inside `.image-viewer` (`border: 1px solid #ECEEF0; border-radius: 3px; overflow: hidden`) sized to `min(100%, display_width)` (default `480px`). [VERIFIED]
+  - Hovering reveals a right-edge vertical **resize handle** (drag left/right to scale and persist `display_width`) and a top-right circular `32×32` `⋮` menu (`Show full-screen`, `View original`, `Download`, `Delete`). [DOCS] and [VERIFIED]
+  - Double-clicking an image or selecting `Show full-screen` opens a fixed **Lightbox** (`rgba(0,0,0,0.8)` backdrop, `z-index: 400`) with full-resolution image preview, `View original`, `Download`, `Delete`, and `×` close (`Escape` or backdrop click dismisses). [VERIFIED]
+- **Non-image attachments**:
+  - Render as a compact bordered file card showing file icon, filename, human-readable size, `Download` / open action, and `Delete` button. [DOCS] and [POLICY]
+
+## Inline Backlinks Sections & Breadcrumb Previews Specification (Gap 7)
+
+Verified on both `[SANDBOX] Workflowy Spec Probe` (`05-Mirror Source` → `1 Backlink`) and the Basic Guide (`Steve Jobs` & `Time-focused` → `1 Backlink`).
+
+- Any node with ≥ 1 incoming `[[reference]]` displays an expandable **`N Backlink`** / **`N Backlinks`** section (`.wf-backlinks-inline`) directly inside the outline tree beneath its regular children (in list view and when zoomed into the node). [VERIFIED]
+- **Section header**: Indented one level (`36px`) under the target node with standard collapse triangle (`▸` / `▾`) and muted tertiary label (`#868C90`, no bullet dot). Collapsed by default in list view; expanded by default when zoomed into the target node so existing backlink assertions remain immediately visible. [VERIFIED] / [POLICY]
+- **Backlink entry layout**:
+  - **Breadcrumb trail above the row**: Rendered in `12px` muted `#868C90` (`opacity: 0.7`, hover `opacity: 1` + `underline`) with `5×8` `>` chevron separators and ellipsis truncation for long ancestor segments. Clicking an ancestor zooms straight to that placement. [VERIFIED]
+  - **Backlink row**: Leading diamond indicator + referencing node text. Clicking the row navigates directly to the referencing placement (clearing active filters and revealing completed targets per existing navigation policy). [VERIFIED]
+
+## Navigation, Search & Productivity Features Specification (Gap 8)
+
+Verified interactively on `[SANDBOX] Workflowy Spec Probe` and Workflowy documentation (excluding Sharing, Collaboration, and Web Clipper).
+
+### 1. Starred Pages & Starred Searches
+- Persisted in SQLite `starred_items(id, kind, placement_id, query, label, created_at)` (`kind IN ('page', 'search')`). [POLICY]
+- **Header Star button (`☆` / gold `★`)**: Stars/unstars the currently zoomed placement (or Home). [VERIFIED]
+- **Search Box Star button (`☆` / gold `★`)**: Appears inside `.search-field` whenever a search query is active; stars/unstars the query scoped to the current root placement. [VERIFIED]
+- **Sidebar `Starred` section**: Positioned **above `Home`** inside the left sidebar (hidden when empty) with a collapsible triangle header. [VERIFIED]
+  - Starred searches display a leading magnifying-glass icon, bold query (or custom name), muted `"in <Scope>"` label, and hover rename/unstar controls. Clicking navigates to the saved scope and applies the query. [VERIFIED] and [DOCS]
+  - Starred pages display the node title; clicking zooms to that placement. [VERIFIED]
+
+### 2. Quick Jump Menu (`Cmd+K` / `Ctrl+K` / `Ctrl+;`)
+- Centered `576px` modal (`margin-top: 10vh`, `#FFFFFF`, `1px solid #DCE0E2`, `--wf-shadow-m`) with `"Jump to..."` input and circular `×` clear button. [VERIFIED]
+- Empty query displays starred searches and starred pages (or `"Your starred pages will appear here."`). [VERIFIED]
+- Typing filters all workspace placements and named starred searches case-insensitively, highlighting matched substrings in `<b><u>...</u></b>` with ancestor breadcrumbs beneath each row. `ArrowUp`/`ArrowDown` moves selection, `Enter` navigates/applies search, `Escape` closes and restores prior focus. [VERIFIED]
+
+### 3. Keyboard Shortcuts Panel (`Cmd+/` / `Ctrl+/` / `Cmd+?`)
+- Opens a `380px` right-side reference drawer anchored below the `48px` header displaying grouped shortcut tables (`Outlining`, `Navigation`, `Editing & Formatting`, `Search & Productivity`) with muted keycap badges (`⌘K`, `⌘/`, `⌘↵`, `⇧↵`, `Tab`, `⇧Tab`, etc.). Toggled via `Cmd+/` (`Ctrl+/`, `Cmd+Shift+/`) or its close button. [VERIFIED]
+
+### 4. Inline `((` Mirror Trigger
+- Typing `((` inside a plain-text node opens a caret-anchored `480px` **`MIRROR FROM`** flyout menu listing matching workspace nodes (excluding self and logical/placement ancestors to enforce DAG acyclicity), with matched query highlighted in `<b><u>...</u></b>` and ancestor breadcrumbs beneath each row. [VERIFIED]
+- Accepting a candidate (`Enter` / `Tab` / click) removes the `((query` text from the source node and creates a live mirror placement of the chosen node (replacing the current node in-place when empty, or inserting as a child when the current node has other text). `Escape` closes the popup without mutating. [VERIFIED] and [POLICY]
+
+### 5. Multi-Node Selection
+- Supported entry interactions: `Alt+Click` on a bullet (toggle individual row), `Shift+Click` on a bullet (contiguous visible range from anchor), and `Shift+ArrowDown` / `Shift+ArrowUp` across rows (or mouse drag across bullet margins). [DOCS] and [VERIFIED]
+- Selected rows receive `.addedToSelection` (`#C1E1F2` full-width highlight; inner guide lines hidden) and open a floating vertical action flyout (`Complete`, `Indent`, `Outdent`, `Delete`, plus `N items` footer). [VERIFIED]
+- Keyboard batch actions when ≥ 1 rows are selected: `Tab` (indent), `Shift+Tab` (outdent), `Cmd/Ctrl+Enter` (toggle complete), `Cmd/Ctrl+Shift+Backspace` (delete selected), `Escape` (clear selection). [VERIFIED]
+
+### 6. Mirror Root vs. Materialized Child Indicator
+- Only mirror-root placements (where the node has > 1 occurrences and its parent placement's node has ≤ 1 occurrence) render the diamond mirror bullet; materialized children beneath a mirror display standard bullets. [VERIFIED]
 
 ## Size and hard parts
 

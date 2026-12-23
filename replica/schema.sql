@@ -78,6 +78,32 @@ CREATE TABLE IF NOT EXISTS backlinks (
 CREATE INDEX IF NOT EXISTS backlinks_target_idx
   ON backlinks(target_node_id, source_node_id);
 
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  storage_name TEXT NOT NULL,
+  display_width INTEGER NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS attachments_node_idx
+  ON attachments(node_id, created_at);
+
+CREATE TABLE IF NOT EXISTS starred_items (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('page', 'search')),
+  placement_id TEXT NULL REFERENCES placements(id) ON DELETE CASCADE,
+  query TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS starred_items_kind_idx
+  ON starred_items(kind, created_at);
+
 CREATE TABLE IF NOT EXISTS operations (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
