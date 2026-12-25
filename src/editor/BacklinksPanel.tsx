@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
-import type { BacklinkEntry, Node, NodeId, PlacementId, Workspace } from '../domain'
+import type { BacklinkEntry, Node, NodeId, Placement, PlacementId, Workspace } from '../domain'
 import { InlineBacklinks } from './InlineBacklinks'
 
 type Props = {
   nodeId: NodeId
   workspace: Workspace
   nodes: ReadonlyMap<NodeId, Node>
-  revision: unknown
+  placementsById?: ReadonlyMap<PlacementId, Placement>
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>
+  revision?: unknown
   prefetched?: readonly BacklinkEntry[]
   onOpenSource: (nodeId: NodeId) => void
   onZoom: (placementId: PlacementId) => void
@@ -16,41 +18,34 @@ export function BacklinksPanel({
   nodeId,
   workspace,
   nodes,
-  revision,
+  placementsById,
+  placementByNode,
   prefetched,
   onOpenSource,
   onZoom,
 }: Props) {
-  const [links, setLinks] = useState<BacklinkEntry[]>(() => (prefetched ? [...prefetched] : []))
-  const [loaded, setLoaded] = useState(Boolean(prefetched))
+  const [fetched, setFetched] = useState<BacklinkEntry[] | null>(null)
 
   useEffect(() => {
-    if (prefetched) {
-      setLinks([...prefetched])
-      setLoaded(true)
-    }
-  }, [prefetched])
-
-  useEffect(() => {
+    if (prefetched !== undefined) return
     let active = true
     fetch('/api/nodes/' + encodeURIComponent(nodeId) + '/backlinks', { headers: { Accept: 'application/json' } })
       .then(response => (response.ok ? response.json() : Promise.reject(Error('Unable to load backlinks'))))
       .then((data: BacklinkEntry[]) => {
         if (!active) return
-        setLinks(Array.isArray(data) ? data : [])
-        setLoaded(true)
+        setFetched(Array.isArray(data) ? data : [])
       })
       .catch(() => {
         if (!active) return
-        if (!prefetched) setLinks([])
-        setLoaded(true)
+        setFetched([])
       })
     return () => {
       active = false
     }
-  }, [nodeId, revision])
+  }, [nodeId, prefetched !== undefined])
 
-  if (!loaded || links.length === 0) return null
+  const links = prefetched !== undefined ? prefetched : (fetched ?? [])
+  if (links.length === 0) return null
 
   return (
     <div className="wf-zoomed-backlinks">
@@ -58,6 +53,8 @@ export function BacklinksPanel({
         entries={links}
         workspace={workspace}
         nodes={nodes}
+        placementsById={placementsById}
+        placementByNode={placementByNode}
         depth={0}
         defaultOpen
         testId="backlinks"

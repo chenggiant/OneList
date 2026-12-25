@@ -1,6 +1,7 @@
-import { useEffect, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { Attachment } from '../domain'
 import { Icon } from '../icons'
+import { focusFirstFocusable, trapTabKey } from '../Modal'
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -22,7 +23,13 @@ type ItemProps = {
 function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }: ItemProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [draftWidth, setDraftWidth] = useState<number | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
   const effectiveWidth = draftWidth ?? attachment.displayWidth ?? 480
+
+  useEffect(() => () => {
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = null
+  }, [])
 
   useEffect(() => {
     if (!menuOpen) return
@@ -39,22 +46,41 @@ function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }:
     if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
+    resizeCleanupRef.current?.()
     const startX = event.clientX
     const startWidth = effectiveWidth
     let latest = startWidth
+    let finished = false
 
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('pointerup', onFinish, true)
+      window.removeEventListener('pointercancel', onCancel, true)
+      window.removeEventListener('blur', onCancel)
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null
+    }
     const onMove = (moveEvent: PointerEvent) => {
       latest = Math.max(120, Math.min(1000, Math.round(startWidth + (moveEvent.clientX - startX))))
       setDraftWidth(latest)
     }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove, true)
-      window.removeEventListener('pointerup', onUp, true)
+    const onFinish = () => {
+      if (finished) return
+      finished = true
+      cleanup()
       setDraftWidth(null)
       if (latest !== (attachment.displayWidth ?? 480)) onResize(attachment.id, latest)
     }
+    const onCancel = () => {
+      if (finished) return
+      finished = true
+      cleanup()
+      setDraftWidth(null)
+    }
+    resizeCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove, true)
-    window.addEventListener('pointerup', onUp, true)
+    window.addEventListener('pointerup', onFinish, true)
+    window.addEventListener('pointercancel', onCancel, true)
+    window.addEventListener('blur', onCancel)
   }
 
   return (
@@ -72,6 +98,19 @@ function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }:
           data-testid="attachment-image"
         />
         <div className="image-menu-wrap">
+          <button
+            type="button"
+            className="image-menu-btn"
+            data-testid="attachment-expand-button"
+            aria-label="Expand image"
+            title="Expand image"
+            onClick={event => {
+              event.stopPropagation()
+              onOpenLightbox(attachment)
+            }}
+          >
+            <Icon name="expandFull" size={14} />
+          </button>
           <button
             type="button"
             className="image-menu-btn"
@@ -222,19 +261,33 @@ export function ImageLightbox({
   onClose: () => void
   onDelete: (attachmentId: string) => void
 }) {
+  const lightboxRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    focusFirstFocusable(lightboxRef.current)
+    return () => {
+      if (previous && previous !== document.body && previous.isConnected) previous.focus()
+    }
+  }, [])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation()
         onClose()
+        return
       }
+      trapTabKey(event, lightboxRef.current)
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose])
 
   return (
     <div
+      ref={lightboxRef}
       className="wf-lightbox"
       data-testid="image-lightbox"
       role="dialog"

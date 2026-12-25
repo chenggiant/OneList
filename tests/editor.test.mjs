@@ -4,9 +4,12 @@ import {
   applyLink,
   applyTextEdit,
   diffText,
+  insertDateMark,
   insertReference,
+  mergeRichText,
   reconcileReferences,
   safeHref,
+  setFormat,
   splitRichText,
   toggleFormat,
 } from '../src/editor/richText.ts'
@@ -105,4 +108,84 @@ test('typing groups share contiguous edits and break on idle or command boundari
   assert.notEqual(tracker.next('node', 'note'), afterIdle)
   tracker.boundary()
   assert.notEqual(tracker.next('node', 'note'), afterIdle)
+})
+
+test('splitRichText drops split atomic marks while keeping intact atomic marks and splitting formatting marks', () => {
+  const doc = {
+    text: 'Meet 2026-12-25 [[Target]] #tag @bob',
+    marks: [
+      { kind: 'bold', start: 0, end: 15 },
+      { kind: 'date', start: 5, end: 15, date: '2026-12-25' },
+      { kind: 'reference', start: 16, end: 26, target: 'n_target' },
+      { kind: 'tag', start: 27, end: 31, value: 'tag' },
+      { kind: 'mention', start: 32, end: 36, value: 'bob' },
+    ],
+  }
+  // Split inside the date mark (offset 10 -> "Meet 2026-" | "12-25 [[Target]] #tag @bob")
+  const [leftDate, rightDate] = splitRichText(doc, 10)
+  assert.equal(leftDate.marks.some(m => m.kind === 'date'), false)
+  assert.equal(rightDate.marks.some(m => m.kind === 'date'), false)
+  assert.deepEqual(leftDate.marks, [{ kind: 'bold', start: 0, end: 10 }])
+  assert.equal(rightDate.marks.some(m => m.kind === 'reference' && m.start === 6 && m.end === 16), true)
+  assert.equal(rightDate.marks.some(m => m.kind === 'tag' && m.start === 17 && m.end === 21), true)
+  assert.equal(rightDate.marks.some(m => m.kind === 'mention' && m.start === 22 && m.end === 26), true)
+
+  // Split inside the reference mark (offset 20)
+  const [leftRef, rightRef] = splitRichText(doc, 20)
+  assert.equal(leftRef.marks.some(m => m.kind === 'date' && m.start === 5 && m.end === 15), true)
+  assert.equal(leftRef.marks.some(m => m.kind === 'reference'), false)
+  assert.equal(rightRef.marks.some(m => m.kind === 'reference'), false)
+
+  // Split inside #tag (offset 29) and @mention (offset 34)
+  const [leftTag, rightTag] = splitRichText(doc, 29)
+  assert.equal(leftTag.marks.some(m => m.kind === 'tag'), false)
+  assert.equal(rightTag.marks.some(m => m.kind === 'tag'), false)
+  const [leftMention, rightMention] = splitRichText(doc, 34)
+  assert.equal(leftMention.marks.some(m => m.kind === 'mention'), false)
+  assert.equal(rightMention.marks.some(m => m.kind === 'mention'), false)
+})
+
+test('safeHref rejects empty mailto and ASCII control characters', () => {
+  assert.equal(safeHref('mailto:'), null)
+  assert.equal(safeHref('mailto:   '), null)
+  assert.equal(safeHref('https://example.com/\x00evil'), null)
+  assert.equal(safeHref('https://example.com/\nfoo'), null)
+  assert.equal(safeHref('https://example.com/\x7fbar'), null)
+  assert.equal(safeHref('mailto:hello@onelist.app'), 'mailto:hello@onelist.app')
+})
+
+test('applyTextEdit and diffText anchor duplicate-character edits accurately', () => {
+  const doc = { text: 'ab', marks: [{ kind: 'bold', start: 0, end: 2 }] }
+  // Without anchor, diffText('ab', 'aab') matches prefix 'a' and reports insertion at 1;
+  // with anchor { start: 0, end: 0 }, insertion is anchored at 0 so bold shifts to [1, 3].
+  assert.deepEqual(diffText('ab', 'aab', { start: 0, end: 0 }), { start: 0, oldEnd: 0, newEnd: 1 })
+  const edited = applyTextEdit(doc, 'aab', { start: 0, end: 0 })
+  assert.deepEqual(edited.marks, [{ kind: 'bold', start: 1, end: 3 }])
+
+  // Backspace anchor at offset 1 of 'aab' removes index 0, shifting bold [1, 3] back to [0, 2]
+  const backspaced = applyTextEdit(edited, 'ab', { start: 1, end: 1 })
+  assert.deepEqual(backspaced.marks, [{ kind: 'bold', start: 0, end: 2 }])
+
+  // setFormat explicitly disables or enables without flipping unexpectedly
+  const unbolded = setFormat(edited, 'bold', 0, 1, false)
+  assert.deepEqual(unbolded.marks, [{ kind: 'bold', start: 1, end: 3 }])
+  const rebolded = setFormat(unbolded, 'bold', 0, 1, true)
+  assert.deepEqual(rebolded.marks, [{ kind: 'bold', start: 0, end: 3 }])
+})
+
+test('insertDateMark preserves leading space after non-whitespace and mergeRichText shifts marks', () => {
+  const doc = { text: 'Call Bob', marks: [] }
+  const inserted = insertDateMark(doc, 8, 8, '2026-12-25')
+  assert.equal(inserted.doc.text, 'Call Bob 2026-12-25 ')
+  assert.deepEqual(inserted.doc.marks, [{ kind: 'date', start: 9, end: 19, date: '2026-12-25' }])
+
+  const merged = mergeRichText(
+    { text: 'Hello ', marks: [{ kind: 'bold', start: 0, end: 5 }] },
+    { text: 'World', marks: [{ kind: 'italic', start: 0, end: 5 }] },
+  )
+  assert.equal(merged.text, 'Hello World')
+  assert.deepEqual(merged.marks, [
+    { kind: 'bold', start: 0, end: 5 },
+    { kind: 'italic', start: 6, end: 11 },
+  ])
 })

@@ -9,9 +9,21 @@ import {
   parseIsoDate,
 } from '../dates'
 import { Icon } from '../icons'
+import { trapTabKey } from '../Modal'
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const FULL_MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+]
+const FULL_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const WEEKDAY_HEADERS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
+
+function formatFullDateLabel(iso: string): string {
+  const parsed = parseIsoDate(iso)
+  if (!parsed) return iso
+  return `${FULL_WEEKDAYS[parsed.getDay()]}, ${FULL_MONTH_NAMES[parsed.getMonth()]} ${parsed.getDate()}, ${parsed.getFullYear()}`
+}
 
 export function DateSuggestionPopup({
   date,
@@ -86,16 +98,19 @@ export function DatePickerPopover({
   rect: { left: number; bottom: number }
   onConfirm: (date: string, endDate?: string) => void
   onRemove?: () => void
-  onClose: () => void
+  onClose: (reason?: 'escape' | 'outside') => void
 }) {
   const popoverRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const gridRef = useRef<HTMLDivElement>(null)
   const initial = parseIsoDate(initialDate) ?? new Date()
   const [text, setText] = useState(() => formatDateRange(initialDate, initialEndDate))
+  const [inputError, setInputError] = useState('')
   const [rangeMode, setRangeMode] = useState(Boolean(initialEndDate && initialEndDate !== initialDate))
   const [startIso, setStartIso] = useState<string>(initialDate)
   const [endIso, setEndIso] = useState<string | undefined>(initialEndDate)
   const [awaitingEnd, setAwaitingEnd] = useState(false)
+  const [focusedIso, setFocusedIso] = useState<string>(initialDate)
   const [viewYear, setViewYear] = useState(initial.getFullYear())
   const [viewMonth, setViewMonth] = useState(initial.getMonth())
 
@@ -108,13 +123,13 @@ export function DatePickerPopover({
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target
       if (target instanceof globalThis.Node && popoverRef.current?.contains(target)) return
-      onClose()
+      onClose('outside')
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        onClose()
+        onClose('escape')
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
@@ -133,12 +148,25 @@ export function DatePickerPopover({
     setViewMonth(d.getMonth())
   }
 
+  function moveCalendarFocus(targetIso: string) {
+    const parsed = parseIsoDate(targetIso)
+    if (!parsed) return
+    setFocusedIso(targetIso)
+    setViewYear(parsed.getFullYear())
+    setViewMonth(parsed.getMonth())
+    requestAnimationFrame(() => {
+      gridRef.current?.querySelector<HTMLButtonElement>(`button[data-date="${targetIso}"]`)?.focus()
+    })
+  }
+
   function handleTextChange(next: string) {
     setText(next)
+    setInputError('')
     const parsed = parseDateInput(next)
     if (parsed) {
       setStartIso(parsed.date)
       setEndIso(parsed.endDate)
+      setFocusedIso(parsed.date)
       if (parsed.endDate) setRangeMode(true)
       const d = parseIsoDate(parsed.date)
       if (d) {
@@ -149,12 +177,17 @@ export function DatePickerPopover({
   }
 
   function submitText() {
-    const parsed = parseDateInput(text)
-    if (parsed) {
-      onConfirm(parsed.date, parsed.endDate)
+    if (!text.trim()) {
+      setInputError('Enter a valid date (e.g. 2026-12-25 or tomorrow)')
       return
     }
-    onConfirm(startIso, rangeMode ? endIso : undefined)
+    const parsed = parseDateInput(text)
+    if (!parsed) {
+      setInputError('Unrecognized date format')
+      return
+    }
+    setInputError('')
+    onConfirm(parsed.date, rangeMode ? parsed.endDate : undefined)
   }
 
   function pickPreset(kind: 'today' | 'tomorrow' | 'nextWeek') {
@@ -170,6 +203,8 @@ export function DatePickerPopover({
   }
 
   function pickDay(iso: string) {
+    setInputError('')
+    setFocusedIso(iso)
     if (!rangeMode) {
       onConfirm(iso)
       return
@@ -185,9 +220,14 @@ export function DatePickerPopover({
     onConfirm(normalized.date, normalized.endDate)
   }
 
+  const estimatedHeight = canRemove ? 435 : 395
   const left = Math.max(12, Math.min(rect.left, window.innerWidth - 268))
-  const top = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - 388))
+  const fitsBelow = rect.bottom + 6 + estimatedHeight <= window.innerHeight - 12
+  const top = fitsBelow
+    ? Math.max(12, rect.bottom + 6)
+    : Math.max(12, Math.min(rect.bottom - estimatedHeight - 28, window.innerHeight - estimatedHeight - 12))
   const rangeHi = endIso ?? startIso
+  const activeGridIso = cells.some(c => c.iso === focusedIso) ? focusedIso : (cells.find(c => c.inMonth)?.iso ?? cells[0]?.iso ?? initialDate)
 
   return (
     <div
@@ -195,8 +235,14 @@ export function DatePickerPopover({
       className="wf-date-picker"
       data-testid="date-picker"
       role="dialog"
+      aria-modal="true"
       aria-label="Date picker"
-      style={{ left: `${left}px`, top: `${top}px` }}
+      style={{ left: `${left}px`, top: `${top}px`, maxHeight: 'calc(100dvh - 24px)', overflowY: 'auto' }}
+      onKeyDown={event => {
+        if (event.key === 'Tab') {
+          trapTabKey(event, popoverRef.current)
+        }
+      }}
     >
       <div className="wf-date-picker-input-wrap">
         <input
@@ -206,6 +252,7 @@ export function DatePickerPopover({
           data-testid="date-picker-input"
           placeholder="YYYY-MM-DD or today"
           aria-label="Type date"
+          aria-invalid={Boolean(inputError)}
           value={text}
           onChange={event => handleTextChange(event.target.value)}
           onKeyDown={event => {
@@ -215,10 +262,11 @@ export function DatePickerPopover({
             } else if (event.key === 'Escape') {
               event.preventDefault()
               event.stopPropagation()
-              onClose()
+              onClose('escape')
             }
           }}
         />
+        {inputError && <div className="wf-date-picker-error" role="alert">{inputError}</div>}
       </div>
       <div className="wf-date-picker-presets">
         <button type="button" data-testid="date-preset-today" onClick={() => pickPreset('today')}>
@@ -246,7 +294,12 @@ export function DatePickerPopover({
         <div className="wf-date-picker-weekdays">
           {WEEKDAY_HEADERS.map(day => <span key={day}>{day}</span>)}
         </div>
-        <div className="wf-date-picker-grid">
+        <div
+          ref={gridRef}
+          className="wf-date-picker-grid"
+          role="grid"
+          aria-label={`${FULL_MONTH_NAMES[viewMonth]} ${viewYear}`}
+        >
           {cells.map(cell => {
             const isStart = cell.iso === startIso
             const isEnd = Boolean(endIso && cell.iso === endIso)
@@ -255,8 +308,11 @@ export function DatePickerPopover({
               <button
                 key={cell.iso}
                 type="button"
+                tabIndex={cell.iso === activeGridIso ? 0 : -1}
                 data-testid="date-picker-day"
                 data-date={cell.iso}
+                aria-label={formatFullDateLabel(cell.iso)}
+                aria-pressed={isStart || isEnd}
                 className={
                   'wf-date-day'
                   + (!cell.inMonth ? ' muted' : '')
@@ -264,13 +320,48 @@ export function DatePickerPopover({
                   + (isStart || isEnd ? ' selected' : '')
                   + (inRange && !isStart && !isEnd ? ' in-range' : '')
                 }
+                onFocus={() => setFocusedIso(cell.iso)}
                 onClick={() => pickDay(cell.iso)}
+                onKeyDown={event => {
+                  const base = parseIsoDate(cell.iso)
+                  if (!base) return
+                  if (event.key === 'ArrowRight') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, 1)))
+                  } else if (event.key === 'ArrowLeft') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, -1)))
+                  } else if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, 7)))
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, -7)))
+                  } else if (event.key === 'PageUp') {
+                    event.preventDefault()
+                    const prev = new Date(base.getFullYear(), base.getMonth() - 1, Math.min(base.getDate(), 28))
+                    moveCalendarFocus(formatIsoDate(prev))
+                  } else if (event.key === 'PageDown') {
+                    event.preventDefault()
+                    const next = new Date(base.getFullYear(), base.getMonth() + 1, Math.min(base.getDate(), 28))
+                    moveCalendarFocus(formatIsoDate(next))
+                  } else if (event.key === 'Home') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, -base.getDay())))
+                  } else if (event.key === 'End') {
+                    event.preventDefault()
+                    moveCalendarFocus(formatIsoDate(addDays(base, 6 - base.getDay())))
+                  }
+                }}
               >
                 {cell.day}
               </button>
             )
           })}
         </div>
+        {rangeMode && awaitingEnd && (
+          <div className="wf-date-picker-hint" aria-live="polite">Select end date</div>
+        )}
       </div>
       <div className="wf-date-picker-footer">
         <label className="wf-date-range-row">
@@ -285,6 +376,7 @@ export function DatePickerPopover({
               const next = !rangeMode
               setRangeMode(next)
               setAwaitingEnd(false)
+              setInputError('')
               if (!next) {
                 setEndIso(undefined)
                 setText(startIso)
@@ -294,6 +386,16 @@ export function DatePickerPopover({
             <span className="wf-switch-thumb" />
           </button>
         </label>
+        {canRemove && !rangeMode && Boolean(initialEndDate) && (
+          <button
+            type="button"
+            className="primary wf-date-apply-btn"
+            data-testid="date-picker-apply"
+            onClick={() => onConfirm(startIso)}
+          >
+            Apply
+          </button>
+        )}
         {canRemove && onRemove && (
           <button
             type="button"

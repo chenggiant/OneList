@@ -1,7 +1,65 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import type { Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
 import { CrumbChevron, Icon } from './icons'
+import { trapTabKey } from './Modal'
 import { path } from './workspace'
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return true
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const platform = nav.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent
+  return /mac|iphone|ipad|ipod/i.test(platform)
+}
+
+function computePopoverPosition(
+  rect: { left: number; bottom: number; top?: number },
+  width: number,
+  height: number,
+): { left: number; top: number } {
+  const margin = 12
+  const gap = 6
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  const left = Math.max(margin, Math.min(rect.left, vw - width - margin))
+  const anchorTop = rect.top ?? (rect.bottom - 24)
+  const maxHeight = Math.max(120, vh - margin * 2)
+  const clampedHeight = Math.min(height, maxHeight)
+  const spaceBelow = vh - rect.bottom - gap - margin
+  const spaceAbove = anchorTop - gap - margin
+  const top =
+    clampedHeight <= spaceBelow || spaceBelow >= spaceAbove
+      ? Math.max(margin, Math.min(rect.bottom + gap, vh - clampedHeight - margin))
+      : Math.max(margin, anchorTop - gap - clampedHeight)
+  return { left, top }
+}
+
+function useClampedPopoverPosition(
+  ref: RefObject<HTMLElement | null>,
+  rect: { left: number; bottom: number; top?: number },
+  estimatedWidth: number,
+  estimatedHeight: number,
+  measureKey: number,
+): { left: number; top: number } {
+  const [pos, setPos] = useState(() => computePopoverPosition(rect, estimatedWidth, estimatedHeight))
+
+  useLayoutEffect(() => {
+    const element = ref.current
+    const width = element ? Math.max(element.offsetWidth, 1) : estimatedWidth
+    const height = element ? Math.max(element.offsetHeight, 1) : estimatedHeight
+    setPos(computePopoverPosition(rect, width, height))
+  }, [ref, rect.left, rect.bottom, rect.top, estimatedWidth, estimatedHeight, measureKey])
+
+  return pos
+}
 
 function highlightMatch(text: string, query: string): ReactNode {
   const trimmed = query.trim()
@@ -69,10 +127,12 @@ export function QuickJumpModal({
 }) {
   const [term, setTerm] = useState('')
   const [active, setActive] = useState(0)
+  const modalRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const resultsRef = useRef<HTMLDivElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     previousFocus.current =
       document.activeElement instanceof HTMLElement && document.activeElement !== document.body
         ? document.activeElement
@@ -154,12 +214,21 @@ export function QuickJumpModal({
 
   const clampedActive = candidates.length ? Math.min(active, candidates.length - 1) : 0
 
+  useEffect(() => {
+    const activeOption = resultsRef.current?.querySelector<HTMLElement>(
+      `[data-option-index="${clampedActive}"]`,
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [clampedActive, candidates.length])
+
   function choose(candidate: JumpCandidate | undefined) {
     if (!candidate) return
     onClose()
     if (candidate.kind === 'search') onOpenStarredSearch(candidate.star)
     else onJumpPlacement(candidate.placementId)
   }
+
+  const activeDescendantId = candidates.length > 0 ? `wf-quick-jump-opt-${clampedActive}` : undefined
 
   return (
     <div
@@ -170,16 +239,31 @@ export function QuickJumpModal({
       }}
     >
       <div
+        ref={modalRef}
         className="wf-jump-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Jump to"
         data-testid="quick-jump"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
       >
         <div className="wf-jump-input-wrap">
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls="wf-quick-jump-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeDescendantId}
             className="wf-jump-input"
             data-testid="quick-jump-input"
             placeholder="Jump to..."
@@ -192,6 +276,7 @@ export function QuickJumpModal({
             onKeyDown={event => {
               if (event.key === 'Escape') {
                 event.preventDefault()
+                event.stopPropagation()
                 onClose()
               } else if (event.key === 'ArrowDown') {
                 event.preventDefault()
@@ -219,7 +304,13 @@ export function QuickJumpModal({
             </button>
           )}
         </div>
-        <div className="wf-jump-results" role="listbox" aria-label="Jump results">
+        <div
+          ref={resultsRef}
+          id="wf-quick-jump-listbox"
+          className="wf-jump-results"
+          role="listbox"
+          aria-label="Jump results"
+        >
           {candidates.length === 0 ? (
             <div className="wf-jump-empty">
               {term.trim() ? 'No matching items found.' : 'Your starred pages will appear here.'}
@@ -228,6 +319,8 @@ export function QuickJumpModal({
             candidates.map((candidate, index) => (
               <button
                 key={candidate.key}
+                id={`wf-quick-jump-opt-${index}`}
+                data-option-index={index}
                 type="button"
                 role="option"
                 aria-selected={index === clampedActive}
@@ -265,53 +358,87 @@ export function QuickJumpModal({
   )
 }
 
-const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ label: string; keys: string }> }> = [
-  {
-    title: 'Outlining',
-    items: [
-      { label: 'New sibling / split node', keys: '↵' },
-      { label: 'Indent node', keys: 'Tab' },
-      { label: 'Outdent node', keys: '⇧ Tab' },
-      { label: 'Add / exit note', keys: '⇧ ↵' },
-      { label: 'Complete / uncomplete', keys: '⌘ ↵' },
-      { label: 'Undo / Redo', keys: '⌘ Z / ⇧ ⌘ Z' },
-    ],
-  },
-  {
-    title: 'Navigation & Search',
-    items: [
-      { label: 'Jump to menu', keys: '⌘ K' },
-      { label: 'Toggle shortcuts drawer', keys: '⌘ /' },
-      { label: 'Move between bullets', keys: '↑ / ↓' },
-      { label: 'Zoom in (click bullet)', keys: 'Click •' },
-      { label: 'Filter by tag (click tag)', keys: 'Click #tag' },
-    ],
-  },
-  {
-    title: 'Linking, Mirrors & Files',
-    items: [
-      { label: 'Insert internal link', keys: '[[' },
-      { label: 'Mirror from existing node', keys: '((' },
-      { label: 'Insert date picker / tag', keys: '!! / today + Tab' },
-      { label: 'Upload file command', keys: '/upload' },
-      { label: 'Bold / Italic / Underline', keys: '⌘ B / I / U' },
-      { label: 'Inline code', keys: '⇧ ⌘ C' },
-      { label: 'Code block', keys: '⌥ ⌘ 6 / ```' },
-    ],
-  },
-  {
-    title: 'Multi-Select',
-    items: [
-      { label: 'Toggle bullet in selection', keys: '⌥ Click •' },
-      { label: 'Select contiguous range', keys: '⇧ Click • / ⇧ ↑↓' },
-      { label: 'Batch complete selected', keys: '⌘ ↵' },
-      { label: 'Batch indent / outdent', keys: 'Tab / ⇧ Tab' },
-      { label: 'Clear selection', keys: 'Esc' },
-    ],
-  },
-]
+function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<{ label: string; keys: string }> }> {
+  const mod = mac ? '⌘' : 'Ctrl+'
+  const alt = mac ? '⌥' : 'Alt+'
+  const shift = mac ? '⇧' : 'Shift+'
+  const enter = mac ? '↵' : 'Enter'
+  const sep = mac ? ' ' : ''
+  return [
+    {
+      title: 'Outlining',
+      items: [
+        { label: 'New sibling / split node', keys: enter },
+        { label: 'Indent node', keys: 'Tab' },
+        { label: 'Outdent node', keys: `${shift}${sep}Tab` },
+        { label: 'Add / exit note', keys: `${shift}${sep}${enter}` },
+        { label: 'Complete / uncomplete', keys: `${mod}${sep}${enter}` },
+        { label: 'Undo / Redo', keys: `${mod}${sep}Z / ${shift}${sep}${mod}${sep}Z` },
+      ],
+    },
+    {
+      title: 'Navigation & Search',
+      items: [
+        { label: 'Jump to menu', keys: `${mod}${sep}K` },
+        { label: 'Toggle shortcuts drawer', keys: `${mod}${sep}/` },
+        { label: 'Move between bullets', keys: '↑ / ↓' },
+        { label: 'Zoom in (click bullet)', keys: 'Click •' },
+        { label: 'Filter by tag (click tag)', keys: 'Click #tag' },
+      ],
+    },
+    {
+      title: 'Linking, Mirrors & Files',
+      items: [
+        { label: 'Insert internal link', keys: '[[' },
+        { label: 'Mirror from existing node', keys: '((' },
+        { label: 'Insert date picker / tag', keys: '!! / today + Tab' },
+        { label: 'Upload file command', keys: '/upload' },
+        { label: 'Bold / Italic / Underline', keys: `${mod}${sep}B / I / U` },
+        { label: 'Inline code', keys: `${shift}${sep}${mod}${sep}C` },
+        { label: 'Code block', keys: `${alt}${sep}${mod}${sep}6 / \`\`\`` },
+      ],
+    },
+    {
+      title: 'Multi-Select',
+      items: [
+        { label: 'Toggle bullet in selection', keys: `${alt} Click •` },
+        { label: 'Select contiguous range', keys: `${shift} Click • / ${shift} ↑↓` },
+        { label: 'Batch complete selected', keys: `${mod}${sep}${enter}` },
+        { label: 'Batch indent / outdent', keys: `Tab / ${shift}${sep}Tab` },
+        { label: 'Clear selection', keys: 'Esc' },
+      ],
+    },
+  ]
+}
 
 export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+  const groups = useMemo(() => buildShortcutGroups(isMacPlatform()), [])
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    closeButtonRef.current?.focus()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [onClose])
+
   return (
     <aside
       className="wf-shortcuts-drawer"
@@ -322,6 +449,7 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
       <div className="wf-shortcuts-header">
         <span className="wf-shortcuts-tab active">Hotkeys</span>
         <button
+          ref={closeButtonRef}
           type="button"
           className="wf-icon-btn"
           data-testid="shortcuts-close"
@@ -332,7 +460,7 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
         </button>
       </div>
       <div className="wf-shortcuts-body">
-        {SHORTCUT_GROUPS.map(group => (
+        {groups.map(group => (
           <div key={group.title} className="wf-shortcuts-group">
             <h3>{group.title}</h3>
             {group.items.map(item => (
@@ -362,16 +490,31 @@ export function InlineMirrorPicker({
   onChoose,
 }: {
   query: string
-  rect: { left: number; bottom: number }
+  rect: { left: number; bottom: number; top?: number }
   candidates: readonly InlineMirrorCandidate[]
   activeIndex: number
   onActive: (index: number) => void
   onChoose: (node: Node) => void
 }) {
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - 492))
-  const top = Math.min(rect.bottom + 6, window.innerHeight - 280)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const { left, top } = useClampedPopoverPosition(
+    menuRef,
+    rect,
+    typeof window !== 'undefined' ? Math.min(480, window.innerWidth - 24) : 480,
+    280,
+    candidates.length,
+  )
+
+  useEffect(() => {
+    const activeOption = menuRef.current?.querySelector<HTMLElement>(
+      `[data-option-index="${activeIndex}"]`,
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [activeIndex, candidates.length])
+
   return (
     <div
+      ref={menuRef}
       className="wf-mirror-flyout"
       data-testid="inline-mirror-picker"
       role="listbox"
@@ -385,6 +528,7 @@ export function InlineMirrorPicker({
         candidates.map((candidate, index) => (
           <button
             key={candidate.node.id}
+            data-option-index={index}
             type="button"
             role="option"
             aria-selected={index === activeIndex}
@@ -512,17 +656,32 @@ export function SlashCommandMenu({
   onActive,
   onChoose,
 }: {
-  rect: { left: number; bottom: number }
+  rect: { left: number; bottom: number; top?: number }
   commands: readonly SlashCommandItem[]
   activeIndex: number
   onActive: (index: number) => void
   onChoose: (id: SlashCommandId) => void
 }) {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const { left, top } = useClampedPopoverPosition(
+    menuRef,
+    rect,
+    240,
+    Math.min(340, commands.length * 32 + 36),
+    commands.length,
+  )
+
+  useEffect(() => {
+    const activeOption = menuRef.current?.querySelector<HTMLElement>(
+      `[data-option-index="${activeIndex}"]`,
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [activeIndex, commands.length])
+
   if (!commands.length) return null
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - 260))
-  const top = Math.min(rect.bottom + 6, window.innerHeight - 260)
   return (
     <div
+      ref={menuRef}
       className="wf-slash-menu"
       data-testid="slash-menu"
       role="listbox"
@@ -533,6 +692,7 @@ export function SlashCommandMenu({
       {commands.map((cmd, index) => (
         <button
           key={cmd.id}
+          data-option-index={index}
           type="button"
           role="option"
           aria-selected={index === activeIndex}
@@ -564,10 +724,20 @@ export function MovePickerModal({
 }) {
   const [term, setTerm] = useState('')
   const [active, setActive] = useState(0)
+  const modalRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const resultsRef = useRef<HTMLDivElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
     inputRef.current?.focus()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
   }, [])
 
   const filtered = useMemo(() => {
@@ -578,6 +748,15 @@ export function MovePickerModal({
 
   const clampedActive = filtered.length ? Math.min(active, filtered.length - 1) : 0
 
+  useEffect(() => {
+    const activeOption = resultsRef.current?.querySelector<HTMLElement>(
+      `[data-option-index="${clampedActive}"]`,
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [clampedActive, filtered.length])
+
+  const activeDescendantId = filtered.length > 0 ? `wf-move-picker-opt-${clampedActive}` : undefined
+
   return (
     <div
       className="wf-jump-backdrop"
@@ -587,16 +766,31 @@ export function MovePickerModal({
       }}
     >
       <div
+        ref={modalRef}
         className="wf-jump-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Move to"
         data-testid="move-picker"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
       >
         <div className="wf-jump-input-wrap">
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls="wf-move-picker-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeDescendantId}
             className="wf-jump-input"
             data-testid="move-picker-input"
             placeholder={`Move "${sourceTitle || 'Untitled'}" to…`}
@@ -609,6 +803,7 @@ export function MovePickerModal({
             onKeyDown={event => {
               if (event.key === 'Escape') {
                 event.preventDefault()
+                event.stopPropagation()
                 onClose()
               } else if (event.key === 'ArrowDown') {
                 event.preventDefault()
@@ -632,13 +827,21 @@ export function MovePickerModal({
             <Icon name="close" size={16} />
           </button>
         </div>
-        <div className="wf-jump-results" role="listbox" aria-label="Move destinations">
+        <div
+          ref={resultsRef}
+          id="wf-move-picker-listbox"
+          className="wf-jump-results"
+          role="listbox"
+          aria-label="Move destinations"
+        >
           {filtered.length === 0 ? (
             <div className="wf-jump-empty">No matching destinations.</div>
           ) : (
             filtered.map((dest, index) => (
               <button
                 key={dest.id}
+                id={`wf-move-picker-opt-${index}`}
+                data-option-index={index}
                 type="button"
                 role="option"
                 aria-selected={index === clampedActive}
@@ -669,40 +872,50 @@ export function MultiSelectMenu({
   onIndent,
   onOutdent,
   onConvertToCodeBlock,
+  onMove,
   onDelete,
   onClear,
+  shortcutsOpen = false,
 }: {
   count: number
   onComplete: () => void
   onIndent: () => void
   onOutdent: () => void
   onConvertToCodeBlock: () => void
+  onMove?: () => void
   onDelete: () => void
   onClear: () => void
+  shortcutsOpen?: boolean
 }) {
+  const mac = useMemo(() => isMacPlatform(), [])
   if (count === 0) return null
   return (
     <div
-      className="wf-selection-menu"
+      className={'wf-selection-menu' + (shortcutsOpen ? ' shortcuts-open' : '')}
       data-testid="multi-select-menu"
       role="toolbar"
       aria-label="Selection actions"
     >
       <button type="button" data-testid="multi-select-complete" onClick={onComplete}>
-        <Icon name="check" size={14} /> Complete <kbd className="wf-keycap">⌘↵</kbd>
+        <Icon name="check" size={14} /> Complete <kbd className="wf-keycap">{mac ? '⌘↵' : 'Ctrl+Enter'}</kbd>
       </button>
       <button type="button" data-testid="multi-select-indent" onClick={onIndent}>
         <Icon name="right" size={14} /> Indent <kbd className="wf-keycap">Tab</kbd>
       </button>
       <button type="button" data-testid="multi-select-outdent" onClick={onOutdent}>
-        <Icon name="left" size={14} /> Outdent <kbd className="wf-keycap">⇧Tab</kbd>
+        <Icon name="left" size={14} /> Outdent <kbd className="wf-keycap">{mac ? '⇧Tab' : 'Shift+Tab'}</kbd>
       </button>
+      {onMove && (
+        <button type="button" data-testid="multi-select-move" onClick={onMove}>
+          <Icon name="move" size={14} /> Move to…
+        </button>
+      )}
       <button type="button" data-testid="multi-select-code-block" onClick={onConvertToCodeBlock}>
         <Icon name="code" size={14} /> Code block
       </button>
       <hr className="wf-menu-divider" />
       <button type="button" className="danger" data-testid="multi-select-delete" onClick={onDelete}>
-        <Icon name="trash" size={14} /> Delete <kbd className="wf-keycap">⇧⌘⌫</kbd>
+        <Icon name="trash" size={14} /> Delete <kbd className="wf-keycap">{mac ? '⇧⌘⌫' : 'Ctrl+Shift+Bksp'}</kbd>
       </button>
       <div className="wf-selection-footer">
         <span data-testid="multi-select-count">{count} {count === 1 ? 'item' : 'items'}</span>
@@ -713,15 +926,16 @@ export function MultiSelectMenu({
 }
 
 export const TAG_COLOR_SWATCHES: ReadonlyArray<{ id: string; label: string; bg: string; fg: string }> = [
-  { id: 'red', label: 'Red', bg: '#fad2cf', fg: '#a50e0e' },
-  { id: 'orange', label: 'Orange', bg: '#fde2c4', fg: '#b06000' },
-  { id: 'yellow', label: 'Yellow', bg: '#fef7b8', fg: '#8a6d00' },
-  { id: 'green', label: 'Green', bg: '#ceead6', fg: '#137333' },
-  { id: 'teal', label: 'Teal', bg: '#ccf2f4', fg: '#007b83' },
-  { id: 'blue', label: 'Blue', bg: '#d2e3fc', fg: '#174ea6' },
-  { id: 'purple', label: 'Purple', bg: '#e9d5ff', fg: '#6b21a8' },
-  { id: 'pink', label: 'Pink', bg: '#fce7f3', fg: '#9d174d' },
-  { id: 'gray', label: 'Gray', bg: '#e5e7eb', fg: '#374151' },
+  { id: 'red', label: 'Red', bg: '#fbd5d5', fg: '#4b5155' },
+  { id: 'orange', label: 'Orange', bg: '#fcd9bd', fg: '#4b5155' },
+  { id: 'yellow', label: 'Yellow', bg: '#fce96a', fg: '#4b5155' },
+  { id: 'green', label: 'Green', bg: '#bcf0da', fg: '#4b5155' },
+  { id: 'teal', label: 'Teal', bg: '#bcf0f0', fg: '#4b5155' },
+  { id: 'sky', label: 'Sky', bg: '#bae6fd', fg: '#4b5155' },
+  { id: 'blue', label: 'Blue', bg: '#c3ddfd', fg: '#4b5155' },
+  { id: 'purple', label: 'Purple', bg: '#dcd7fe', fg: '#4b5155' },
+  { id: 'pink', label: 'Pink', bg: '#fbd7fe', fg: '#4b5155' },
+  { id: 'gray', label: 'Gray', bg: '#e2e8f0', fg: '#4b5155' },
 ]
 
 export function TagColorMenu({
@@ -733,11 +947,12 @@ export function TagColorMenu({
 }: {
   tag: string
   currentColor: string | null
-  rect: { left: number; bottom: number }
+  rect: { left: number; bottom: number; top?: number }
   onSelect: (color: string | null) => void
   onClose: () => void
 }) {
   const menuRef = useRef<HTMLDivElement>(null)
+  const { left, top } = useClampedPopoverPosition(menuRef, rect, 364, 84, 1)
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -748,19 +963,17 @@ export function TagColorMenu({
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation()
         onClose()
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [onClose])
-
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - 230))
-  const top = Math.min(rect.bottom + 6, window.innerHeight - 150)
 
   return (
     <div
@@ -775,6 +988,19 @@ export function TagColorMenu({
         <span>Colorize <strong>{tag}</strong></span>
       </div>
       <div className="wf-tag-color-grid">
+        <button
+          type="button"
+          className="wf-tag-color-reset"
+          data-testid="tag-color-reset"
+          aria-label="Remove color"
+          title="Remove color"
+          onMouseDown={event => event.preventDefault()}
+          onClick={() => onSelect(null)}
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <line x1="2.5" y1="13.5" x2="13.5" y2="2.5" stroke="#eb5757" strokeWidth="1.75" strokeLinecap="round" />
+          </svg>
+        </button>
         {TAG_COLOR_SWATCHES.map(swatch => {
           const active = currentColor === swatch.id
           return (
@@ -790,22 +1016,11 @@ export function TagColorMenu({
               onMouseDown={event => event.preventDefault()}
               onClick={() => onSelect(active ? null : swatch.id)}
             >
-              {active ? '✓' : 'A'}
+              A
             </button>
           )
         })}
       </div>
-      {currentColor && (
-        <button
-          type="button"
-          className="wf-tag-color-reset"
-          data-testid="tag-color-reset"
-          onMouseDown={event => event.preventDefault()}
-          onClick={() => onSelect(null)}
-        >
-          Remove color
-        </button>
-      )}
     </div>
   )
 }

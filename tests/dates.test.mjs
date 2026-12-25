@@ -98,6 +98,42 @@ test('dateQuery detects !! picker trigger and inline date phrases while ignoring
   assert.equal(dateQuery('Deadline 2026-12-25', 19, [{ start: 9, end: 19 }], NOW), null)
 })
 
+test('dateQuery recognizes day-month, month-day ranges, "to" ranges, and rolling next/last N days', () => {
+  const dayMonth = dateQuery('Meet 25 Dec', 11, [], NOW)
+  assert.equal(dayMonth?.trigger, 'inline')
+  assert.equal(dayMonth?.date, '2026-12-25')
+  assert.equal(dayMonth?.raw, '25 Dec')
+
+  const monthRange = dateQuery('Holiday Dec 25 - Dec 30', 23, [], NOW)
+  assert.equal(monthRange?.trigger, 'inline')
+  assert.equal(monthRange?.date, '2026-12-25')
+  assert.equal(monthRange?.endDate, '2026-12-30')
+  assert.equal(monthRange?.raw, 'Dec 25 - Dec 30')
+
+  const toRange = dateQuery('Trip today to tomorrow', 22, [], NOW)
+  assert.equal(toRange?.trigger, 'inline')
+  assert.equal(toRange?.date, '2026-12-23')
+  assert.equal(toRange?.endDate, '2026-12-24')
+  assert.equal(toRange?.raw, 'today to tomorrow')
+
+  const next7 = dateQuery('Plan next 7 days', 16, [], NOW)
+  assert.equal(next7?.trigger, 'inline')
+  assert.equal(next7?.date, '2026-12-23')
+  assert.equal(next7?.endDate, '2026-12-30')
+  assert.equal(next7?.raw, 'next 7 days')
+
+  const last7 = dateQuery('Review last 7 days', 18, [], NOW)
+  assert.equal(last7?.trigger, 'inline')
+  assert.equal(last7?.date, '2026-12-16')
+  assert.equal(last7?.endDate, '2026-12-23')
+
+  // next <weekday> when today is the day before resolves to next week (+8), not tomorrow (+1)
+  const saturday = new Date(2026, 11, 26) // Saturday 2026-12-26
+  assert.deepEqual(parseSingleDateExpression('next sunday', saturday), { date: '2027-01-03' })
+  // Wide left range preserves max(leftEnd, rightEnd)
+  assert.deepEqual(parseDateInput('this year - Dec 1', NOW), { date: '2026-01-01', endDate: '2026-12-31' })
+})
+
 test('semantic date search matches Workflowy behavior for months, month+day, years, weekdays, relative offsets, and negated dates', () => {
   // Mirrors the exact live Workflowy experiment T1..T5 on Wed 2026-12-23
   const nodes = [

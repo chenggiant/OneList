@@ -51,7 +51,7 @@ try {
   launch('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--strictPort', '--port', String(webPort)], {
     LOOMTREE_API_ORIGIN: apiURL,
   })
-  await Promise.all([ready(`${apiURL}/api/workspace`), ready(webURL)])
+  await Promise.all([ready(`${apiURL}/api/health`), ready(webURL)])
   const bootstrapOpml = await readFile(bootstrapOpmlPath, 'utf8').catch(() => '')
   if (bootstrapOpml.trim()) {
     const response = await fetch(`${apiURL}/api/import/opml`, {

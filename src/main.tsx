@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { contentFor, noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
+import { contentFor, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import {
   loadAllBacklinks,
@@ -31,7 +31,7 @@ import {
   type StarredItem,
   type Workspace,
 } from './domain'
-import { children, loadShowCompleted, path, saveShowCompleted, visible, type Row } from './workspace'
+import { applyCommandResult, applyWorkspaceDelta, children, loadShowCompleted, path, saveShowCompleted, visible, workspaceIndex, type Row } from './workspace'
 import { rankBetween } from './rank'
 import { parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken } from './search'
 import { CrumbChevron, ExpandTriangle, Icon } from './icons'
@@ -41,7 +41,8 @@ import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
 import { formatIsoDate } from './dates'
-import { applyLink, applyTextEdit, diffText, insertDateMark, insertReference, reconcileReferences, removeDateMark, replaceDateMark, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertReference, reconcileReferences, removeDateMark, replaceDateMark, setFormat, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { renderInlineRichText } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
@@ -148,11 +149,13 @@ type EditorSuggestion = {
 }
 type QueueMeta = {
   upTo?: number
+  focusVersion?: number
   restore?: boolean
   target?: 'content' | 'note'
   focusSelection?: { start?: number; end?: number }
   preserveSelection?: boolean
   splitPlacementId?: PlacementId
+  refreshMeta?: boolean
 }
 type OptimisticSplit = {
   newPlacementId: PlacementId
@@ -216,6 +219,7 @@ type RowHandlers = {
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
+  onNoteBlur: (placementId: PlacementId, node: Node) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
@@ -264,6 +268,7 @@ type AppActions = {
   noteChange: RowHandlers['onNoteChange']
   noteExit: (placementId: PlacementId, node: Node) => void
   noteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
+  noteBlur: (placementId: PlacementId, node: Node) => void
   navigate: (nodeId: NodeId) => void
   openBacklinkSource: (nodeId: NodeId) => void
   suggestionPick: (placementId: PlacementId, item: string) => void
@@ -291,26 +296,40 @@ function mergeNode(node: Node, pending: PendingMap): Node {
 }
 
 function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, splits: OptimisticSplit[]): Workspace {
-  const hasPending = Object.keys(pending).length > 0
+  const pendingEntries = Object.entries(pending)
+  const hasPending = pendingEntries.length > 0
   if (!splits.length) {
     if (!hasPending) return workspace
-    return { ...workspace, nodes: workspace.nodes.map(node => mergeNode(node, pending)) }
+    const { nodes } = workspaceIndex(workspace)
+    const upsertNodes: Node[] = []
+    for (const [id] of pendingEntries) {
+      const node = nodes.get(id as NodeId)
+      if (node) upsertNodes.push(mergeNode(node, pending))
+    }
+    if (!upsertNodes.length) return workspace
+    return applyWorkspaceDelta(workspace, {
+      nodes: { upsert: upsertNodes, delete: [] },
+      edges: { upsert: [], delete: [] },
+      placements: { upsert: [], delete: [] },
+    })
   }
-  const nodes = new Map<NodeId, Node>(workspace.nodes.map(node => [node.id, node]))
-  const placements = new Map<PlacementId, Placement>(workspace.placements.map(placement => [placement.id, placement]))
+  const index = workspaceIndex(workspace)
+  const patchedNodes = new Map<NodeId, Node>()
+  const patchedPlacements = new Map<PlacementId, Placement>()
   const splitVersion = new Map<NodeId, number>()
+  const getNode = (id: NodeId) => patchedNodes.get(id) ?? index.nodes.get(id)
   for (const split of splits) {
-    const source = nodes.get(split.sourceNodeId)
-    if (source) nodes.set(split.sourceNodeId, { ...source, text: split.leftDoc })
-    nodes.set(split.newNodeId, {
+    const source = getNode(split.sourceNodeId)
+    if (source) patchedNodes.set(split.sourceNodeId, { ...source, text: split.leftDoc })
+    patchedNodes.set(split.newNodeId, {
       id: split.newNodeId,
       text: split.rightDoc,
       note: { text: '', marks: [] },
       completedAt: null,
       layoutMode: 'list',
     })
-    if (!placements.has(split.newPlacementId)) {
-      placements.set(split.newPlacementId, {
+    if (!index.placements.has(split.newPlacementId) && !patchedPlacements.has(split.newPlacementId)) {
+      patchedPlacements.set(split.newPlacementId, {
         id: split.newPlacementId,
         parentPlacementId: split.parentPlacementId,
         nodeId: split.newNodeId,
@@ -324,18 +343,22 @@ function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, spli
     splitVersion.set(split.newNodeId, split.version)
   }
   if (hasPending) {
-    for (const [id, entry] of Object.entries(pending)) {
+    for (const [id, entry] of pendingEntries) {
       const nodeId = id as NodeId
-      const node = nodes.get(nodeId)
+      const node = getNode(nodeId)
       if (!node) continue
       const baseVersion = splitVersion.get(nodeId) ?? -1
       const text = entry.text && entry.text.version > baseVersion ? entry.text.doc : node.text
       const note = entry.note ? entry.note.doc : node.note
       const layoutMode = entry.layoutMode ? entry.layoutMode.value : node.layoutMode
-      nodes.set(nodeId, { ...node, text, note, layoutMode })
+      patchedNodes.set(nodeId, { ...node, text, note, layoutMode })
     }
   }
-  return { ...workspace, nodes: [...nodes.values()], placements: [...placements.values()] }
+  return applyWorkspaceDelta(workspace, {
+    nodes: { upsert: [...patchedNodes.values()], delete: [] },
+    edges: { upsert: [], delete: [] },
+    placements: { upsert: [...patchedPlacements.values()], delete: [] },
+  })
 }
 
 function mirrorMenuButton(placementId: PlacementId) {
@@ -353,6 +376,21 @@ function MirrorPicker({
   onChoose: (destinationId: PlacementId) => void
   onClose: () => void
 }) {
+  const [term, setTerm] = useState('')
+  const [active, setActive] = useState(0)
+  const listRef = useRef<HTMLDivElement>(null)
+  const filtered = useMemo(() => {
+    const q = term.trim().toLowerCase()
+    if (!q) return locations
+    return locations.filter(location => location.label.toLowerCase().includes(q))
+  }, [locations, term])
+  const clampedActive = filtered.length ? Math.min(active, filtered.length - 1) : 0
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-option-index="${clampedActive}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [clampedActive, filtered.length])
+
   return <ModalFrame
     role="dialog"
     ariaLabel="Choose mirror location"
@@ -363,19 +401,180 @@ function MirrorPicker({
   >
     <header>
       <strong>Create mirror</strong>
-      <button type="button" aria-label="Close mirror location picker" onClick={onClose}>×</button>
+      <button type="button" aria-label="Close mirror location picker" onClick={onClose}>
+        <Icon name="close" size={14} />
+      </button>
     </header>
     <p className="picker-source">Choose where to show “{source.node.text.text || 'Untitled'}”.</p>
-    <div className="mirror-destinations">
-      {locations.map(location => <button
-        type="button"
-        key={location.id}
-        data-testid="mirror-destination"
-        data-placement-id={location.id}
-        onClick={() => onChoose(location.id)}
-      >{location.label}</button>)}
+    <input
+      type="text"
+      className="wf-jump-input"
+      placeholder="Filter destinations…"
+      aria-label="Filter mirror destinations"
+      value={term}
+      onChange={event => {
+        setTerm(event.target.value)
+        setActive(0)
+      }}
+      onKeyDown={event => {
+        if (event.key === 'ArrowDown' && filtered.length) {
+          event.preventDefault()
+          setActive((clampedActive + 1) % filtered.length)
+        } else if (event.key === 'ArrowUp' && filtered.length) {
+          event.preventDefault()
+          setActive((clampedActive - 1 + filtered.length) % filtered.length)
+        } else if (event.key === 'Enter' && filtered.length) {
+          event.preventDefault()
+          onChoose(filtered[clampedActive].id)
+        }
+      }}
+    />
+    <div ref={listRef} className="mirror-destinations" role="listbox" aria-label="Mirror destinations">
+      {filtered.length === 0 ? (
+        <div className="wf-jump-empty">No matching destinations.</div>
+      ) : (
+        filtered.map((location, index) => <button
+          type="button"
+          key={location.id}
+          role="option"
+          aria-selected={index === clampedActive}
+          data-option-index={index}
+          className={index === clampedActive ? 'active' : undefined}
+          data-testid="mirror-destination"
+          data-placement-id={location.id}
+          onMouseEnter={() => setActive(index)}
+          onClick={() => onChoose(location.id)}
+        >{location.label}</button>)
+      )}
     </div>
   </ModalFrame>
+}
+
+function EditablePageHeading({
+  node,
+  onEditTitle,
+  onEnterTitle,
+  onShiftEnterTitle,
+  onEditNote,
+}: {
+  node: Node
+  onEditTitle: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
+  onEnterTitle: () => void
+  onShiftEnterTitle: () => void
+  onEditNote: (value: string, after: { start: number; end: number }) => void
+}) {
+  const titleRef = useRef<HTMLHeadingElement>(null)
+  const noteRef = useRef<HTMLParagraphElement>(null)
+  const titleComposing = useRef(false)
+  const noteComposing = useRef(false)
+  const [noteOpen, setNoteOpen] = useState(false)
+
+  useLayoutEffect(() => {
+    const el = titleRef.current
+    if (!el || titleComposing.current) return
+    const display = node.text.text || 'Untitled'
+    if (document.activeElement !== el && el.textContent !== display) {
+      el.textContent = display
+    } else if (document.activeElement === el && el.textContent !== node.text.text) {
+      el.textContent = node.text.text
+    }
+  }, [node.id, node.text.text])
+
+  useLayoutEffect(() => {
+    const el = noteRef.current
+    if (!el || noteComposing.current) return
+    if (el.textContent !== node.note.text) el.textContent = node.note.text
+  }, [node.id, node.note.text, noteOpen])
+
+  useEffect(() => {
+    setNoteOpen(false)
+  }, [node.id])
+
+  const showNote = Boolean(node.note.text) || noteOpen
+
+  return (
+    <>
+      <h1
+        ref={titleRef}
+        className="wf-page-title"
+        contentEditable
+        suppressContentEditableWarning
+        role="textbox"
+        aria-label="Page title"
+        spellCheck={false}
+        onFocus={event => {
+          if (!node.text.text && event.currentTarget.textContent === 'Untitled') {
+            event.currentTarget.textContent = ''
+          }
+        }}
+        onBlur={event => {
+          if (!event.currentTarget.textContent) {
+            event.currentTarget.textContent = 'Untitled'
+          }
+        }}
+        onCompositionStart={() => { titleComposing.current = true }}
+        onCompositionEnd={event => {
+          titleComposing.current = false
+          const value = event.currentTarget.textContent ?? ''
+          onEditTitle(value, undefined, { start: value.length, end: value.length })
+        }}
+        onInput={event => {
+          if (titleComposing.current) return
+          const value = event.currentTarget.textContent ?? ''
+          onEditTitle(value, undefined, { start: value.length, end: value.length })
+        }}
+        onKeyDown={event => {
+          if (titleComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+          if (event.key === 'Enter' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+            event.preventDefault()
+            setNoteOpen(true)
+            onShiftEnterTitle()
+            requestAnimationFrame(() => noteRef.current?.focus())
+            return
+          }
+          if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+            event.preventDefault()
+            onEnterTitle()
+          }
+        }}
+      />
+      {showNote && (
+        <p
+          ref={noteRef}
+          className="wf-page-note"
+          data-testid="page-note"
+          contentEditable
+          suppressContentEditableWarning
+          role="textbox"
+          aria-label="Page note"
+          spellCheck={false}
+          onBlur={event => {
+            if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
+          }}
+          onCompositionStart={() => { noteComposing.current = true }}
+          onCompositionEnd={event => {
+            noteComposing.current = false
+            const value = event.currentTarget.textContent ?? ''
+            onEditNote(value, { start: value.length, end: value.length })
+          }}
+          onInput={event => {
+            if (noteComposing.current) return
+            const value = event.currentTarget.textContent ?? ''
+            onEditNote(value, { start: value.length, end: value.length })
+          }}
+          onKeyDown={event => {
+            if (noteComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
+              titleRef.current?.focus()
+            }
+          }}
+        />
+      )}
+    </>
+  )
 }
 
 function ConfirmDelete({
@@ -445,15 +644,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   mirrorMenuForRef.current = mirrorMenuFor
   const [mirrorPicker, setMirrorPicker] = useState<Row | null>(null)
   const [movePicker, setMovePicker] = useState<Row | null>(null)
+  const [batchMoveOpen, setBatchMoveOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<Row | null>(null)
   const suppressBulletClickRef = useRef<PlacementId | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const sidebarOpenRef = useRef(sidebarOpen)
+  sidebarOpenRef.current = sidebarOpen
   const [sidebarHomeOpen, setSidebarHomeOpen] = useState(true)
   const [sidebarStarredOpen, setSidebarStarredOpen] = useState(true)
   const [sidebarExpanded, setSidebarExpanded] = useState<Set<PlacementId>>(() => new Set())
   const sidebarCollapsedRef = useRef<Set<PlacementId>>(new Set())
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [allBacklinks, setAllBacklinks] = useState<BacklinkEntry[]>([])
+  const [allBacklinksLoaded, setAllBacklinksLoaded] = useState(false)
   const [starred, setStarred] = useState<StarredItem[]>([])
   const [tagColorMap, setTagColorMap] = useState<Record<string, string>>({})
   const [tagColorMenu, setTagColorMenu] = useState<{ tag: string; rect: { left: number; bottom: number } } | null>(null)
@@ -469,7 +672,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   shortcutsOpenRef.current = shortcutsOpen
   const [linkTriggerToken, setLinkTriggerToken] = useState(0)
   const [lightboxAttachment, setLightboxAttachment] = useState<Attachment | null>(null)
-  const pendingFormatsRef = useRef<{ placementId: PlacementId; offset: number; kinds: Set<FormatKind> } | null>(null)
+  const pendingFormatsRef = useRef<{ placementId: PlacementId; offset: number; states: Map<FormatKind, boolean> } | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<PlacementId>>(new Set())
   const [mirrorTrigger, setMirrorTrigger] = useState<MirrorTriggerState | null>(null)
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null)
@@ -483,6 +686,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const jobsRef = useRef<QueueJob[]>([])
   const pumpingRef = useRef(false)
   const localVersion = useRef(0)
+  const focusVersionRef = useRef(0)
   const epochRef = useRef(0)
   const typing = useRef(new TypingGroupTracker())
   const noteReturn = useRef(new Map<PlacementId, number>())
@@ -529,6 +733,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onNoteChange: (placementId, node, value, after) => actionsRef.current!.noteChange(placementId, node, value, after),
     onNoteExit: (placementId, node) => actionsRef.current!.noteExit(placementId, node),
     onNoteNavigate: (placementId, node, direction, column) => actionsRef.current!.noteNavigate(placementId, node, direction, column),
+    onNoteBlur: (placementId, node) => actionsRef.current!.noteBlur(placementId, node),
     onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
     onOpenBacklinkSource: nodeId => actionsRef.current!.openBacklinkSource(nodeId),
     onDragStart: (event, placementId, kind) => actionsRef.current!.dragStart(event, placementId, kind),
@@ -548,10 +753,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const effectiveNodes = derived.index.nodes
   const effectiveNodeList = effectiveWorkspace.nodes
   const routedRoot = rootId === 'root-placement' ? workspace.rootPlacementId : rootId
-  const root = routedRoot === workspace.rootPlacementId || workspace.placements.some(placement => placement.id === routedRoot)
+  const serverIndex = workspaceIndex(workspace)
+  const root = routedRoot === workspace.rootPlacementId || serverIndex.placements.has(routedRoot)
     ? routedRoot
     : workspace.rootPlacementId
-  const rootPlacement = workspace.placements.find(placement => placement.id === root)
+  const rootPlacement = serverIndex.placements.get(root)
   const rootNode = root === workspace.rootPlacementId || !rootPlacement?.nodeId
     ? null
     : effectiveNodes.get(rootPlacement.nodeId) ?? null
@@ -610,21 +816,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [allBacklinks])
 
   const parentNodeByPlacement = useMemo(() => {
-    const byId = new Map<PlacementId, Placement>(effectiveWorkspace.placements.map(p => [p.id, p]))
+    const byId = derived.index.placements
     const map = new Map<PlacementId, NodeId | null>()
     for (const placement of effectiveWorkspace.placements) {
       const parent = placement.parentPlacementId ? byId.get(placement.parentPlacementId) : undefined
       map.set(placement.id, parent?.nodeId ?? null)
     }
     return map
-  }, [effectiveWorkspace.placements])
+  }, [effectiveWorkspace.placements, derived.index.placements])
 
   const placementByNode = useMemo(() => {
     const map = new Map<NodeId, PlacementId>()
     const queue: PlacementId[] = [effectiveWorkspace.rootPlacementId]
     const seen = new Set<PlacementId>(queue)
-    while (queue.length) {
-      const parentId = queue.shift()!
+    let head = 0
+    while (head < queue.length) {
+      const parentId = queue[head++]
       for (const child of derived.index.childrenByParent.get(parentId) ?? []) {
         if (seen.has(child.id)) continue
         seen.add(child.id)
@@ -706,17 +913,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
     }
     const q = mirrorTrigger.query.trim().toLowerCase()
-    const matches: InlineMirrorCandidate[] = []
+    const scored: Array<{ rank: number; title: string; candidate: InlineMirrorCandidate }> = []
     for (const node of effectiveNodeList) {
       if (forbidden.has(node.id)) continue
       const title = node.text.text || 'Untitled'
-      if (q && !title.toLowerCase().includes(q)) continue
+      const lower = title.toLowerCase()
+      if (q && !lower.includes(q)) continue
+      const rank = !q ? 0 : lower === q ? 0 : lower.startsWith(q) ? 1 : lower.includes(' ' + q) ? 2 : 3
       const placement = firstPlacementByNode.get(node.id)
       const crumbs = buildBreadcrumbs(effectiveWorkspace, effectiveNodes, placement?.parentPlacementId ?? null)
-      matches.push({ node, breadcrumbs: crumbs })
-      if (matches.length >= 15) break
+      scored.push({ rank, title: lower, candidate: { node, breadcrumbs: crumbs } })
     }
-    return matches
+    scored.sort((a, b) => a.rank - b.rank || a.title.localeCompare(b.title))
+    return scored.slice(0, 25).map(item => item.candidate)
   }, [mirrorTrigger, effectiveWorkspace, effectiveNodeList, effectiveNodes])
   const activeMirrorIndex = mirrorTrigger && inlineMirrorCandidates.length
     ? Math.min(mirrorTrigger.active, inlineMirrorCandidates.length - 1)
@@ -787,16 +996,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         try {
           const result = await job.request()
           if (job.epoch !== epochRef.current) continue
-          current.current = result.snapshot
-          setWorkspace(result.snapshot)
-          if (job.meta.splitPlacementId && result.snapshot.placements.some(placement => placement.id === job.meta.splitPlacementId)) {
+          const nextWorkspace = applyCommandResult(current.current, result)
+          current.current = nextWorkspace
+          setWorkspace(nextWorkspace)
+          if (job.meta.splitPlacementId && workspaceIndex(nextWorkspace).placements.has(job.meta.splitPlacementId)) {
             removeOptimisticSplit(job.meta.splitPlacementId)
           }
           if (job.meta.upTo !== undefined) clearPendingUpTo(job.meta.upTo)
+          if (result.refreshMeta || job.meta.refreshMeta) {
+            loadAttachments().then(setAttachments).catch(() => {})
+            loadStarred().then(setStarred).catch(() => {})
+          }
           if (job.meta.restore !== false && result.cursor.placementId) {
-            if (job.meta.upTo === undefined || localVersion.current <= job.meta.upTo) {
+            const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
+            const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
+            if (upToOk && focusOk) {
               const wantStart = job.meta.focusSelection?.start ?? result.cursor.start
               const wantEnd = job.meta.focusSelection?.end ?? result.cursor.end
+              const wantTarget = result.cursor.target ?? job.meta.target ?? 'content'
               let skipRestore = false
               if (job.meta.preserveSelection) {
                 const active = document.activeElement
@@ -807,11 +1024,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 }
               }
               if (!skipRestore) {
+                if (wantTarget === 'note') {
+                  setOpenNotes(previous => previous.has(result.cursor.placementId!) ? previous : new Set(previous).add(result.cursor.placementId!))
+                }
                 setPendingFocus({
                   placementId: result.cursor.placementId,
                   start: wantStart,
                   end: wantEnd,
-                  target: job.meta.target ?? 'content',
+                  target: wantTarget,
                 })
               }
             }
@@ -896,19 +1116,23 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       focusSelection?: { start?: number; end?: number }
       preserveSelection?: boolean
       splitPlacementId?: PlacementId
+      refreshMeta?: boolean
     } = {},
   ) {
     typing.current.boundary()
     const upTo = localVersion.current
+    const focusVersion = ++focusVersionRef.current
     enqueue(
       () => saveCommand(command, caret ?? { placementId: null, start: 0, end: 0 }),
       {
         upTo,
+        focusVersion,
         restore: options.restore !== false,
         target: options.target ?? 'content',
         focusSelection: options.focusSelection,
         preserveSelection: options.preserveSelection,
         splitPlacementId: options.splitPlacementId,
+        refreshMeta: options.refreshMeta,
       },
     )
   }
@@ -961,6 +1185,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   useEffect(() => {
     let startRowId: PlacementId | null = null
+    let startRowRect: DOMRect | null = null
     let crossRowActive = false
 
     const rowAtPoint = (x: number, y: number): PlacementId | null => {
@@ -975,11 +1200,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (!(target instanceof Element)) return
       if (target.closest('.dot, .drag-handle, .mirror-controls, .expand, .wf-selection-menu, .file-preview, button, a, input, textarea')) {
         startRowId = null
+        startRowRect = null
         crossRowActive = false
         return
       }
       const rowEl = target.closest<HTMLElement>('[data-testid="node-row"]')
       startRowId = (rowEl?.dataset.placementId as PlacementId | undefined) ?? null
+      startRowRect = rowEl ? rowEl.getBoundingClientRect() : null
       crossRowActive = false
     }
 
@@ -987,8 +1214,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (!startRowId || (event.buttons & 1) === 0) return
       const hoverId = rowAtPoint(event.clientX, event.clientY)
       if (!hoverId) return
-      if (!crossRowActive && hoverId === startRowId) return
-      crossRowActive = true
+      if (!crossRowActive) {
+        if (hoverId === startRowId) return
+        if (startRowRect && event.clientY >= startRowRect.top - 2 && event.clientY <= startRowRect.bottom + 2) return
+        crossRowActive = true
+      } else if (hoverId === startRowId && startRowRect && event.clientY >= startRowRect.top + 4 && event.clientY <= startRowRect.bottom - 4) {
+        setSelectedIds(new Set())
+        selectionAnchorRef.current = null
+        crossRowActive = false
+        return
+      }
       const rows = displayRowsRef.current
       const aIdx = rows.findIndex(r => r.placement.id === startRowId)
       const bIdx = rows.findIndex(r => r.placement.id === hoverId)
@@ -1002,6 +1237,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
     const onPointerUp = () => {
       startRowId = null
+      startRowRect = null
       crossRowActive = false
     }
 
@@ -1030,7 +1266,34 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [])
 
   useEffect(() => {
-    document.title = rootNode ? `${rootNode.text.text || 'Untitled'} - LoomTree` : 'LoomTree'
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (jobsRef.current.length > 0) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [])
+
+  useEffect(() => {
+    const onCopy = (event: ClipboardEvent) => {
+      if (!selectedIdsRef.current.size) return
+      const domSel = window.getSelection()
+      if (domSel && !domSel.isCollapsed) return
+      const rows = displayRowsRef.current.filter(row => selectedIdsRef.current.has(row.placement.id))
+      if (!rows.length) return
+      const minDepth = Math.min(...rows.map(row => row.depth))
+      const plain = rows.map(row => `${'  '.repeat(Math.max(0, row.depth - minDepth))}${row.node.text.text}`).join('\n')
+      event.preventDefault()
+      event.clipboardData?.setData('text/plain', plain)
+    }
+    document.addEventListener('copy', onCopy)
+    return () => document.removeEventListener('copy', onCopy)
+  }, [])
+
+  useEffect(() => {
+    document.title = rootNode ? `${rootNode.text.text || 'Untitled'} - OneList` : 'OneList'
   }, [rootNode?.text.text])
 
   useEffect(() => {
@@ -1038,14 +1301,27 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     loadAttachments().then(items => { if (active) setAttachments(items) }).catch(() => {})
     loadStarred().then(items => { if (active) setStarred(items) }).catch(() => {})
     loadTagColors().then(colors => { if (active) setTagColorMap(colors) }).catch(() => {})
+    loadAllBacklinks().then(items => {
+      if (!active) return
+      setAllBacklinks(items)
+      setAllBacklinksLoaded(true)
+    }).catch(() => {
+      if (active) setAllBacklinksLoaded(true)
+    })
     return () => { active = false }
   }, [])
 
+  const initialBacklinksWorkspaceRef = useRef(workspace)
   useEffect(() => {
+    if (workspace === initialBacklinksWorkspaceRef.current) return
     let active = true
     const timer = setTimeout(() => {
-      loadAllBacklinks().then(items => { if (active) setAllBacklinks(items) }).catch(() => {})
-    }, 80)
+      loadAllBacklinks().then(items => {
+        if (!active) return
+        setAllBacklinks(items)
+        setAllBacklinksLoaded(true)
+      }).catch(() => {})
+    }, 120)
     return () => {
       active = false
       clearTimeout(timer)
@@ -1105,7 +1381,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!mirrorMenuFor) return
     const closeMenu = (event: globalThis.PointerEvent) => {
       const target = event.target
-      if (target instanceof Element && target.closest('.mirror-controls')) return
+      if (target instanceof Element && target.closest('.mirror-controls, .row-menu')) return
       setMirrorMenuFor(null)
     }
     document.addEventListener('pointerdown', closeMenu)
@@ -1119,10 +1395,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const mod = event.metaKey || event.ctrlKey
 
       if ((mod && key === 'k') || (event.ctrlKey && !event.metaKey && event.key === ';')) {
+        const activeElement = document.activeElement instanceof Element ? document.activeElement : null
+        if (mod && key === 'k' && activeElement?.closest('.selection-toolbar')) {
+          return
+        }
         event.preventDefault()
         if (mod && key === 'k') {
-          const activeElement = document.activeElement instanceof Element ? document.activeElement : null
           if (activeElement?.closest('[data-testid="node-content"]')) {
+            const rowEl = activeElement.closest<HTMLElement>('[data-placement-id]')
+            if (rowEl?.dataset.nodeType === 'code-block') return
             const sel = selectionOffset()
             if (sel.end > sel.start) {
               setLinkTriggerToken(previous => previous + 1)
@@ -1162,6 +1443,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         if (mirrorMenuForRef.current) {
           event.preventDefault()
           setMirrorMenuFor(null)
+          return
+        }
+        if (sidebarOpenRef.current && window.innerWidth <= 760) {
+          event.preventDefault()
+          setSidebarOpen(false)
           return
         }
         const activeElement = document.activeElement instanceof Element ? document.activeElement : null
@@ -1212,8 +1498,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (editable && !onNodeContent && !onNodeNote) return
       event.preventDefault()
       const redo = key === 'y' || event.shiftKey
-      const target = onNodeNote ? 'note' : 'content'
       typing.current.boundary()
+      const focusVersion = ++focusVersionRef.current
       setPicker(null)
       setMirrorTrigger(null)
       setSlashTrigger(null)
@@ -1221,7 +1507,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setDatePicker(null)
       setEditorSuggestions(null)
       setMirrorMenuFor(null)
-      enqueue(() => historyCommand(redo ? 'redo' : 'undo'), { upTo: localVersion.current, restore: true, target })
+      enqueue(() => historyCommand(redo ? 'redo' : 'undo'), {
+        upTo: localVersion.current,
+        focusVersion,
+        restore: true,
+        target: onNodeNote ? 'note' : 'content',
+        refreshMeta: true,
+      })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -1229,6 +1521,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function go(id: PlacementId, options: { clearQuery?: boolean } = {}) {
     typing.current.boundary()
+    focusVersionRef.current += 1
     const nextHash = '#/' + id
     const activeQuery = options.clearQuery ? '' : query
     const clean = location.pathname + cleanSearchWithQuery(activeQuery) + nextHash
@@ -1244,6 +1537,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setMirrorMenuFor(null)
     setSelectedIds(new Set())
     selectionAnchorRef.current = null
+    if (window.innerWidth <= 760) setSidebarOpen(false)
   }
 
   function navigateToLink(nodeId: NodeId) {
@@ -1344,7 +1638,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   async function handleSelectTagColor(tag: string, color: string | null) {
     const normalized = tag.trim().toLowerCase()
     setTagColorMenu(null)
+    let previousMap: Record<string, string> | null = null
     setTagColorMap(previous => {
+      previousMap = previous
       const next = { ...previous }
       if (color) next[normalized] = color
       else delete next[normalized]
@@ -1354,6 +1650,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const updated = await saveTagColor(normalized, color)
       setTagColorMap(updated)
     } catch (caught) {
+      if (previousMap) setTagColorMap(previousMap)
       setError(caught instanceof Error ? caught.message : 'Unable to save tag color')
     }
   }
@@ -1494,6 +1791,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const sourceNode = effectiveNodeById(currentPicker.nodeId)
     setDatePicker(null)
     if (!sourceNode) return
+    const beforeCursor: Cursor = currentPicker.mode === 'insert'
+      ? { placementId: currentPicker.placementId, start: currentPicker.tokenStart, end: currentPicker.tokenEnd, target: 'content' }
+      : { placementId: currentPicker.placementId, start: currentPicker.mark.start, end: currentPicker.mark.end, target: 'content' }
     const result = currentPicker.mode === 'insert'
       ? insertDateMark(sourceNode.text, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate)
       : replaceDateMark(sourceNode.text, currentPicker.mark, date, endDate)
@@ -1507,8 +1807,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         nodeId: sourceNode.id,
         text: doc,
         placementId: currentPicker.placementId,
+        beforeCursor,
       },
-      { placementId: currentPicker.placementId, start: result.caret, end: result.caret },
+      { placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: 'content' },
       { restore: false },
     )
   }
@@ -1523,8 +1824,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setPendingField(sourceNode.id, 'text', doc, version)
     setPendingFocus({ placementId, start: removed.caret, end: removed.caret, target: 'content' })
     commit(
-      { op: 'editText', nodeId: sourceNode.id, text: doc, placementId },
-      { placementId, start: removed.caret, end: removed.caret },
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId,
+        beforeCursor: { placementId, start: mark.start, end: mark.end, target: 'content' },
+      },
+      { placementId, start: removed.caret, end: removed.caret, target: 'content' },
       { restore: false },
     )
   }
@@ -1558,31 +1865,43 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   async function handleResizeAttachment(attachmentId: string, width: number) {
-    setAttachments(previous => previous.map(item => item.id === attachmentId ? { ...item, displayWidth: width } : item))
+    let previousItems: Attachment[] | null = null
+    setAttachments(previous => {
+      previousItems = previous
+      return previous.map(item => item.id === attachmentId ? { ...item, displayWidth: width } : item)
+    })
     try {
       const updated = await updateAttachmentWidth(attachmentId, width)
       setAttachments(previous => previous.map(item => item.id === attachmentId ? updated : item))
     } catch (caught) {
+      if (previousItems) setAttachments(previousItems)
       setError(caught instanceof Error ? caught.message : 'Resize failed')
     }
   }
 
   async function handleDeleteAttachment(attachmentId: string) {
-    setAttachments(previous => previous.filter(item => item.id !== attachmentId))
+    let previousItems: Attachment[] | null = null
+    setAttachments(previous => {
+      previousItems = previous
+      return previous.filter(item => item.id !== attachmentId)
+    })
     setLightboxAttachment(previous => previous?.id === attachmentId ? null : previous)
     try {
       await deleteAttachment(attachmentId)
     } catch (caught) {
+      if (previousItems) setAttachments(previousItems)
       setError(caught instanceof Error ? caught.message : 'Delete attachment failed')
     }
   }
 
   async function toggleStarPage() {
     if (currentPageStar) {
-      setStarred(previous => previous.filter(item => item.id !== currentPageStar.id))
+      const removed = currentPageStar
+      setStarred(previous => previous.filter(item => item.id !== removed.id))
       try {
-        await deleteStarred(currentPageStar.id)
+        await deleteStarred(removed.id)
       } catch (caught) {
+        setStarred(previous => previous.some(item => item.id === removed.id) ? previous : [...previous, removed])
         setError(caught instanceof Error ? caught.message : 'Unstar failed')
       }
       return
@@ -1599,10 +1918,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const q = query.trim()
     if (!q) return
     if (currentSearchStar) {
-      setStarred(previous => previous.filter(item => item.id !== currentSearchStar.id))
+      const removed = currentSearchStar
+      setStarred(previous => previous.filter(item => item.id !== removed.id))
       try {
-        await deleteStarred(currentSearchStar.id)
+        await deleteStarred(removed.id)
       } catch (caught) {
+        setStarred(previous => previous.some(item => item.id === removed.id) ? previous : [...previous, removed])
         setError(caught instanceof Error ? caught.message : 'Unstar search failed')
       }
       return
@@ -1618,26 +1939,37 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   function openStarredSearch(star: StarredItem) {
     const targetRoot = star.placementId ?? workspace.rootPlacementId
     if (targetRoot !== root) go(targetRoot)
+    else if (window.innerWidth <= 760) setSidebarOpen(false)
     updateQuery(star.query)
   }
 
   async function commitRenameStar(starId: string, label: string) {
     setEditingStarId(null)
     const trimmed = label.trim()
-    setStarred(previous => previous.map(item => item.id === starId ? { ...item, label: trimmed } : item))
+    let previousItems: StarredItem[] | null = null
+    setStarred(previous => {
+      previousItems = previous
+      return previous.map(item => item.id === starId ? { ...item, label: trimmed } : item)
+    })
     try {
       const updated = await renameStarred(starId, trimmed)
       setStarred(previous => previous.map(item => item.id === starId ? updated : item))
     } catch (caught) {
+      if (previousItems) setStarred(previousItems)
       setError(caught instanceof Error ? caught.message : 'Rename failed')
     }
   }
 
   async function removeStar(starId: string) {
-    setStarred(previous => previous.filter(item => item.id !== starId))
+    let previousItems: StarredItem[] | null = null
+    setStarred(previous => {
+      previousItems = previous
+      return previous.filter(item => item.id !== starId)
+    })
     try {
       await deleteStarred(starId)
     } catch (caught) {
+      if (previousItems) setStarred(previousItems)
       setError(caught instanceof Error ? caught.message : 'Unstar failed')
     }
   }
@@ -1665,42 +1997,51 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const siblings = children(effectiveWorkspace, parentId)
       const index = siblings.findIndex(s => s.id === sourcePlacement.id)
       const rank = rankBetween(sourcePlacement.rank, siblings[index + 1]?.rank)
-      commit(
+      const commands: Command[] = [
         { op: 'createMirror', nodeId: target.id, parentPlacementId: parentId, rank },
-        { placementId: parentId, start: 0, end: 0 },
-      )
-      commit(
         {
           op: 'deletePlacement',
           placementId: sourcePlacement.id,
           mode: 'location',
-          beforeCursor: { placementId: sourcePlacement.id, start: 0, end: 0 },
+          beforeCursor: { placementId: sourcePlacement.id, start: 0, end: 0, target: 'content' },
         },
-        { placementId: null, start: 0, end: 0 },
-        { restore: false },
+      ]
+      commit(
+        {
+          op: 'batch',
+          commands,
+          beforeCursor: { placementId: sourcePlacement.id, start, end, target: 'content' },
+        },
+        { placementId: parentId, start: 0, end: 0, target: 'content' },
       )
       return
     }
 
-    const nextDoc = reconcileReferences(applyTextEdit(sourceNode.text, cleaned), currentNodeList())
+    const nextDoc = reconcileReferences(applyTextEdit(sourceNode.text, cleaned, { start, end }), currentNodeList())
     const version = ++localVersion.current
     setPendingField(sourceNode.id, 'text', nextDoc, version)
-    commit(
+    const firstChild = children(effectiveWorkspace, sourcePlacement.id)[0]
+    const rank = rankBetween(undefined, firstChild?.rank)
+    const commands: Command[] = [
       {
         op: 'editText',
         nodeId: sourceNode.id,
         text: nextDoc,
         placementId: sourcePlacement.id,
-        beforeCursor: { placementId: sourcePlacement.id, start, end },
+        beforeCursor: { placementId: sourcePlacement.id, start, end, target: 'content' },
       },
-      { placementId: sourcePlacement.id, start, end: start },
-      { restore: false },
-    )
-    const firstChild = children(effectiveWorkspace, sourcePlacement.id)[0]
-    const rank = rankBetween(undefined, firstChild?.rank)
+    ]
+    if (sourcePlacement.collapsed) {
+      commands.push({ op: 'setCollapsed', placementId: sourcePlacement.id, value: false })
+    }
+    commands.push({ op: 'createMirror', nodeId: target.id, parentPlacementId: sourcePlacement.id, rank })
     commit(
-      { op: 'createMirror', nodeId: target.id, parentPlacementId: sourcePlacement.id, rank },
-      { placementId: sourcePlacement.id, start, end: start },
+      {
+        op: 'batch',
+        commands,
+        beforeCursor: { placementId: sourcePlacement.id, start, end, target: 'content' },
+      },
+      { placementId: sourcePlacement.id, start, end: start, target: 'content' },
     )
   }
 
@@ -1711,38 +2052,96 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const sourceRow = displayRows.find(r => r.placement.id === trigger.placementId)
     setSlashTrigger(null)
     let cleanedLength = sourceNode?.text.text.length ?? 0
+    let cleanedDoc: RichText | null = null
+    let slashBeforeCursor: Cursor | undefined
     if (sourceNode) {
       const text = sourceNode.text.text
       const start = Math.max(0, Math.min(trigger.tokenStart, text.length))
       const end = Math.max(start, Math.min(trigger.tokenEnd, text.length))
       const cleaned = (text.slice(0, start) + text.slice(end)).replace(/\s+$/, '')
       cleanedLength = cleaned.length
-      const nextDoc = reconcileReferences(applyTextEdit(sourceNode.text, cleaned), currentNodeList())
+      cleanedDoc = reconcileReferences(applyTextEdit(sourceNode.text, cleaned, { start, end }), currentNodeList())
+      slashBeforeCursor = { placementId: trigger.placementId, start, end, target: 'content' }
       const version = ++localVersion.current
-      setPendingField(sourceNode.id, 'text', nextDoc, version)
-      commit(
-        {
+      setPendingField(sourceNode.id, 'text', cleanedDoc, version)
+    }
+
+    const editCmd: Command | null = sourceNode && cleanedDoc
+      ? {
           op: 'editText',
           nodeId: sourceNode.id,
-          text: nextDoc,
+          text: cleanedDoc,
           placementId: trigger.placementId,
-          beforeCursor: { placementId: trigger.placementId, start, end },
+          beforeCursor: slashBeforeCursor,
+        }
+      : null
+
+    if (commandId === 'complete' && sourceNode) {
+      const commands: Command[] = [...(editCmd ? [editCmd] : []), { op: 'toggleCompleted', nodeId: sourceNode.id }]
+      commit(
+        commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+      )
+      return
+    }
+    if (commandId === 'board' && sourceNode) {
+      const commands: Command[] = [
+        ...(editCmd ? [editCmd] : []),
+        { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: sourceNode.layoutMode === 'board' ? 'list' : 'board' },
+      ]
+      commit(
+        commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+      )
+      return
+    }
+    if (commandId === 'codeBlock' && sourceRow && sourceNode) {
+      const nextMode: LayoutMode = sourceNode.layoutMode === 'code' ? 'list' : 'code'
+      const strippedDoc: RichText = { text: cleanedDoc?.text ?? sourceNode.text.text, marks: [] }
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'text', strippedDoc, version)
+      setPendingLayoutMode(sourceNode.id, nextMode, version)
+      setPendingFocus({ placementId: trigger.placementId, start: strippedDoc.text.length, end: strippedDoc.text.length, target: 'content' })
+      commit(
+        {
+          op: 'batch',
+          commands: [
+            { op: 'editText', nodeId: sourceNode.id, text: strippedDoc, placementId: trigger.placementId, beforeCursor: slashBeforeCursor },
+            { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: nextMode },
+          ],
+          beforeCursor: slashBeforeCursor,
         },
-        { placementId: trigger.placementId, start: cleaned.length, end: cleaned.length },
+        { placementId: trigger.placementId, start: strippedDoc.text.length, end: strippedDoc.text.length, target: 'content' },
+      )
+      return
+    }
+    if (commandId === 'delete' && sourceRow) {
+      const index = displayRows.findIndex(item => item.placement.id === sourceRow.placement.id)
+      const previous = index > 0 ? displayRows[index - 1] : undefined
+      const caret: Cursor = previous
+        ? { placementId: previous.placement.id, start: previous.node.text.text.length, end: previous.node.text.text.length, target: 'content' }
+        : { placementId: null, start: 0, end: 0, target: 'content' }
+      commit(
+        {
+          op: 'deletePlacement',
+          placementId: sourceRow.placement.id,
+          mode: 'location',
+          beforeCursor: slashBeforeCursor ?? { placementId: sourceRow.placement.id, start: 0, end: 0, target: 'content' },
+        },
+        caret,
+      )
+      return
+    }
+
+    if (editCmd) {
+      commit(
+        editCmd,
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
         { restore: false },
       )
     }
     if (commandId === 'upload') {
       requestUploadForNode(trigger.nodeId)
-    } else if (commandId === 'complete' && sourceNode) {
-      commit({ op: 'toggleCompleted', nodeId: sourceNode.id }, { placementId: trigger.placementId, start: 0, end: 0 })
-    } else if (commandId === 'board' && sourceNode) {
-      commit(
-        { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: sourceNode.layoutMode === 'board' ? 'list' : 'board' },
-        { placementId: trigger.placementId, start: 0, end: 0 },
-      )
-    } else if (commandId === 'codeBlock' && sourceRow) {
-      toggleCodeBlockRow(sourceRow)
     } else if (commandId === 'date' && sourceNode) {
       const insertAt = cleanedLength
       setDatePicker({
@@ -1760,8 +2159,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setMovePicker(sourceRow)
     } else if (commandId === 'mirror' && sourceRow) {
       setMirrorPicker(sourceRow)
-    } else if (commandId === 'delete' && sourceRow) {
-      removeOccurrence(sourceRow)
     }
   }
 
@@ -1776,6 +2173,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
     const effective = effectiveNodeById(node.id) ?? node
     const replaceCurrent = effective.text.text.trim() === ''
+    const allNodes = currentNodeList()
+    const makeDoc = (rawText: string) => reconcileReferences({ text: rawText, marks: [] }, allNodes)
 
     typing.current.boundary()
     setPicker(null)
@@ -1783,19 +2182,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setSlashTrigger(null)
     setEditorSuggestions(null)
 
+    const isFlat = lines.every(item => item.indent === 0)
+    if (isFlat) {
+      const commands: Command[] = []
+      let topPrevRank = placement.rank
+      let startIndex = 0
+      if (replaceCurrent) {
+        commands.push({ op: 'editText', nodeId: node.id, text: makeDoc(lines[0].text), placementId })
+        startIndex = 1
+      }
+      for (let i = startIndex; i < lines.length; i++) {
+        const rank = rankBetween(topPrevRank, nextSiblingRank)
+        topPrevRank = rank
+        commands.push({
+          op: 'createPlacement',
+          parentPlacementId: parentId,
+          rank,
+          text: makeDoc(lines[i].text),
+        })
+      }
+      commit(
+        { op: 'batch', commands, beforeCursor: { placementId, start: 0, end: 0, target: 'content' } },
+        { placementId, start: lines[0].text.length, end: lines[0].text.length, target: 'content' },
+      )
+      return
+    }
+
+    const focusVersion = ++focusVersionRef.current
     enqueue(
       async () => {
+        let ws = current.current
         let lastResult: CommandResult | null = null
         let topPrevRank = placement.rank
         const stack: Array<{ indent: number; placementId: PlacementId; lastChildRank?: string }> = []
 
         let startIndex = 0
         if (replaceCurrent) {
-          const firstDoc: RichText = { text: lines[0].text, marks: [] }
+          const firstDoc = makeDoc(lines[0].text)
           lastResult = await saveCommand(
             { op: 'editText', nodeId: node.id, text: firstDoc, placementId },
-            { placementId, start: lines[0].text.length, end: lines[0].text.length },
+            { placementId, start: lines[0].text.length, end: lines[0].text.length, target: 'content' },
           )
+          ws = applyCommandResult(ws, lastResult)
           stack.push({ indent: lines[0].indent, placementId })
           startIndex = 1
         } else {
@@ -1824,19 +2252,20 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               op: 'createPlacement',
               parentPlacementId: targetParentId,
               rank,
-              text: { text: item.text, marks: [] },
+              text: makeDoc(item.text),
             },
-            { placementId: targetParentId, start: 0, end: 0 },
+            { placementId: targetParentId, start: 0, end: 0, target: 'content' },
           )
+          ws = applyCommandResult(ws, created)
           lastResult = created
           const createdId = created.cursor.placementId
           if (createdId) {
             stack.push({ indent: item.indent, placementId: createdId })
           }
         }
-        return lastResult!
+        return { snapshot: ws, cursor: lastResult!.cursor }
       },
-      { upTo: localVersion.current, restore: true, target: 'content' },
+      { upTo: localVersion.current, focusVersion, restore: true, target: 'content' },
     )
   }
 
@@ -1854,11 +2283,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       },
       getMove: target => resolveDrop(effectiveWorkspace, placementId, target),
       onDrop: (move, selection) => {
-        suppressBulletClickRef.current = placementId
+        actionsRef.current?.movePlacement(placementId, move.parentPlacementId, move.rank, selection)
+      },
+      onEnd: () => {
         setTimeout(() => {
           if (suppressBulletClickRef.current === placementId) suppressBulletClickRef.current = null
         }, 0)
-        actionsRef.current?.movePlacement(placementId, move.parentPlacementId, move.rank, selection)
       },
     })
   }
@@ -1920,11 +2350,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const uniqueNodes = new Map<NodeId, Node>()
     for (const row of rows) uniqueNodes.set(row.node.id, effectiveNodeById(row.node.id) ?? row.node)
     const allCompleted = [...uniqueNodes.values()].every(node => Boolean(node.completedAt))
+    const commands: Command[] = []
     for (const node of uniqueNodes.values()) {
       if (allCompleted ? Boolean(node.completedAt) : !node.completedAt) {
-        commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: null, start: 0, end: 0 }, { restore: false })
+        commands.push({ op: 'toggleCompleted', nodeId: node.id })
       }
     }
+    if (!commands.length) return
+    const anchorId = rows[0].placement.id
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: anchorId, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
   }
 
   function batchIndentSelected() {
@@ -1938,28 +2378,46 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       list.push(row)
       byParent.set(parentId, list)
     }
+    const commands: Command[] = []
+    const expandedTargets = new Set<PlacementId>()
+    const lastRankByTarget = new Map<PlacementId, string | undefined>()
     for (const [parentId, group] of byParent.entries()) {
       const siblings = children(latest, parentId)
-      const firstIdx = siblings.findIndex(s => s.id === group[0].placement.id)
-      let targetPrev: Placement | undefined
-      for (let i = firstIdx - 1; i >= 0; i--) {
-        if (!selectedIdsRef.current.has(siblings[i].id)) {
-          targetPrev = siblings[i]
-          break
+      const selectedInParent = new Set(group.map(r => r.placement.id))
+      const rowById = new Map(group.map(r => [r.placement.id, r]))
+      let currentTarget: Placement | undefined
+      for (const sibling of siblings) {
+        if (!selectedInParent.has(sibling.id)) {
+          currentTarget = sibling
+          continue
+        }
+        if (!currentTarget) continue
+        if (currentTarget.collapsed && !expandedTargets.has(currentTarget.id)) {
+          expandedTargets.add(currentTarget.id)
+          commands.push({ op: 'setCollapsed', placementId: currentTarget.id, value: false })
+        }
+        if (!lastRankByTarget.has(currentTarget.id)) {
+          const existingLast = children(latest, currentTarget.id)
+            .filter(c => !selectedIdsRef.current.has(c.id))
+            .at(-1)?.rank
+          lastRankByTarget.set(currentTarget.id, existingLast)
+        }
+        const rank = rankBetween(lastRankByTarget.get(currentTarget.id), undefined)
+        lastRankByTarget.set(currentTarget.id, rank)
+        const row = rowById.get(sibling.id)
+        if (row) {
+          commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: currentTarget.id, rank })
         }
       }
-      if (!targetPrev) continue
-      let lastRank = children(latest, targetPrev.id).filter(c => !selectedIdsRef.current.has(c.id)).at(-1)?.rank
-      for (const row of group) {
-        const rank = rankBetween(lastRank, undefined)
-        lastRank = rank
-        commit(
-          { op: 'movePlacement', placementId: row.placement.id, parentPlacementId: targetPrev.id, rank },
-          { placementId: null, start: 0, end: 0 },
-          { restore: false },
-        )
-      }
     }
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
   }
 
   function batchOutdentSelected() {
@@ -1973,7 +2431,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       list.push(row)
       byParent.set(parentId, list)
     }
+    const commands: Command[] = []
     for (const [parentId, group] of byParent.entries()) {
+      if (parentId === root) continue
       const parentPlacement = latest.placements.find(p => p.id === parentId)
       const grandparent = parentPlacement?.parentPlacementId
       if (!parentPlacement || !grandparent) continue
@@ -1984,13 +2444,65 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       for (const row of group) {
         const rank = rankBetween(prevRank, nextSiblingRank)
         prevRank = rank
-        commit(
-          { op: 'movePlacement', placementId: row.placement.id, parentPlacementId: grandparent, rank },
-          { placementId: null, start: 0, end: 0 },
-          { restore: false },
-        )
+        commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: grandparent, rank })
       }
     }
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function batchMoveSelectedTo(destinationId: PlacementId) {
+    const rows = topLevelSelectedRows()
+    setBatchMoveOpen(false)
+    if (!rows.length) return
+    const latest = current.current
+    const destPlacement = latest.placements.find(p => p.id === destinationId)
+    const commands: Command[] = []
+    if (destPlacement?.collapsed) {
+      commands.push({ op: 'setCollapsed', placementId: destinationId, value: false })
+    }
+    let lastRank = children(latest, destinationId).filter(c => !selectedIdsRef.current.has(c.id)).at(-1)?.rank
+    for (const row of rows) {
+      const rank = rankBetween(lastRank, undefined)
+      lastRank = rank
+      commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: destinationId, rank })
+    }
+    clearSelection()
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' },
+    )
+  }
+
+  function batchMoveDestinations() {
+    const rows = topLevelSelectedRows()
+    const forbidden = new Set<NodeId>()
+    for (const row of rows) {
+      for (const desc of nodeDescendants(row.node.id)) forbidden.add(desc)
+    }
+    const result: Array<{ id: PlacementId; label: string }> = [{ id: effectiveWorkspace.rootPlacementId, label: 'Home' }]
+    const seen = new Set<PlacementId>()
+    const walk = (parentId: PlacementId, names: string[]) => {
+      for (const placement of children(effectiveWorkspace, parentId)) {
+        if (seen.has(placement.id)) continue
+        seen.add(placement.id)
+        const node = placement.nodeId ? effectiveNodes.get(placement.nodeId) : undefined
+        if (!node) continue
+        const pathNames = [...names, node.text.text || 'Untitled']
+        if (!forbidden.has(node.id)) result.push({ id: placement.id, label: ['Home', ...pathNames].join(' / ') })
+        walk(placement.id, pathNames)
+      }
+    }
+    walk(effectiveWorkspace.rootPlacementId, [])
+    return result
   }
 
   function toggleCodeBlockRow(row: Row) {
@@ -1998,12 +2510,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const currentNode = effectiveNodeById(row.node.id) ?? row.node
     if (currentNode.layoutMode !== 'code') {
       const version = ++localVersion.current
-      setPendingLayoutMode(currentNode.id, 'code', version)
       const end = currentNode.text.text.length
+      setPendingLayoutMode(currentNode.id, 'code', version)
+      const commands: Command[] = []
+      if (currentNode.text.marks.length > 0) {
+        const plainDoc: RichText = { text: currentNode.text.text, marks: [] }
+        setPendingField(currentNode.id, 'text', plainDoc, version)
+        commands.push({ op: 'editText', nodeId: currentNode.id, text: plainDoc, placementId: row.placement.id })
+      }
+      commands.push({ op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'code' })
       setPendingFocus({ placementId: row.placement.id, start: end, end, target: 'content' })
       commit(
-        { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'code' },
-        { placementId: row.placement.id, start: end, end },
+        commands.length > 1
+          ? { op: 'batch', commands, beforeCursor: { placementId: row.placement.id, start: end, end, target: 'content' } }
+          : commands[0],
+        { placementId: row.placement.id, start: end, end, target: 'content' },
       )
       return
     }
@@ -2015,7 +2536,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setPendingFocus({ placementId: row.placement.id, start: end, end, target: 'content' })
       commit(
         { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'list' },
-        { placementId: row.placement.id, start: end, end },
+        { placementId: row.placement.id, start: end, end, target: 'content' },
       )
       return
     }
@@ -2026,34 +2547,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const siblings = children(latest, parentId)
     const index = siblings.findIndex(s => s.id === row.placement.id)
     const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
-    typing.current.boundary()
-    enqueue(
-      async () => {
-        await saveCommand(
-          { op: 'editText', nodeId: currentNode.id, text: firstDoc, placementId: row.placement.id },
-          { placementId: row.placement.id, start: lines[0].length, end: lines[0].length },
-        )
-        let lastResult = await saveCommand(
-          { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'list' },
-          { placementId: row.placement.id, start: lines[0].length, end: lines[0].length },
-        )
-        let prevRank = row.placement.rank
-        for (const lineText of lines.slice(1)) {
-          const rank = rankBetween(prevRank, nextSiblingRank)
-          prevRank = rank
-          lastResult = await saveCommand(
-            {
-              op: 'createPlacement',
-              parentPlacementId: parentId,
-              rank,
-              text: { text: lineText, marks: [] },
-            },
-            { placementId: parentId, start: 0, end: 0 },
-          )
-        }
-        return lastResult
-      },
-      { upTo: version, restore: true, target: 'content' },
+    const commands: Command[] = [
+      { op: 'editText', nodeId: currentNode.id, text: firstDoc, placementId: row.placement.id },
+      { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'list' },
+    ]
+    let prevRank = row.placement.rank
+    for (const lineText of lines.slice(1)) {
+      const rank = rankBetween(prevRank, nextSiblingRank)
+      prevRank = rank
+      commands.push({
+        op: 'createPlacement',
+        parentPlacementId: parentId,
+        rank,
+        text: { text: lineText, marks: [] },
+      })
+    }
+    commit(
+      { op: 'batch', commands, beforeCursor: { placementId: row.placement.id, start: 0, end: 0, target: 'content' } },
+      { placementId: row.placement.id, start: lines[0].length, end: lines[0].length, target: 'content' },
     )
   }
 
@@ -2065,39 +2576,44 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       .join('\n')
     const first = rows[0]
     const rest = rows.slice(1)
+    const firstNode = effectiveNodeById(first.node.id) ?? first.node
     const nextDoc: RichText = { text: combinedText, marks: [] }
+    const latest = effectiveWorkspace
+    const mergedNoteParts = rows
+      .map(row => (effectiveNodeById(row.node.id) ?? row.node).note.text.trim())
+      .filter(Boolean)
+    const hasExtraNotes = rest.some(row => Boolean((effectiveNodeById(row.node.id) ?? row.node).note.text.trim()))
     const version = ++localVersion.current
     clearSelection()
     setPendingField(first.node.id, 'text', nextDoc, version)
     setPendingLayoutMode(first.node.id, 'code', version)
-    typing.current.boundary()
-    enqueue(
-      async () => {
-        await saveCommand(
-          { op: 'editText', nodeId: first.node.id, text: nextDoc, placementId: first.placement.id },
-          { placementId: first.placement.id, start: combinedText.length, end: combinedText.length },
-        )
-        let lastResult = await saveCommand(
-          { op: 'setLayoutMode', nodeId: first.node.id, layoutMode: 'code' },
-          { placementId: first.placement.id, start: combinedText.length, end: combinedText.length },
-        )
-        for (const extra of rest) {
-          lastResult = await saveCommand(
-            {
-              op: 'deletePlacement',
-              placementId: extra.placement.id,
-              mode: 'location',
-              beforeCursor: { placementId: extra.placement.id, start: 0, end: 0 },
-            },
-            { placementId: first.placement.id, start: combinedText.length, end: combinedText.length },
-          )
-        }
-        return {
-          snapshot: lastResult.snapshot,
-          cursor: { placementId: first.placement.id, start: combinedText.length, end: combinedText.length },
-        }
-      },
-      { upTo: version, restore: true, target: 'content' },
+    const commands: Command[] = [
+      { op: 'editText', nodeId: first.node.id, text: nextDoc, placementId: first.placement.id },
+      { op: 'setLayoutMode', nodeId: first.node.id, layoutMode: 'code' },
+    ]
+    if (hasExtraNotes) {
+      const combinedNote: RichText = { text: mergedNoteParts.join('\n'), marks: [] }
+      setPendingField(firstNode.id, 'note', combinedNote, version)
+      commands.push({ op: 'editNote', nodeId: first.node.id, note: combinedNote, placementId: first.placement.id })
+    }
+    let lastFirstChildRank = children(latest, first.placement.id).at(-1)?.rank
+    for (const extra of rest) {
+      const extraChildren = children(latest, extra.placement.id)
+      for (const child of extraChildren) {
+        const rank = rankBetween(lastFirstChildRank, undefined)
+        lastFirstChildRank = rank
+        commands.push({ op: 'movePlacement', placementId: child.id, parentPlacementId: first.placement.id, rank })
+      }
+      commands.push({
+        op: 'deletePlacement',
+        placementId: extra.placement.id,
+        mode: 'location',
+        beforeCursor: { placementId: extra.placement.id, start: 0, end: 0, target: 'content' },
+      })
+    }
+    commit(
+      { op: 'batch', commands, beforeCursor: { placementId: first.placement.id, start: 0, end: 0, target: 'content' } },
+      { placementId: first.placement.id, start: combinedText.length, end: combinedText.length, target: 'content' },
     )
   }
 
@@ -2105,18 +2621,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const rows = topLevelSelectedRows()
     if (!rows.length) return
     clearSelection()
-    for (const row of rows) {
-      commit(
-        {
-          op: 'deletePlacement',
-          placementId: row.placement.id,
-          mode: 'location',
-          beforeCursor: { placementId: row.placement.id, start: 0, end: 0 },
-        },
-        { placementId: null, start: 0, end: 0 },
-        { restore: false },
-      )
-    }
+    const commands: Command[] = rows.map(row => ({
+      op: 'deletePlacement',
+      placementId: row.placement.id,
+      mode: 'location',
+      beforeCursor: { placementId: row.placement.id, start: 0, end: 0, target: 'content' },
+    }))
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
   }
 
   function chooseReference(target: Node) {
@@ -2149,57 +2666,61 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const effective = effectiveNodeById(node.id) ?? node
     if (effective.layoutMode !== 'code' && value === '```') {
       const emptyDoc: RichText = { text: '', marks: [] }
-      const textVersion = ++localVersion.current
+      const version = ++localVersion.current
       const el = contentFor(placementId)
       if (el) el.textContent = ''
-      setPendingField(node.id, 'text', emptyDoc, textVersion)
+      setPendingField(node.id, 'text', emptyDoc, version)
+      setPendingLayoutMode(node.id, 'code', version)
       setEditorSuggestions(null)
       setPicker(null)
       setMirrorTrigger(null)
       setSlashTrigger(null)
       setPendingFocus({ placementId, start: 0, end: 0, target: 'content' })
+      const beforeCursor: Cursor = { placementId, start: 0, end: effective.text.text.length, target: 'content' }
       commit(
         {
-          op: 'editText',
-          nodeId: node.id,
-          text: emptyDoc,
-          placementId,
-          beforeCursor: { placementId, start: 0, end: effective.text.text.length },
+          op: 'batch',
+          commands: [
+            { op: 'editText', nodeId: node.id, text: emptyDoc, placementId, beforeCursor },
+            { op: 'setLayoutMode', nodeId: node.id, layoutMode: 'code' },
+          ],
+          beforeCursor,
         },
-        { placementId, start: 0, end: 0 },
-        { restore: false },
-      )
-      const layoutVersion = ++localVersion.current
-      setPendingLayoutMode(node.id, 'code', layoutVersion)
-      commit(
-        { op: 'setLayoutMode', nodeId: node.id, layoutMode: 'code' },
-        { placementId, start: 0, end: 0 },
+        { placementId, start: 0, end: 0, target: 'content' },
         { focusSelection: { start: 0, end: 0 } },
       )
       return
     }
     const oldDoc = effective.text
-    let nextBase = applyTextEdit(oldDoc, value)
-    const diff = diffText(oldDoc.text, value)
-    const pendingFmt = pendingFormatsRef.current
-    if (pendingFmt && pendingFmt.placementId === placementId && pendingFmt.kinds.size > 0 && diff.newEnd > diff.start && diff.start === pendingFmt.offset) {
-      for (const kind of pendingFmt.kinds) {
-        nextBase = toggleFormat(nextBase, kind, diff.start, diff.newEnd)
+    const anchor = before ? { start: before.start, end: before.end } : undefined
+    const diff = diffText(oldDoc.text, value, anchor)
+    let nextDoc: RichText
+    if (effective.layoutMode === 'code') {
+      nextDoc = { text: value, marks: [] }
+      if (pendingFormatsRef.current?.placementId === placementId) pendingFormatsRef.current = null
+    } else {
+      let nextBase = applyTextEdit(oldDoc, value, anchor)
+      const pendingFmt = pendingFormatsRef.current
+      if (pendingFmt && pendingFmt.placementId === placementId && pendingFmt.states.size > 0 && diff.newEnd > diff.start && diff.start === pendingFmt.offset) {
+        for (const [kind, enabled] of pendingFmt.states) {
+          nextBase = setFormat(nextBase, kind, diff.start, diff.newEnd, enabled)
+        }
+        pendingFormatsRef.current = { placementId, offset: diff.newEnd, states: pendingFmt.states }
+      } else if (pendingFmt && pendingFmt.placementId === placementId) {
+        pendingFormatsRef.current = null
       }
-      pendingFormatsRef.current = { placementId, offset: diff.newEnd, kinds: pendingFmt.kinds }
-    } else if (pendingFmt && pendingFmt.placementId === placementId) {
-      pendingFormatsRef.current = null
+      nextDoc = reconcileReferences(nextBase, currentNodeList())
     }
     const version = ++localVersion.current
     const group = typing.current.next(node.id, 'text')
-    const nextDoc = reconcileReferences(nextBase, currentNodeList())
     setPendingField(node.id, 'text', nextDoc, version)
     const beforeCursor: Cursor = {
       placementId,
       start: before?.start ?? diff.start,
       end: before?.end ?? diff.oldEnd,
+      target: 'content',
     }
-    const afterCursor: Cursor = { placementId, start: after.start, end: after.end }
+    const afterCursor: Cursor = { placementId, start: after.start, end: after.end, target: 'content' }
     commitTyping(
       node.id,
       'text',
@@ -2225,8 +2746,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const version = ++localVersion.current
     const group = typing.current.next(node.id, 'note')
     setPendingField(node.id, 'note', nextNote, version)
-    const beforeCursor: Cursor = { placementId, start: diff.start, end: diff.oldEnd }
-    const afterCursor: Cursor = { placementId, start: after.start, end: after.end }
+    const beforeCursor: Cursor = { placementId, start: diff.start, end: diff.oldEnd, target: 'note' }
+    const afterCursor: Cursor = { placementId, start: after.start, end: after.end, target: 'note' }
     commitTyping(
       node.id,
       'note',
@@ -2267,6 +2788,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setPendingFocus({ placementId, start: offset, end: offset, target: 'content' })
   }
 
+  function blurNote(placementId: PlacementId, node: Node) {
+    const effective = effectiveNodeById(node.id) ?? node
+    if (!effective.note.text) {
+      setOpenNotes(previous => {
+        if (!previous.has(placementId)) return previous
+        const next = new Set(previous)
+        next.delete(placementId)
+        return next
+      })
+    }
+  }
+
   function navigateFromNote(placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) {
     typing.current.boundary()
     const effective = effectiveNodeById(node.id) ?? node
@@ -2304,13 +2837,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function applyFormat(selection: ToolbarSelection, kind: FormatKind) {
     const node = effectiveNodeById(selection.nodeId)
-    if (!node) return
+    if (!node || node.layoutMode === 'code') return
     const doc = toggleFormat(node.text, kind, selection.start, selection.end)
     const version = ++localVersion.current
     setPendingField(node.id, 'text', doc, version)
-    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.start }
+    const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
+    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
     commit(
-      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId },
+      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
       { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
     )
@@ -2318,14 +2852,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function applyLinkSelection(selection: ToolbarSelection, href: string | null) {
     const node = effectiveNodeById(selection.nodeId)
-    if (!node) return
+    if (!node || node.layoutMode === 'code') return
     const doc = applyLink(node.text, selection.start, selection.end, href)
     if (!doc) return
     const version = ++localVersion.current
     setPendingField(node.id, 'text', doc, version)
-    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.start }
+    const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
+    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
     commit(
-      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId },
+      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
       { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
     )
@@ -2420,11 +2955,23 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   function movePlacement(placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) {
-    commit({ op: 'movePlacement', placementId, parentPlacementId, rank }, {
-      placementId,
-      start: selection.start,
-      end: selection.end,
-    })
+    const targetParent = current.current.placements.find(candidate => candidate.id === parentPlacementId)
+    const cursor: Cursor = { placementId, start: selection.start, end: selection.end, target: 'content' }
+    if (targetParent?.collapsed) {
+      commit(
+        {
+          op: 'batch',
+          commands: [
+            { op: 'setCollapsed', placementId: parentPlacementId, value: false },
+            { op: 'movePlacement', placementId, parentPlacementId, rank },
+          ],
+          beforeCursor: cursor,
+        },
+        cursor,
+      )
+      return
+    }
+    commit({ op: 'movePlacement', placementId, parentPlacementId, rank }, cursor)
   }
 
   function nodeDescendants(nodeId: NodeId): Set<NodeId> {
@@ -2708,6 +3255,44 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
     }
 
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === 'Backspace' && selectedIdsRef.current.size === 0) {
+      event.preventDefault()
+      removeOccurrence(row)
+      return
+    }
+
+    if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      event.preventDefault()
+      const latest = effectiveWorkspace
+      const parentId = placement.parentPlacementId ?? latest.rootPlacementId
+      const siblings = children(latest, parentId)
+      const index = siblings.findIndex(sibling => sibling.id === placement.id)
+      if (index < 0) return
+      if (event.key === 'ArrowUp' && index > 0) {
+        const before = siblings[index - 2]?.rank
+        const after = siblings[index - 1]?.rank
+        movePlacement(placement.id, parentId, rankBetween(before, after), selection)
+      } else if (event.key === 'ArrowDown' && index < siblings.length - 1) {
+        const before = siblings[index + 1]?.rank
+        const after = siblings[index + 2]?.rank
+        movePlacement(placement.id, parentId, rankBetween(before, after), selection)
+      }
+      return
+    }
+
+    if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowRight') {
+      event.preventDefault()
+      go(placement.id)
+      return
+    }
+    if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowLeft') {
+      if (root !== workspace.rootPlacementId) {
+        event.preventDefault()
+        go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)
+      }
+      return
+    }
+
     if ((event.metaKey || event.ctrlKey) && event.altKey && (event.code === 'Digit6' || event.key === '6')) {
       event.preventDefault()
       toggleCodeBlockRow(row)
@@ -2718,18 +3303,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && ['b', 'i', 'u'].includes(key))
       || ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && key === 'c')
     ) {
+      if (node.layoutMode === 'code') return
       event.preventDefault()
       const kind: FormatKind = key === 'b' ? 'bold' : key === 'i' ? 'italic' : key === 'u' ? 'underline' : 'code'
       if (selection.start === selection.end) {
         const prev = pendingFormatsRef.current
-        const nextKinds = prev && prev.placementId === placement.id && prev.offset === selection.start
-          ? new Set(prev.kinds)
-          : new Set<FormatKind>()
-        if (nextKinds.has(kind)) nextKinds.delete(kind)
-        else nextKinds.add(kind)
-        pendingFormatsRef.current = nextKinds.size
-          ? { placementId: placement.id, offset: selection.start, kinds: nextKinds }
-          : null
+        const nextStates = prev && prev.placementId === placement.id && prev.offset === selection.start
+          ? new Map(prev.states)
+          : new Map<FormatKind, boolean>()
+        const currentlyOn = nextStates.has(kind)
+          ? nextStates.get(kind)!
+          : (selection.start > 0 && hasActiveFormat(node.text, kind, selection.start - 1, selection.start))
+        nextStates.set(kind, !currentlyOn)
+        pendingFormatsRef.current = { placementId: placement.id, offset: selection.start, states: nextStates }
         return
       }
       pendingFormatsRef.current = null
@@ -2744,15 +3330,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
-      commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start })
+      commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start, target: 'content' })
       return
     }
     if (node.layoutMode === 'code') {
-      const replaceCodeText = (nextText: string, nextCaret: number) => {
+      const replaceCodeText = (nextText: string, nextStart: number, nextEnd = nextStart) => {
         const el = contentFor(placement.id)
         if (el) syncPlainContentDom(el, nextText, true)
-        restoreCaret(placement.id, nextCaret, nextCaret)
-        handleTextInput(placement.id, node, nextText, selection, { start: nextCaret, end: nextCaret })
+        restoreCaret(placement.id, nextStart, nextEnd)
+        handleTextInput(placement.id, node, nextText, selection, { start: nextStart, end: nextEnd })
       }
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault()
@@ -2796,14 +3382,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           }
           setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
           commit(
-            { op: 'editText', nodeId: node.id, text: trimmedDoc, placementId: placement.id },
-            { placementId: placement.id, start: trimmed.length, end: trimmed.length },
-            { restore: false },
-          )
-          commit(
-            { op: 'splitPlacement', placementId: placement.id, offset: trimmed.length, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
-            { placementId: placement.id, start: trimmed.length, end: trimmed.length },
-            { splitPlacementId: newPlacementId },
+            {
+              op: 'batch',
+              commands: [
+                { op: 'editText', nodeId: node.id, text: trimmedDoc, placementId: placement.id },
+                { op: 'splitPlacement', placementId: placement.id, offset: trimmed.length, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
+              ],
+              beforeCursor: { placementId: placement.id, start: currentText.length, end: currentText.length, target: 'content' },
+            },
+            { placementId: newPlacementId, start: 0, end: 0, target: 'content' },
+            { restore: false, splitPlacementId: newPlacementId },
           )
           return
         }
@@ -2813,19 +3401,36 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
       if (event.key === 'Tab') {
         event.preventDefault()
-        if (!event.shiftKey) {
+        if (!event.shiftKey && selection.start === selection.end) {
           const nextText = currentText.slice(0, selection.start) + '  ' + currentText.slice(selection.end)
           replaceCodeText(nextText, selection.start + 2)
-        } else {
-          const lineStart = currentText.lastIndexOf('\n', Math.max(0, selection.start - 1)) + 1
-          const linePrefix = currentText.slice(lineStart)
-          const remove = linePrefix.startsWith('  ') ? 2 : (linePrefix.startsWith(' ') || linePrefix.startsWith('\t') ? 1 : 0)
-          if (remove > 0) {
-            const nextText = currentText.slice(0, lineStart) + currentText.slice(lineStart + remove)
-            const nextCaret = Math.max(lineStart, selection.start - remove)
-            replaceCodeText(nextText, nextCaret)
-          }
+          return
         }
+        const blockStart = currentText.lastIndexOf('\n', Math.max(0, selection.start - 1)) + 1
+        const selEndProbe = selection.end > selection.start && currentText[selection.end - 1] === '\n'
+          ? selection.end - 1
+          : selection.end
+        const nextNl = currentText.indexOf('\n', selEndProbe)
+        const blockEnd = nextNl >= 0 ? nextNl : currentText.length
+        const blockLines = currentText.slice(blockStart, blockEnd).split('\n')
+        let firstDelta = 0
+        let totalDelta = 0
+        const updatedLines = blockLines.map((line, idx) => {
+          if (!event.shiftKey) {
+            if (idx === 0) firstDelta = 2
+            totalDelta += 2
+            return '  ' + line
+          }
+          const remove = line.startsWith('  ') ? 2 : (line.startsWith(' ') || line.startsWith('\t') ? 1 : 0)
+          if (idx === 0) firstDelta = -remove
+          totalDelta -= remove
+          return line.slice(remove)
+        })
+        if (totalDelta === 0) return
+        const nextText = currentText.slice(0, blockStart) + updatedLines.join('\n') + currentText.slice(blockEnd)
+        const nextStart = Math.max(blockStart, selection.start + firstDelta)
+        const nextEnd = Math.max(nextStart, selection.end + totalDelta)
+        replaceCodeText(nextText, nextStart, nextEnd)
         return
       }
       if (event.key === 'Backspace' && selection.start === 0 && selection.end === 0 && !currentText) {
@@ -2834,25 +3439,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         setPendingLayoutMode(node.id, 'list', version)
         commit(
           { op: 'setLayoutMode', nodeId: node.id, layoutMode: 'list' },
-          { placementId: placement.id, start: 0, end: 0 },
+          { placementId: placement.id, start: 0, end: 0, target: 'content' },
         )
         return
       }
-      if (event.key === 'ArrowUp' && !event.shiftKey && currentText.slice(0, selection.start).includes('\n')) {
+      if (event.key === 'ArrowUp' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey && currentText.slice(0, selection.start).includes('\n')) {
         return
       }
-      if (event.key === 'ArrowDown' && !event.shiftKey && currentText.slice(selection.end).includes('\n')) {
+      if (event.key === 'ArrowDown' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey && currentText.slice(selection.end).includes('\n')) {
         return
       }
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
-      const offset = selection.start
+      const selStart = selection.start
+      const selEnd = selection.end
       const text = currentText || node.text.text
       const latest = effectiveWorkspace
+      const parentOfPlacement = placement.parentPlacementId ?? latest.rootPlacementId
+      const ownSiblings = children(latest, parentOfPlacement)
+      const ownIndex = ownSiblings.findIndex(sibling => sibling.id === placement.id)
+
+      if (selStart === 0 && selEnd === 0 && text.length > 0) {
+        const beforeRank = ownIndex > 0 ? ownSiblings[ownIndex - 1]?.rank : undefined
+        const rank = rankBetween(beforeRank, placement.rank)
+        commit(
+          { op: 'createPlacement', parentPlacementId: parentOfPlacement, rank, text: { text: '', marks: [] } },
+          { placementId: placement.id, start: 0, end: 0, target: 'content' },
+          { restore: true, focusSelection: { start: 0, end: 0 } },
+        )
+        return
+      }
+
+      const rawDoc = node.text.text === text ? node.text : applyTextEdit(node.text, text)
+      const hasRangeSelection = selEnd > selStart
+      const workingText = hasRangeSelection ? text.slice(0, selStart) + text.slice(selEnd) : text
+      const workingDoc = hasRangeSelection
+        ? reconcileReferences(applyTextEdit(rawDoc, workingText, { start: selStart, end: selEnd }), currentNodeList())
+        : rawDoc
+      const offset = selStart
       const hasChildren = children(latest, placement.id).length > 0
-      const atEnd = offset === text.length
-      const parentId = placement.collapsed || !hasChildren || !atEnd ? placement.parentPlacementId ?? latest.rootPlacementId : placement.id
+      const atEnd = offset === workingText.length
+      const parentId = placement.collapsed || !hasChildren || !atEnd ? parentOfPlacement : placement.id
       const siblings = children(latest, parentId)
       const index = siblings.findIndex(sibling => sibling.id === placement.id)
       const before = parentId === placement.id ? undefined : siblings[index]?.rank
@@ -2860,8 +3488,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const rank = rankBetween(before, after)
       const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
       const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
-      const doc = node.text.text === text ? node.text : applyTextEdit(node.text, text)
-      const [leftDoc, rightDoc] = splitRichText(doc, offset)
+      const [leftDoc, rightDoc] = splitRichText(workingDoc, offset)
       const optimisticSplit: OptimisticSplit = {
         newPlacementId,
         newNodeId,
@@ -2884,11 +3511,26 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         setEditingPlacementId(newPlacementId)
       }
       setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
-      commit(
-        { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
-        { placementId: placement.id, start: offset, end: offset },
-        { splitPlacementId: newPlacementId },
-      )
+      if (hasRangeSelection) {
+        commit(
+          {
+            op: 'batch',
+            commands: [
+              { op: 'editText', nodeId: node.id, text: workingDoc, placementId: placement.id },
+              { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
+            ],
+            beforeCursor: { placementId: placement.id, start: selStart, end: selEnd, target: 'content' },
+          },
+          { placementId: newPlacementId, start: 0, end: 0, target: 'content' },
+          { restore: false, splitPlacementId: newPlacementId },
+        )
+      } else {
+        commit(
+          { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
+          { placementId: placement.id, start: offset, end: offset, target: 'content' },
+          { restore: false, splitPlacementId: newPlacementId },
+        )
+      }
       return
     }
     if (event.key === 'Tab') {
@@ -2900,16 +3542,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         const index = siblings.findIndex(sibling => sibling.id === placement.id)
         const previous = siblings[index - 1]
         if (!previous) return
-        if (previous.collapsed) {
-          commit(
-            { op: 'setCollapsed', placementId: previous.id, value: false },
-            { placementId: placement.id, start: selection.start, end: selection.end },
-            { restore: false },
-          )
-        }
         const lastChild = children(latest, previous.id).filter(candidate => candidate.id !== placement.id).at(-1)
         movePlacement(placement.id, previous.id, rankBetween(lastChild?.rank, undefined), selection)
       } else {
+        if (parentId === root) return
         const parentPlacement = latest.placements.find(candidate => candidate.id === parentId)
         const grandparent = parentPlacement?.parentPlacementId
         if (!parentPlacement || !grandparent) return
@@ -2927,16 +3563,69 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (hitDate) {
         event.preventDefault()
         const newText = node.text.text.slice(0, hitDate.start) + node.text.text.slice(hitDate.end)
-        const doc = reconcileReferences(applyTextEdit(node.text, newText), currentNodeList())
+        const doc = reconcileReferences(applyTextEdit(node.text, newText, { start: hitDate.start, end: hitDate.end }), currentNodeList())
         const version = ++localVersion.current
         setPendingField(node.id, 'text', doc, version)
         setPendingFocus({ placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' })
         commit(
-          { op: 'editText', nodeId: node.id, text: doc, placementId: placement.id },
-          { placementId: placement.id, start: hitDate.start, end: hitDate.start },
+          {
+            op: 'editText',
+            nodeId: node.id,
+            text: doc,
+            placementId: placement.id,
+            beforeCursor: { placementId: placement.id, start: hitDate.end, end: hitDate.end, target: 'content' },
+          },
+          { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
           { focusSelection: { start: hitDate.start, end: hitDate.start } },
         )
         return
+      }
+    }
+    if (event.key === 'Delete' && selection.start === selection.end && node.layoutMode !== 'code') {
+      const hitDate = node.text.marks.find(
+        (mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date' && mark.start === selection.start,
+      )
+      if (hitDate) {
+        event.preventDefault()
+        const newText = node.text.text.slice(0, hitDate.start) + node.text.text.slice(hitDate.end)
+        const doc = reconcileReferences(applyTextEdit(node.text, newText, { start: hitDate.start, end: hitDate.end }), currentNodeList())
+        const version = ++localVersion.current
+        setPendingField(node.id, 'text', doc, version)
+        setPendingFocus({ placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' })
+        commit(
+          {
+            op: 'editText',
+            nodeId: node.id,
+            text: doc,
+            placementId: placement.id,
+            beforeCursor: { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
+          },
+          { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
+          { focusSelection: { start: hitDate.start, end: hitDate.start } },
+        )
+        return
+      }
+      if (selection.start === currentText.length) {
+        const index = displayRows.findIndex(candidate => candidate.placement.id === placement.id)
+        const nextRow = index >= 0 ? displayRows[index + 1] : undefined
+        if (nextRow) {
+          const latest = effectiveWorkspace
+          const nextHasChildren = children(latest, nextRow.placement.id).length > 0
+          const nextNode = effectiveNodeById(nextRow.node.id) ?? nextRow.node
+          if (!nextHasChildren && nextNode.layoutMode !== 'code' && nextRow.node.id !== node.id) {
+            event.preventDefault()
+            commit(
+              {
+                op: 'mergePlacement',
+                placementId: nextRow.placement.id,
+                targetPlacementId: placement.id,
+                beforeCursor: { placementId: placement.id, start: currentText.length, end: currentText.length, target: 'content' },
+              },
+              { placementId: placement.id, start: currentText.length, end: currentText.length, target: 'content' },
+            )
+            return
+          }
+        }
       }
     }
     if (event.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
@@ -2946,19 +3635,35 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const previous = list[index - 1]
       const latest = effectiveWorkspace
       const hasChildren = children(latest, placement.id).length > 0
-      if (previous && !node.text.text && !hasChildren) {
+      if (previous && !hasChildren) {
         const previousNode = effectiveNodeById(previous.node.id) ?? previous.node
-        commit(
-          {
-            op: 'deletePlacement',
-            placementId: placement.id,
-            mode: 'location',
-            beforeCursor: { placementId: placement.id, start: 0, end: 0 },
-          },
-          { placementId: previous.placement.id, start: previousNode.text.text.length, end: previousNode.text.text.length },
-        )
+        if (!node.text.text) {
+          commit(
+            {
+              op: 'deletePlacement',
+              placementId: placement.id,
+              mode: 'location',
+              beforeCursor: { placementId: placement.id, start: 0, end: 0, target: 'content' },
+            },
+            { placementId: previous.placement.id, start: previousNode.text.text.length, end: previousNode.text.text.length, target: 'content' },
+          )
+        } else if (previousNode.layoutMode !== 'code' && node.layoutMode !== 'code' && previous.node.id !== node.id) {
+          const joinOffset = previousNode.text.text.length
+          commit(
+            {
+              op: 'mergePlacement',
+              placementId: placement.id,
+              targetPlacementId: previous.placement.id,
+              beforeCursor: { placementId: placement.id, start: 0, end: 0, target: 'content' },
+            },
+            { placementId: previous.placement.id, start: joinOffset, end: joinOffset, target: 'content' },
+          )
+        }
       }
       return
+    }
+    if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') && pendingFormatsRef.current?.placementId === placement.id) {
+      pendingFormatsRef.current = null
     }
     if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       if (event.key === 'ArrowLeft' && selection.start === 0 && selection.end === 0) {
@@ -2967,12 +3672,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         if (previous) {
           event.preventDefault()
           if (selectedIdsRef.current.size > 0) clearSelection()
+          const prevNote = noteFor(previous.placement.id)
+          if (prevNote) {
+            restoreNoteCaret(previous.placement.id, prevNote.value.length, prevNote.value.length)
+            return
+          }
           const prevText = (effectiveNodeById(previous.node.id) ?? previous.node).text.text
           restoreCaret(previous.placement.id, prevText.length, prevText.length)
         }
         return
       }
       if (event.key === 'ArrowRight' && selection.start === currentText.length && selection.end === currentText.length) {
+        const ownNote = noteFor(placement.id)
+        if (ownNote) {
+          event.preventDefault()
+          if (selectedIdsRef.current.size > 0) clearSelection()
+          restoreNoteCaret(placement.id, 0, 0)
+          return
+        }
         const index = displayRows.findIndex(candidate => candidate.placement.id === placement.id)
         const next = index >= 0 ? displayRows[index + 1] : undefined
         if (next) {
@@ -2983,7 +3700,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         return
       }
     }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (pendingFormatsRef.current?.placementId === placement.id) pendingFormatsRef.current = null
       const index = displayRows.findIndex(candidate => candidate.placement.id === placement.id)
       const next = displayRows[index + (event.key === 'ArrowDown' ? 1 : -1)]
       if (event.shiftKey && next) {
@@ -2999,6 +3717,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }
       }
       if (next && !event.shiftKey) {
+        const edge = event.key === 'ArrowUp' ? 'first' : 'last'
+        if (!isCaretOnVisualEdge(event.currentTarget, edge)) return
         event.preventDefault()
         if (selectedIdsRef.current.size > 0) clearSelection()
         const column = node.layoutMode === 'code'
@@ -3043,6 +3763,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       row={row}
       workspace={effectiveWorkspace}
       nodes={effectiveNodes}
+      placementsById={derived.index.placements}
       placementByNode={placementByNode}
       tagColors={tagColors}
       displayDoc={displayDoc}
@@ -3126,7 +3847,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setSlashTrigger(previous => previous?.placementId === placementId ? null : previous)
       setDateSuggest(previous => previous?.placementId === placementId ? null : previous)
     },
-    rowFocus: placementId => setEditingPlacementId(placementId),
+    rowFocus: placementId => {
+      focusVersionRef.current += 1
+      setEditingPlacementId(placementId)
+    },
     rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
     filterToken: addFilterToken,
     toggleTag: toggleTagFilter,
@@ -3140,6 +3864,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     noteChange: handleNoteInput,
     noteExit: (placementId, node) => closeNote(placementId, node),
     noteNavigate: navigateFromNote,
+    noteBlur: blurNote,
     navigate: navigateToLink,
     openBacklinkSource,
     suggestionPick: pickSuggestion,
@@ -3265,6 +3990,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       inert={!sidebarOpen}
     >
       <div className="wf-sidebar-top">
+        <div className="wf-sidebar-brand">
+          <span className="wf-sidebar-brand-mark" aria-hidden="true" />
+          <span>OneList</span>
+        </div>
         <button
           type="button"
           className="wf-icon-btn"
@@ -3294,7 +4023,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 {starred.map(star => {
                   const isSearch = star.kind === 'search'
                   const targetPlacement = star.placementId
-                    ? effectiveWorkspace.placements.find(p => p.id === star.placementId)
+                    ? derived.index.placements.get(star.placementId)
                     : undefined
                   const targetNode = targetPlacement?.nodeId ? effectiveNodes.get(targetPlacement.nodeId) : undefined
                   const scopeLabel = !star.placementId || star.placementId === workspace.rootPlacementId
@@ -3365,7 +4094,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                             setEditingStarLabel(star.label || star.query)
                           }}
                         >
-                          ✎
+                          <Icon name="edit" size={12} />
                         </button>
                       )}
                       {!isEditing && (
@@ -3424,6 +4153,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         </button>
       </div>
     </aside>
+    <div
+      className="wf-sidebar-backdrop"
+      aria-hidden="true"
+      onClick={() => setSidebarOpen(false)}
+    />
     <main data-testid="outliner-root" data-root-placement-id={root}>
       <header className="toolbar">
         <div className="wf-header-left">
@@ -3459,19 +4193,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             >
               <Icon name="home" size={16} />
             </a>
-            {root !== workspace.rootPlacementId && path(workspace, root).map(id => (
-              <span key={id} className="crumb-seg">
-                <CrumbChevron />
-                <a
-                  href={'#/' + id}
-                  data-testid="breadcrumb-item"
-                  data-placement-id={id}
-                  onClick={event => { event.preventDefault(); go(id) }}
-                >
-                  {effectiveNodes.get(workspace.placements.find(placement => placement.id === id)?.nodeId as NodeId)?.text.text || 'Untitled'}
-                </a>
-              </span>
-            ))}
+            {root !== workspace.rootPlacementId && path(effectiveWorkspace, root).map(id => {
+              const crumbNode = effectiveNodes.get(derived.index.placements.get(id)?.nodeId as NodeId)
+              return (
+                <span key={id} className="crumb-seg">
+                  <CrumbChevron />
+                  <a
+                    href={'#/' + id}
+                    data-testid="breadcrumb-item"
+                    data-placement-id={id}
+                    onClick={event => { event.preventDefault(); go(id) }}
+                  >
+                    {crumbNode?.text.marks.length ? renderInlineRichText(crumbNode.text, effectiveNodes) : (crumbNode?.text.text || 'Untitled')}
+                  </a>
+                </span>
+              )
+            })}
           </nav>
         </div>
         <div className="wf-header-right">
@@ -3518,13 +4255,54 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               <Icon name={rootNode.layoutMode === 'board' ? 'list' : 'board'} size={17} />
             </button>
           )}
+          <button
+            type="button"
+            className={'wf-icon-btn' + (shortcutsOpen ? ' active' : '')}
+            data-testid="shortcuts-button"
+            aria-pressed={shortcutsOpen}
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts"
+            onClick={() => setShortcutsOpen(previous => !previous)}
+          >
+            <Icon name="keyboard" size={17} />
+          </button>
           <Interchange onImported={handleImported} />
         </div>
       </header>
-      {error && <div role="alert" className="wf-alert">{error}</div>}
+      {error && (
+        <div role="alert" className="wf-alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="wf-alert-close"
+            aria-label="Dismiss error"
+            title="Dismiss"
+            onClick={() => setError('')}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      )}
       <article className={isBoardRoot ? 'wf-page wf-page-board' : 'wf-page'}>
-        {rootNode && <h1 className="wf-page-title">{rootNode.text.text || 'Untitled'}</h1>}
-        {rootNode?.note.text && <p className="wf-page-note">{rootNode.note.text}</p>}
+        {rootNode ? (
+          <EditablePageHeading
+            node={rootNode}
+            onEditTitle={(value, before, after) => handleTextInput(root, rootNode, value, before, after)}
+            onEnterTitle={() => {
+              const existingChildren = children(effectiveWorkspace, root)
+              const firstChild = existingChildren[0]
+              const rank = rankBetween(undefined, firstChild?.rank)
+              commit(
+                { op: 'createPlacement', parentPlacementId: root, rank, text: { text: '', marks: [] } },
+                { placementId: root, start: 0, end: 0, target: 'content' },
+              )
+            }}
+            onShiftEnterTitle={() => typing.current.boundary()}
+            onEditNote={(value, after) => handleNoteInput(root, rootNode, value, after)}
+          />
+        ) : (
+          <h1 className="sr-only">Home</h1>
+        )}
         <div className={isBoardRoot ? 'outline board' : 'outline'}>
           {rootPlacement && <Board
             derived={derived}
@@ -3538,6 +4316,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             onAddChild={addChildStable}
           />}
         </div>
+        {filtered && filtered.rows.length === 0 && (
+          <div className="wf-empty-state" data-testid="search-empty-state">
+            <h2 className="wf-empty-state-title">No matching bullets</h2>
+            <p className="wf-empty-state-text">Try adjusting your query or clearing active filters.</p>
+            <button type="button" onClick={() => updateQuery('')}>Clear search</button>
+          </div>
+        )}
+        {!filtered && !isBoardRoot && rootNode && displayRows.length === 0 && (
+          <div className="wf-empty-state" data-testid="empty-page-state">
+            <p className="wf-empty-state-text">This page has no items yet.</p>
+          </div>
+        )}
         {!isBoardRoot && !filtered && (
           <button
             type="button"
@@ -3554,8 +4344,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             nodeId={rootNode.id}
             workspace={effectiveWorkspace}
             nodes={effectiveNodes}
-            revision={workspace}
-            prefetched={backlinksByNode.get(rootNode.id)}
+            placementsById={derived.index.placements}
+            placementByNode={placementByNode}
+            prefetched={allBacklinksLoaded ? (backlinksByNode.get(rootNode.id) ?? EMPTY_BACKLINKS) : undefined}
             onOpenSource={openBacklinkSource}
             onZoom={go}
           />
@@ -3604,6 +4395,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           query={picker}
           activeIndex={activePickerIndex}
           nodes={effectiveNodeList}
+          breadcrumbsFor={nodeId => {
+            const pId = placementByNode.get(nodeId)
+            const p = pId ? derived.index.placements.get(pId) : undefined
+            return buildBreadcrumbs(effectiveWorkspace, effectiveNodes, p?.parentPlacementId ?? null)
+          }}
           onActive={index => setPicker(previous => previous ? { ...previous, active: index } : previous)}
           onChoose={chooseReference}
           onClose={() => setPicker(null)}
@@ -3649,15 +4445,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark)
               : undefined
           }
-          onClose={() => setDatePicker(null)}
+          onClose={reason => {
+            const returnPlacementId = datePicker.placementId
+            const returnOffset = datePicker.mode === 'insert' ? datePicker.tokenEnd : datePicker.mark.end
+            setDatePicker(null)
+            if (reason === 'escape') {
+              restoreCaret(returnPlacementId, returnOffset, returnOffset)
+            }
+          }}
         />
       )}
       <MultiSelectMenu
         count={selectedIds.size}
+        shortcutsOpen={shortcutsOpen}
         onComplete={batchCompleteSelected}
         onIndent={batchIndentSelected}
         onOutdent={batchOutdentSelected}
         onConvertToCodeBlock={batchConvertToCodeBlock}
+        onMove={() => setBatchMoveOpen(true)}
         onDelete={batchDeleteSelected}
         onClear={clearSelection}
       />
@@ -3721,6 +4526,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onChoose={destinationId => moveRowToDestination(movePicker, destinationId)}
       onClose={() => setMovePicker(null)}
     />}
+    {batchMoveOpen && selectedIds.size > 0 && <MovePickerModal
+      sourceTitle={`${selectedIds.size} selected ${selectedIds.size === 1 ? 'item' : 'items'}`}
+      destinations={batchMoveDestinations()}
+      onChoose={destinationId => batchMoveSelectedTo(destinationId)}
+      onClose={() => setBatchMoveOpen(false)}
+    />}
     {confirmDelete && <ConfirmDelete
       row={confirmDelete}
       onCancel={() => setConfirmDelete(null)}
@@ -3729,5 +4540,49 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   </div>
 }
 
+function Bootstrap() {
+  const [state, setState] = useState<
+    | { status: 'loading' }
+    | { status: 'ready'; db: Awaited<ReturnType<typeof connect>> }
+    | { status: 'error'; message: string }
+  >({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    let active = true
+    setState({ status: 'loading' })
+    connect()
+      .then(db => {
+        if (active) setState({ status: 'ready', db })
+      })
+      .catch(caught => {
+        if (active) setState({ status: 'error', message: caught instanceof Error ? caught.message : String(caught) })
+      })
+    return () => { active = false }
+  }, [attempt])
+
+  if (state.status === 'loading') {
+    return (
+      <div className="wf-loading" role="status" aria-live="polite">
+        Loading OneList…
+      </div>
+    )
+  }
+  if (state.status === 'error') {
+    return (
+      <div className="wf-fatal-error">
+        <article className="wf-fatal-error-card" role="alert">
+          <h1>Storage unavailable</h1>
+          <p>{state.message}</p>
+          <button type="button" className="primary" onClick={() => setAttempt(n => n + 1)}>
+            Retry
+          </button>
+        </article>
+      </div>
+    )
+  }
+  return <App db={state.db} />
+}
+
 const mount = createRoot(document.getElementById('root')!)
-connect().then(db => mount.render(<App db={db} />)).catch(error => mount.render(<article><h1>Storage unavailable</h1><p>{String(error)}</p></article>))
+mount.render(<Bootstrap />)

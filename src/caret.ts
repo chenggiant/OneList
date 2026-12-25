@@ -56,9 +56,7 @@ function locate(root: HTMLElement, nodes: Text[], offset: number): { node: Node;
 export function restoreCaret(id: string, offset?: number, end?: number) {
   const content = contentFor(id)
   if (!content) {
-    const note = noteFor(id)
-    if (note) restoreNoteCaret(id, offset, end)
-    return false
+    return restoreNoteCaret(id, offset, end)
   }
   content.focus({ preventScroll: true })
   const nodes = textNodes(content)
@@ -99,4 +97,36 @@ export function selectionRect() {
   const node = selection.anchorNode
   const element = node instanceof Element ? node : node?.parentElement
   return element?.closest<HTMLElement>('[data-testid="node-content"]')?.getBoundingClientRect() ?? null
+}
+
+function caretVisualRect(): DOMRect | null {
+  const selection = window.getSelection()
+  if (!selection?.rangeCount) return null
+  const range = selection.getRangeAt(0)
+  const rects = range.getClientRects()
+  if (rects.length > 0 && (rects[0].height > 0 || rects[0].top > 0 || rects[0].bottom > 0)) {
+    return rects[0]
+  }
+  const rect = range.getBoundingClientRect()
+  if (rect.height > 0 || rect.top > 0 || rect.bottom > 0) return rect
+  return null
+}
+
+export function isCaretOnVisualEdge(element: HTMLElement, edge: 'first' | 'last'): boolean {
+  const elRect = element.getBoundingClientRect()
+  const style = getComputedStyle(element)
+  const fontSize = parseFloat(style.fontSize) || 15
+  const lineHeight = parseFloat(style.lineHeight) || fontSize * 1.4
+  const padTop = parseFloat(style.paddingTop) || 0
+  const padBottom = parseFloat(style.paddingBottom) || 0
+  const innerHeight = elRect.height - padTop - padBottom
+  const text = element.textContent ?? ''
+  const sel = selectionOffset()
+  if (edge === 'first' && text.slice(0, sel.start).includes('\n')) return false
+  if (edge === 'last' && text.slice(sel.end).includes('\n')) return false
+  if (innerHeight <= lineHeight * 1.5) return true
+  const caretRect = caretVisualRect()
+  if (!caretRect) return true
+  if (edge === 'first') return caretRect.top <= elRect.top + padTop + lineHeight * 0.65
+  return caretRect.bottom >= elRect.bottom - padBottom - lineHeight * 0.65
 }

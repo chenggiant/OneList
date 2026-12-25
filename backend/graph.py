@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import sqlite3
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable
 from uuid import uuid4
 
@@ -640,7 +643,7 @@ def move_placement(
                 "child_edge_id = NULL, updated_at = ? WHERE id = ?",
                 (ROOT_ID, new_rank, ts, placement_id),
             )
-            db.execute("DELETE FROM child_edges WHERE id = ?", (edge_id,))
+            _delete_edges_explicit(db, [edge_id])
             return placement_id
 
         target_node = target["node_id"]
@@ -670,8 +673,8 @@ def move_placement(
             "SELECT id FROM placements WHERE child_edge_id = ? AND id <> ?",
             (edge_id, placement_id),
         ).fetchall()
-        for other in other_placements:
-            db.execute("DELETE FROM placements WHERE id = ?", (other["id"],))
+        if other_placements:
+            _delete_placements_explicit(db, [other["id"] for other in other_placements])
         new_rank = _resolve_edge_rank(db, target_node, requested_rank, exclude_edge_id=edge_id)
         db.execute(
             "UPDATE child_edges SET parent_node_id = ?, rank = ?, updated_at = ? WHERE id = ?",
@@ -778,8 +781,20 @@ def move_placement(
     return placement_id
 
 
+def _clone_safe_filename(raw: str) -> str:
+    name = Path(raw or "").name.strip()
+    name = re.sub(r"[\x00-\x1f\x7f<>:\"/\\|?*]+", "_", name)
+    name = name[:180].strip()
+    if name in {"", ".", ".."}:
+        return "attachment.bin"
+    return name
+
+
 def clone_node_subtree(
-    db: sqlite3.Connection, root_node_id: str
+    db: sqlite3.Connection,
+    root_node_id: str,
+    *,
+    uploads_dir: Path | None = None,
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     source = db.execute("SELECT * FROM nodes WHERE id = ?", (root_node_id,)).fetchone()
     if not source:
@@ -843,6 +858,47 @@ def clone_node_subtree(
             edge_map[edge["id"]] = cloned_edge_id
             if edge["child_node_id"] not in processed:
                 stack.append(edge["child_node_id"])
+
+    # Clone attachments (metadata + disk files) for every cloned node in the subtree.
+    has_attachments_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'"
+    ).fetchone()
+    if has_attachments_table:
+        uploads_root = uploads_dir.resolve() if uploads_dir is not None else None
+        for old_id, cloned_id in node_map.items():
+            att_rows = db.execute(
+                "SELECT * FROM attachments WHERE node_id = ? ORDER BY created_at, id",
+                (old_id,),
+            ).fetchall()
+            for att in att_rows:
+                new_att_id = new_id()
+                safe_name = _clone_safe_filename(att["filename"])
+                new_storage_name = f"{new_att_id}_{safe_name}"
+                if uploads_root is not None:
+                    src_path = (uploads_root / att["storage_name"]).resolve()
+                    dst_path = (uploads_root / new_storage_name).resolve()
+                    if (
+                        src_path.is_relative_to(uploads_root)
+                        and dst_path.is_relative_to(uploads_root)
+                        and src_path.is_file()
+                    ):
+                        uploads_root.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_path, dst_path)
+                db.execute(
+                    "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, "
+                    "storage_name, display_width, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        new_att_id,
+                        cloned_id,
+                        att["filename"],
+                        att["mime_type"],
+                        att["size_bytes"],
+                        new_storage_name,
+                        att["display_width"],
+                        timestamp,
+                    ),
+                )
+
     return root_clone, node_map, edge_map
 
 
@@ -933,6 +989,8 @@ def detach_placement(
     db: sqlite3.Connection,
     placement_id: str,
     changed_nodes: set[str] | None = None,
+    *,
+    uploads_dir: Path | None = None,
 ) -> str:
     row = get_placement(db, placement_id)
     if placement_id == ROOT_ID or row["kind"] == "root":
@@ -940,7 +998,9 @@ def detach_placement(
     old_node_id = row["node_id"]
     if not old_node_id:
         raise HTTPException(400, "Placement has no node")
-    clone_root, node_map, edge_map = clone_node_subtree(db, old_node_id)
+    clone_root, node_map, edge_map = clone_node_subtree(
+        db, old_node_id, uploads_dir=uploads_dir
+    )
     timestamp = now()
     _remap_node_references(db, node_map, timestamp)
     if row["kind"] == "mirror" or row["kind"] == "edge":
@@ -954,7 +1014,15 @@ def detach_placement(
         _remap_detached_subtree(db, placement_id, node_map, edge_map, timestamp)
     else:
         raise HTTPException(400, "Cannot detach this placement")
-    cleanup_unreachable(db)
+    candidate_nodes = set(node_map.keys())
+    candidate_edges = set(edge_map.keys())
+    if row["child_edge_id"]:
+        candidate_edges.add(row["child_edge_id"])
+    cleanup_unreachable(
+        db,
+        candidate_nodes=candidate_nodes,
+        candidate_edges=candidate_edges,
+    )
     if changed_nodes is not None:
         changed_nodes.update(node_map.values())
     return placement_id
@@ -965,28 +1033,244 @@ def _chunks(values: list[str], size: int = 500) -> Iterable[list[str]]:
         yield values[index : index + size]
 
 
-def cleanup_unreachable(db: sqlite3.Connection) -> None:
-    db.execute(
-        "DELETE FROM child_edges WHERE id NOT IN "
-        "(SELECT child_edge_id FROM placements WHERE child_edge_id IS NOT NULL)"
-    )
-    db.execute(
-        "DELETE FROM child_edges WHERE parent_node_id NOT IN "
-        "(SELECT DISTINCT node_id FROM placements WHERE node_id IS NOT NULL)"
-    )
-    while True:
-        rows = db.execute(
-            "SELECT id FROM nodes n WHERE NOT EXISTS "
-            "(SELECT 1 FROM placements p WHERE p.node_id = n.id) "
-            "AND NOT EXISTS (SELECT 1 FROM child_edges e WHERE e.parent_node_id = n.id "
-            "OR e.child_node_id = n.id)"
-        ).fetchall()
-        if not rows:
-            break
-        ids = [row["id"] for row in rows]
-        for chunk in _chunks(ids):
+def _delete_placements_explicit(
+    db: sqlite3.Connection,
+    root_placement_ids: Iterable[str],
+) -> tuple[set[str], set[str]]:
+    """Delete placements and all descendants bottom-up without relying on FK cascades.
+
+    Returns (touched_node_ids, touched_edge_ids) from the deleted placements.
+    """
+    seeds = [pid for pid in dict.fromkeys(root_placement_ids) if pid and pid != ROOT_ID]
+    if not seeds:
+        return set(), set()
+    by_depth: dict[int, list[str]] = {}
+    seen: set[str] = set()
+    frontier: list[str] = []
+    touched_nodes: set[str] = set()
+    touched_edges: set[str] = set()
+    for chunk in _chunks(seeds):
+        placeholders = ",".join("?" * len(chunk))
+        for row in db.execute(
+            f"SELECT id, node_id, child_edge_id FROM placements WHERE id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall():
+            pid = row["id"]
+            if pid == ROOT_ID or pid in seen:
+                continue
+            seen.add(pid)
+            frontier.append(pid)
+            if row["node_id"]:
+                touched_nodes.add(row["node_id"])
+            if row["child_edge_id"]:
+                touched_edges.add(row["child_edge_id"])
+    depth = 0
+    while frontier:
+        by_depth[depth] = frontier
+        next_frontier: list[str] = []
+        for chunk in _chunks(frontier):
             placeholders = ",".join("?" * len(chunk))
-            db.execute(f"DELETE FROM nodes WHERE id IN ({placeholders})", tuple(chunk))
+            for row in db.execute(
+                f"SELECT id, node_id, child_edge_id FROM placements "
+                f"WHERE parent_placement_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall():
+                pid = row["id"]
+                if pid == ROOT_ID or pid in seen:
+                    continue
+                seen.add(pid)
+                next_frontier.append(pid)
+                if row["node_id"]:
+                    touched_nodes.add(row["node_id"])
+                if row["child_edge_id"]:
+                    touched_edges.add(row["child_edge_id"])
+        frontier = next_frontier
+        depth += 1
+    has_starred_table = bool(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'starred_items'"
+        ).fetchone()
+    )
+    for level in sorted(by_depth.keys(), reverse=True):
+        for chunk in _chunks(by_depth[level]):
+            placeholders = ",".join("?" * len(chunk))
+            if has_starred_table:
+                db.execute(
+                    f"DELETE FROM starred_items WHERE placement_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+            db.execute(
+                f"DELETE FROM placements WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+    return touched_nodes, touched_edges
+
+
+def _delete_edges_explicit(
+    db: sqlite3.Connection,
+    edge_ids: Iterable[str],
+) -> set[str]:
+    """Delete edges and any placements referencing them explicitly.
+
+    Returns node IDs referenced by the deleted edges.
+    """
+    unique = [eid for eid in dict.fromkeys(edge_ids) if eid]
+    if not unique:
+        return set()
+    touched_nodes: set[str] = set()
+    placement_ids: list[str] = []
+    for chunk in _chunks(unique):
+        placeholders = ",".join("?" * len(chunk))
+        for row in db.execute(
+            f"SELECT parent_node_id, child_node_id FROM child_edges WHERE id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall():
+            touched_nodes.add(row["parent_node_id"])
+            touched_nodes.add(row["child_node_id"])
+        for row in db.execute(
+            f"SELECT id FROM placements WHERE child_edge_id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall():
+            placement_ids.append(row["id"])
+    if placement_ids:
+        more_nodes, _ = _delete_placements_explicit(db, placement_ids)
+        touched_nodes.update(more_nodes)
+    for chunk in _chunks(unique):
+        placeholders = ",".join("?" * len(chunk))
+        db.execute(
+            f"DELETE FROM child_edges WHERE id IN ({placeholders})",
+            tuple(chunk),
+        )
+    return touched_nodes
+
+
+def _delete_nodes_explicit(
+    db: sqlite3.Connection,
+    node_ids: Iterable[str],
+) -> None:
+    """Delete nodes along with their backlinks, placements, and edges explicitly."""
+    unique = [nid for nid in dict.fromkeys(node_ids) if nid]
+    if not unique:
+        return
+    placement_ids: list[str] = []
+    edge_ids: list[str] = []
+    for chunk in _chunks(unique):
+        placeholders = ",".join("?" * len(chunk))
+        params = tuple(chunk)
+        for row in db.execute(
+            f"SELECT id FROM placements WHERE node_id IN ({placeholders})",
+            params,
+        ).fetchall():
+            placement_ids.append(row["id"])
+        for row in db.execute(
+            f"SELECT id FROM child_edges WHERE parent_node_id IN ({placeholders}) "
+            f"OR child_node_id IN ({placeholders})",
+            params + params,
+        ).fetchall():
+            edge_ids.append(row["id"])
+    if placement_ids:
+        _delete_placements_explicit(db, placement_ids)
+    if edge_ids:
+        _delete_edges_explicit(db, edge_ids)
+    has_attachments_table = bool(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'"
+        ).fetchone()
+    )
+    for chunk in _chunks(unique):
+        placeholders = ",".join("?" * len(chunk))
+        params = tuple(chunk)
+        if has_attachments_table:
+            db.execute(
+                f"DELETE FROM attachments WHERE node_id IN ({placeholders})",
+                params,
+            )
+        db.execute(
+            f"DELETE FROM backlinks WHERE source_node_id IN ({placeholders}) "
+            f"OR target_node_id IN ({placeholders})",
+            params + params,
+        )
+        db.execute(f"DELETE FROM nodes WHERE id IN ({placeholders})", params)
+
+
+def cleanup_unreachable(
+    db: sqlite3.Connection,
+    *,
+    candidate_nodes: set[str] | None = None,
+    candidate_edges: set[str] | None = None,
+) -> None:
+    if candidate_nodes is None and candidate_edges is None:
+        orphan_edges = [
+            row["id"]
+            for row in db.execute(
+                "SELECT id FROM child_edges WHERE id NOT IN "
+                "(SELECT child_edge_id FROM placements WHERE child_edge_id IS NOT NULL) "
+                "OR parent_node_id NOT IN "
+                "(SELECT DISTINCT node_id FROM placements WHERE node_id IS NOT NULL)"
+            ).fetchall()
+        ]
+        if orphan_edges:
+            _delete_edges_explicit(db, orphan_edges)
+        while True:
+            rows = db.execute(
+                "SELECT id FROM nodes n WHERE NOT EXISTS "
+                "(SELECT 1 FROM placements p WHERE p.node_id = n.id) "
+                "AND NOT EXISTS (SELECT 1 FROM child_edges e WHERE e.parent_node_id = n.id "
+                "OR e.child_node_id = n.id)"
+            ).fetchall()
+            if not rows:
+                break
+            _delete_nodes_explicit(db, [row["id"] for row in rows])
+        return
+
+    nodes_to_check = set(candidate_nodes or ())
+    edges_to_check = set(candidate_edges or ())
+    while True:
+        progressed = False
+        if nodes_to_check:
+            for chunk in _chunks(list(nodes_to_check)):
+                placeholders = ",".join("?" * len(chunk))
+                params = tuple(chunk)
+                for row in db.execute(
+                    f"SELECT id FROM child_edges WHERE parent_node_id IN ({placeholders}) "
+                    f"OR child_node_id IN ({placeholders})",
+                    params + params,
+                ).fetchall():
+                    edges_to_check.add(row["id"])
+        if edges_to_check:
+            orphan_edges: list[str] = []
+            for chunk in _chunks(list(edges_to_check)):
+                placeholders = ",".join("?" * len(chunk))
+                for row in db.execute(
+                    f"SELECT e.id FROM child_edges e WHERE e.id IN ({placeholders}) "
+                    "AND (NOT EXISTS (SELECT 1 FROM placements p WHERE p.child_edge_id = e.id) "
+                    "OR NOT EXISTS (SELECT 1 FROM placements p WHERE p.node_id = e.parent_node_id))",
+                    tuple(chunk),
+                ).fetchall():
+                    orphan_edges.append(row["id"])
+            edges_to_check.clear()
+            if orphan_edges:
+                touched_nodes = _delete_edges_explicit(db, orphan_edges)
+                nodes_to_check.update(touched_nodes)
+                progressed = True
+        if nodes_to_check:
+            orphan_nodes: list[str] = []
+            for chunk in _chunks(list(nodes_to_check)):
+                placeholders = ",".join("?" * len(chunk))
+                for row in db.execute(
+                    f"SELECT n.id FROM nodes n WHERE n.id IN ({placeholders}) "
+                    "AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.node_id = n.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM child_edges e WHERE e.parent_node_id = n.id "
+                    "OR e.child_node_id = n.id)",
+                    tuple(chunk),
+                ).fetchall():
+                    orphan_nodes.append(row["id"])
+            if orphan_nodes:
+                _delete_nodes_explicit(db, orphan_nodes)
+                nodes_to_check.difference_update(orphan_nodes)
+                progressed = True
+        if not progressed:
+            break
 
 
 def delete_placement(
@@ -1006,26 +1290,15 @@ def delete_placement(
         if not node_id:
             raise HTTPException(400, "Placement has no node")
         closure = {node_id} | logical_descendants(db, node_id)
-        ids = list(closure)
-        for chunk in _chunks(ids):
-            placeholders = ",".join("?" * len(chunk))
-            params = tuple(chunk)
-            db.execute(
-                f"DELETE FROM child_edges WHERE parent_node_id IN ({placeholders}) "
-                f"OR child_node_id IN ({placeholders})",
-                params + params,
-            )
-            db.execute(
-                f"DELETE FROM placements WHERE node_id IN ({placeholders})", params
-            )
-            db.execute(f"DELETE FROM nodes WHERE id IN ({placeholders})", params)
-        cleanup_unreachable(db)
+        _delete_nodes_explicit(db, list(closure))
+        cleanup_unreachable(db, candidate_nodes=closure)
         return
-    removed = {placement_id} | placement_descendants(db, placement_id)
-    for chunk in _chunks(list(removed)):
-        placeholders = ",".join("?" * len(chunk))
-        db.execute(f"DELETE FROM placements WHERE id IN ({placeholders})", tuple(chunk))
-    cleanup_unreachable(db)
+    touched_nodes, touched_edges = _delete_placements_explicit(db, [placement_id])
+    cleanup_unreachable(
+        db,
+        candidate_nodes=touched_nodes,
+        candidate_edges=touched_edges,
+    )
 
 
 def delete_occurrence(db: sqlite3.Connection, placement_id: str) -> None:

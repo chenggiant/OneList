@@ -1,7 +1,6 @@
 import { Fragment, useMemo, useState } from 'react'
 import type { BacklinkEntry, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
 import { BulletMark, CrumbChevron, ExpandTriangle } from '../icons'
-import { path } from '../workspace'
 import { renderInlineRichText } from './RichPreview'
 
 export type ResolvedBacklink = {
@@ -18,14 +17,22 @@ export function resolveBacklinks(
   entries: readonly BacklinkEntry[],
   workspace: Workspace,
   nodes: ReadonlyMap<NodeId, Node>,
+  placementsById?: ReadonlyMap<PlacementId, Placement>,
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>,
 ): ResolvedBacklink[] {
-  const placementsByNode = new Map<NodeId, Placement>()
-  const placementById = new Map<PlacementId, Placement>()
-  for (const placement of workspace.placements) {
-    placementById.set(placement.id, placement)
-    if (placement.nodeId && placement.kind !== 'root' && !placementsByNode.has(placement.nodeId)) {
-      placementsByNode.set(placement.nodeId, placement)
+  let byId = placementsById
+  let byNode: ReadonlyMap<NodeId, Placement> | undefined
+  if (!byId || !placementByNode) {
+    const builtById = new Map<PlacementId, Placement>()
+    const builtByNode = new Map<NodeId, Placement>()
+    for (const placement of workspace.placements) {
+      builtById.set(placement.id, placement)
+      if (placement.nodeId && placement.kind !== 'root' && !builtByNode.has(placement.nodeId)) {
+        builtByNode.set(placement.nodeId, placement)
+      }
     }
+    byId = byId ?? builtById
+    byNode = builtByNode
   }
   const seen = new Set<string>()
   const resolved: ResolvedBacklink[] = []
@@ -34,12 +41,21 @@ export function resolveBacklinks(
     if (seen.has(key)) continue
     seen.add(key)
     const sourceNode = nodes.get(entry.source_node_id)
-    const sourcePlacement = placementsByNode.get(entry.source_node_id) ?? null
-    const ancestorIds = sourcePlacement?.parentPlacementId && sourcePlacement.parentPlacementId !== workspace.rootPlacementId
-      ? path(workspace, sourcePlacement.parentPlacementId)
-      : []
+    const sourcePlacementId = placementByNode?.get(entry.source_node_id) ?? byNode?.get(entry.source_node_id)?.id ?? null
+    const sourcePlacement = sourcePlacementId ? (byId.get(sourcePlacementId) ?? null) : null
+    const ancestorIds: PlacementId[] = []
+    if (sourcePlacement?.parentPlacementId && sourcePlacement.parentPlacementId !== workspace.rootPlacementId) {
+      let cursor: PlacementId | null = sourcePlacement.parentPlacementId
+      const visited = new Set<PlacementId>()
+      while (cursor && cursor !== workspace.rootPlacementId && !visited.has(cursor)) {
+        visited.add(cursor)
+        ancestorIds.push(cursor)
+        cursor = byId.get(cursor)?.parentPlacementId ?? null
+      }
+      ancestorIds.reverse()
+    }
     const breadcrumbs = ancestorIds.map(id => {
-      const ancestor = placementById.get(id)
+      const ancestor = byId.get(id)
       const ancestorNode = ancestor?.nodeId ? nodes.get(ancestor.nodeId) : undefined
       return { placementId: id, label: ancestorNode?.text.text || 'Untitled' }
     })
@@ -60,6 +76,8 @@ export function InlineBacklinks({
   entries,
   workspace,
   nodes,
+  placementsById,
+  placementByNode,
   depth,
   defaultOpen = false,
   testId = 'inline-backlinks',
@@ -69,6 +87,8 @@ export function InlineBacklinks({
   entries: readonly BacklinkEntry[]
   workspace: Workspace
   nodes: ReadonlyMap<NodeId, Node>
+  placementsById?: ReadonlyMap<PlacementId, Placement>
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>
   depth: number
   defaultOpen?: boolean
   testId?: string
@@ -76,11 +96,15 @@ export function InlineBacklinks({
   onZoom: (placementId: PlacementId) => void
 }) {
   const [open, setOpen] = useState(defaultOpen)
-  const items = useMemo(() => resolveBacklinks(entries, workspace, nodes), [entries, workspace, nodes])
+  const items = useMemo(
+    () => resolveBacklinks(entries, workspace, nodes, placementsById, placementByNode),
+    [entries, workspace, nodes, placementsById, placementByNode],
+  )
   if (!items.length) return null
 
   const countLabel = `${items.length} ${items.length === 1 ? 'Backlink' : 'Backlinks'}`
-  const headerMargin = depth * 36
+  const headerIndent = depth > 0 ? `calc(var(--wf-indent, 36px) * ${depth})` : undefined
+  const listIndent = depth > 0 ? `calc(var(--wf-indent, 36px) * ${depth} + 9px)` : '9px'
 
   return (
     <section
@@ -90,9 +114,9 @@ export function InlineBacklinks({
       aria-label="Backlinks"
     >
       {depth > 0 && Array.from({ length: depth }, (_, level) => (
-        <span key={level} className="guide" aria-hidden="true" style={{ left: level * 36 + 10 }} />
+        <span key={level} className="guide" aria-hidden="true" style={{ left: `calc(var(--wf-indent, 36px) * ${level} + 10px)` }} />
       ))}
-      <div className="wf-backlinks-header" style={headerMargin > 0 ? { marginLeft: headerMargin } : undefined}>
+      <div className="wf-backlinks-header" style={headerIndent ? { marginLeft: headerIndent } : undefined}>
         <button
           type="button"
           className="expand wf-backlinks-toggle"
@@ -114,7 +138,7 @@ export function InlineBacklinks({
       {open && (
         <div
           className="wf-backlinks-list"
-          style={headerMargin > 0 ? { marginLeft: headerMargin + 9 } : { marginLeft: 9 }}
+          style={{ marginLeft: listIndent }}
         >
           {items.map(item => (
             <div key={item.key} className="wf-backlink-entry">

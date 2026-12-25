@@ -1,26 +1,31 @@
-"""Versioned local-first storage and commands for LoomTree."""
+"""Versioned local-first storage and commands for OneList."""
 
 from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
 import shutil
 import sqlite3
-from contextlib import contextmanager
+import tempfile
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
-from urllib.parse import unquote
+from typing import Any, AsyncIterator, Iterator
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
+from backend.dates import parse_iso_date
 from backend.documents import (
+    CURSOR_TARGETS,
     DocumentError,
     parse_rich_text,
     serialize_rich_text,
@@ -42,24 +47,159 @@ from backend.graph import (
     seed_tree,
     set_collapsed,
 )
+from backend.history import (
+    apply_history_payload,
+    build_single_node_delta,
+    build_single_placement_delta,
+    capture_delta,
+    client_delta,
+    delta_changed_meta,
+    empty_delta,
+    extract_delta_storage_names,
+    is_delta_payload,
+    load_node_dto,
+    load_placement_dto,
+    load_source_backlinks,
+    restore_snapshot,
+)
 from backend.migration import connect_database
 from backend.search import search_workspace
 
+APP_VERSION = "0.0.1"
 ROOT = Path(__file__).resolve().parent.parent
-TESTING = os.environ.get("APP_ENV") == "test"
+APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
+TESTING = APP_ENV == "test"
+PRODUCTION = APP_ENV == "production"
 PERSONAL_DATABASE = ROOT / "data" / "loomtree.sqlite3"
 DATABASE = Path(os.environ.get("LOOMTREE_DB", PERSONAL_DATABASE))
 UPLOADS_DIR = DATABASE.parent / f"{DATABASE.stem}_uploads"
+DIST_DIR = ROOT / "dist"
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
-SAFE_INLINE_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
+MAX_JSON_ATTACHMENT_BODY_BYTES = int(MAX_ATTACHMENT_BYTES * 4 / 3) + 65536
+MAX_BATCH_COMMANDS = 5000
+DEFAULT_MAX_HISTORY = 500
+SAFE_INLINE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"})
+MIME_TYPE_RE = re.compile(r"^[a-z0-9.+-]+/[a-z0-9.+-]+$")
+LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
 if TESTING and DATABASE.resolve() == PERSONAL_DATABASE.resolve():
     raise RuntimeError("Set LOOMTREE_DB to an isolated test database")
 
+logger = logging.getLogger("onelist.backend")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+
+_init_lock = threading.Lock()
+_initialized_db: Path | None = None
+
+
+def _max_history() -> int:
+    raw = os.environ.get("LOOMTREE_MAX_HISTORY")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_HISTORY
+    try:
+        value = int(raw.strip())
+        return max(1, value)
+    except ValueError:
+        return DEFAULT_MAX_HISTORY
+
 
 def _safe_filename(raw: str) -> str:
-    name = Path(unquote(raw or "")).name.strip()
-    name = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", name)
-    return name[:180] or "attachment.bin"
+    decoded = unquote(raw or "").replace("\\", "/")
+    name = Path(decoded).name.strip()
+    name = re.sub(r"[\x00-\x1f\x7f<>:\"/\\|?*]+", "_", name)
+    name = name[:180].strip()
+    if name in {"", ".", ".."}:
+        return "attachment.bin"
+    return name
+
+
+def _content_disposition(disposition: str, filename: str) -> str:
+    ascii_chars = [
+        ch if (0x20 <= ord(ch) <= 0x7E and ch not in {'"', "\\", ";"}) else "_"
+        for ch in filename
+    ]
+    ascii_fallback = "".join(ascii_chars).strip()
+    if not ascii_fallback or ascii_fallback in {".", ".."} or set(ascii_fallback) == {"_"}:
+        ext = Path(filename).suffix
+        ascii_ext = "".join(ch for ch in ext if 0x20 <= ord(ch) <= 0x7E and ch not in {'"', "\\", ";", "/"})
+        ascii_fallback = f"attachment{ascii_ext}" if ascii_ext else "attachment.bin"
+    utf8_encoded = quote(filename, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+
+def _validate_mime_type(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return ""
+    if not MIME_TYPE_RE.match(cleaned):
+        raise HTTPException(400, "Invalid mimeType")
+    return cleaned
+
+
+def _sniff_safe_image_mime(header: bytes) -> str | None:
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        brands = header[8 : min(len(header), 32)]
+        if b"avif" in brands or b"avis" in brands:
+            return "image/avif"
+    return None
+
+
+def _resolve_upload_path(storage_name: str) -> Path | None:
+    if not isinstance(storage_name, str) or not storage_name or "/" in storage_name or "\\" in storage_name:
+        return None
+    uploads_root = UPLOADS_DIR.resolve()
+    candidate = (uploads_root / storage_name).resolve()
+    if candidate == uploads_root or not candidate.is_relative_to(uploads_root):
+        return None
+    return candidate
+
+
+def _unlink_orphan_uploads(storage_names: list[str]) -> None:
+    for storage_name in storage_names:
+        file_path = _resolve_upload_path(storage_name)
+        if file_path and file_path.is_file():
+            try:
+                file_path.unlink()
+            except OSError:
+                logger.warning("Failed to remove orphaned attachment file %s", storage_name)
+
+
+async def _read_bounded_body(request: Request, max_bytes: int, limit_message: str) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            raise HTTPException(400, "Invalid Content-Length")
+        if declared < 0:
+            raise HTTPException(400, "Invalid Content-Length")
+        if declared > max_bytes:
+            raise HTTPException(413, limit_message)
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, limit_message)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _attachment_dto(row: sqlite3.Row) -> dict[str, Any]:
@@ -86,8 +226,34 @@ def _starred_dto(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _ensure_initialized() -> None:
+    global _initialized_db
+    target = DATABASE.resolve()
+    if _initialized_db == target and target.exists():
+        return
+    with _init_lock:
+        if _initialized_db == target and target.exists():
+            return
+        db = connect_database(DATABASE, run_migrations=True, read_only=False)
+        db.close()
+        _initialized_db = target
+
+
 def connect() -> sqlite3.Connection:
-    return connect_database(DATABASE)
+    _ensure_initialized()
+    return connect_database(DATABASE, run_migrations=False, read_only=False)
+
+
+@contextmanager
+def read_connection() -> Iterator[sqlite3.Connection]:
+    _ensure_initialized()
+    db = connect_database(DATABASE, run_migrations=False, read_only=True)
+    try:
+        db.execute("BEGIN DEFERRED")
+        yield db
+        db.rollback()
+    finally:
+        db.close()
 
 
 @contextmanager
@@ -106,9 +272,37 @@ def transaction() -> Iterator[sqlite3.Connection]:
 
 def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     root = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()["root_placement_id"]
-    nodes = [{"id": row["id"], "text": json.loads(row["text_json"]), "note": json.loads(row["note_json"]), "completedAt": row["completed_at"], "layoutMode": row["layout_mode"]} for row in db.execute("SELECT * FROM nodes ORDER BY id")]
-    placements = [{"id": row["id"], "parentPlacementId": row["parent_placement_id"], "nodeId": row["node_id"], "childEdgeId": row["child_edge_id"], "kind": row["kind"], "rank": row["rank"], "collapsed": bool(row["is_collapsed"])} for row in db.execute("SELECT * FROM placements ORDER BY parent_placement_id, rank, id")]
-    edges = [{"id": row["id"], "parentNodeId": row["parent_node_id"], "childNodeId": row["child_node_id"], "rank": row["rank"]} for row in db.execute("SELECT * FROM child_edges ORDER BY parent_node_id, rank, id")]
+    nodes = [
+        {
+            "id": row["id"],
+            "text": json.loads(row["text_json"]),
+            "note": json.loads(row["note_json"]),
+            "completedAt": row["completed_at"],
+            "layoutMode": row["layout_mode"],
+        }
+        for row in db.execute("SELECT * FROM nodes ORDER BY id")
+    ]
+    placements = [
+        {
+            "id": row["id"],
+            "parentPlacementId": row["parent_placement_id"],
+            "nodeId": row["node_id"],
+            "childEdgeId": row["child_edge_id"],
+            "kind": row["kind"],
+            "rank": row["rank"],
+            "collapsed": bool(row["is_collapsed"]),
+        }
+        for row in db.execute("SELECT * FROM placements ORDER BY parent_placement_id, rank, id")
+    ]
+    edges = [
+        {
+            "id": row["id"],
+            "parentNodeId": row["parent_node_id"],
+            "childNodeId": row["child_node_id"],
+            "rank": row["rank"],
+        }
+        for row in db.execute("SELECT * FROM child_edges ORDER BY parent_node_id, rank, id")
+    ]
     return {"version": VERSION, "rootPlacementId": root, "nodes": nodes, "placements": placements, "edges": edges}
 
 
@@ -137,40 +331,48 @@ def history_payload(db: sqlite3.Connection, workspace: dict[str, Any]) -> str:
     return json.dumps({**workspace, "backlinks": links})
 
 
-def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
-    db.execute("DELETE FROM placements WHERE kind <> 'root'")
-    db.execute("DELETE FROM child_edges")
-    db.execute("DELETE FROM nodes")
-    timestamp = now()
-    for node in data.get("nodes", []):
-        db.execute("INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (node["id"], json.dumps(node["text"]), json.dumps(node["note"]), node.get("completedAt"), node.get("layoutMode", "list"), timestamp, timestamp))
-    if "backlinks" in data:
-        db.executemany(
-            "INSERT INTO backlinks(source_node_id, target_node_id, start_offset, end_offset, display_text) "
-            "VALUES (:source_node_id, :target_node_id, :start_offset, :end_offset, :display_text)",
-            data["backlinks"],
-        )
-    else:
-        for node in data.get("nodes", []):
-            rebuild_backlinks(db, node["id"])
-    for edge in data.get("edges", []):
-        db.execute("INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (edge["id"], edge["parentNodeId"], edge["childNodeId"], edge["rank"], timestamp, timestamp))
-    placements = list(data.get("placements", []))
-    inserted: set[str] = set()
-    while placements:
-        remaining = []
-        for placement in placements:
-            if placement["kind"] == "root":
-                continue
-            parent = placement.get("parentPlacementId")
-            if not parent or parent == ROOT_ID or parent in inserted:
-                db.execute("INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (placement["id"], placement["parentPlacementId"], placement["nodeId"], placement.get("childEdgeId"), placement["kind"], placement["rank"], int(placement.get("collapsed", False)), timestamp, timestamp))
-                inserted.add(placement["id"])
-            else:
-                remaining.append(placement)
-        if len(remaining) == len(placements):
-            raise HTTPException(500, "History contains a placement cycle")
-        placements = remaining
+def _prune_history(db: sqlite3.Connection) -> list[str]:
+    limit = _max_history()
+    total = db.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+    if total <= limit:
+        return []
+    excess = total - limit
+    rows = db.execute(
+        "SELECT sequence, forward_ops_json, inverse_ops_json FROM operations "
+        "ORDER BY sequence ASC LIMIT ?",
+        (excess,),
+    ).fetchall()
+    if not rows:
+        return []
+    candidate_storage: set[str] = set()
+    prune_seqs: list[int] = []
+    for row in rows:
+        prune_seqs.append(row["sequence"])
+        for raw_json in (row["forward_ops_json"], row["inverse_ops_json"]):
+            if '"attachments"' in raw_json:
+                try:
+                    candidate_storage.update(extract_delta_storage_names(json.loads(raw_json)))
+                except (TypeError, ValueError):
+                    pass
+    placeholders = ",".join("?" * len(prune_seqs))
+    db.execute(f"DELETE FROM operation_typing WHERE sequence IN ({placeholders})", tuple(prune_seqs))
+    db.execute(f"DELETE FROM operations WHERE sequence IN ({placeholders})", tuple(prune_seqs))
+    orphans: list[str] = []
+    for storage_name in candidate_storage:
+        still_live = db.execute(
+            "SELECT 1 FROM attachments WHERE storage_name = ? LIMIT 1",
+            (storage_name,),
+        ).fetchone()
+        if still_live:
+            continue
+        still_in_history = db.execute(
+            "SELECT 1 FROM operations WHERE instr(forward_ops_json, ?) > 0 "
+            "OR instr(inverse_ops_json, ?) > 0 LIMIT 1",
+            (storage_name, storage_name),
+        ).fetchone()
+        if not still_in_history:
+            orphans.append(storage_name)
+    return orphans
 
 
 def _typing_window_open(previous: str, current: str) -> bool:
@@ -200,13 +402,265 @@ def _command_occurrence(command: dict[str, Any]) -> str | None:
     return placement_id if isinstance(placement_id, str) else None
 
 
-def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[str, Any]:
+def _wants_delta(request: Request | None) -> bool:
+    if request is None:
+        return False
+    return (request.headers.get("x-loomtree-response") or "").strip().lower() == "delta"
+
+
+def _require_str(command: dict[str, Any], key: str, label: str | None = None) -> str:
+    value = command.get(key)
+    if not isinstance(value, str) or not value:
+        raise HTTPException(400, f"Missing or invalid {label or key}")
+    return value
+
+
+def _validate_cursor_shape(cursor: Any, label: str) -> dict[str, Any]:
+    if not isinstance(cursor, dict):
+        raise HTTPException(400, f"Invalid {label}")
+    placement_id = cursor.get("placementId")
+    if placement_id is not None and not isinstance(placement_id, str):
+        raise HTTPException(400, f"Invalid {label} placementId")
+    start = cursor.get("start", 0)
+    end = cursor.get("end", 0)
+    if (
+        not isinstance(start, int)
+        or isinstance(start, bool)
+        or not isinstance(end, int)
+        or isinstance(end, bool)
+        or start < 0
+        or end < start
+    ):
+        raise HTTPException(400, f"Invalid {label} offsets")
+    if "target" in cursor and cursor["target"] is not None:
+        if cursor["target"] not in CURSOR_TARGETS:
+            raise HTTPException(400, f"Invalid {label} target")
+    return json.loads(json.dumps(cursor))
+
+
+def _validate_new_node_id(db: sqlite3.Connection, new_node_id: Any) -> str | None:
+    if new_node_id is None:
+        return None
+    if not isinstance(new_node_id, str) or not new_node_id.strip():
+        raise HTTPException(400, "Invalid newNodeId")
+    if db.execute("SELECT 1 FROM nodes WHERE id = ?", (new_node_id,)).fetchone():
+        raise HTTPException(400, "Node already exists")
+    return new_node_id
+
+
+def _apply_merge_placement(
+    db: sqlite3.Connection,
+    source_placement_id: str,
+    target_placement_id: str,
+) -> int:
+    if source_placement_id == ROOT_ID or target_placement_id == ROOT_ID:
+        raise HTTPException(400, "Cannot merge root placement")
+    if source_placement_id == target_placement_id:
+        raise HTTPException(400, "Cannot merge a placement into itself")
+    source_row = db.execute(
+        "SELECT p.id, p.node_id, p.kind, n.text_json "
+        "FROM placements p LEFT JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
+        (source_placement_id,),
+    ).fetchone()
+    if not source_row or source_row["kind"] == "root" or not source_row["node_id"]:
+        raise HTTPException(400, "Unknown placement")
+    target_row = db.execute(
+        "SELECT p.id, p.node_id, p.kind, n.text_json "
+        "FROM placements p LEFT JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
+        (target_placement_id,),
+    ).fetchone()
+    if not target_row or target_row["kind"] == "root" or not target_row["node_id"]:
+        raise HTTPException(400, "Unknown target placement")
+    if source_row["node_id"] == target_row["node_id"]:
+        raise HTTPException(400, "Cannot merge a node into itself")
+    has_children = db.execute(
+        "SELECT 1 FROM placements WHERE parent_placement_id = ? LIMIT 1",
+        (source_placement_id,),
+    ).fetchone()
+    if has_children:
+        raise HTTPException(400, "Cannot merge a placement that has children")
+    try:
+        source_doc = parse_rich_text(json.loads(source_row["text_json"]))
+        target_doc = parse_rich_text(json.loads(target_row["text_json"]))
+    except (DocumentError, TypeError, ValueError) as error:
+        raise HTTPException(400, str(error)) from error
+    join_offset = utf16_length(target_doc["text"])
+    shifted_marks = [
+        {**mark, "start": mark["start"] + join_offset, "end": mark["end"] + join_offset}
+        for mark in source_doc["marks"]
+    ]
+    merged_doc = {
+        "text": target_doc["text"] + source_doc["text"],
+        "marks": [*target_doc["marks"], *shifted_marks],
+    }
+    store_text_document(db, target_row["node_id"], merged_doc)
+    delete_placement(db, source_placement_id, "location")
+    rebuild_backlinks(db, target_row["node_id"])
+    return join_offset
+
+
+def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str, Any] | None:
+    """Execute one sub-command inside an active capture_delta block (used by batch)."""
+    op = command.get("op")
+    if op == "batch":
+        raise HTTPException(400, "Nested batch commands are not allowed")
+    if op == "editText":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        try:
+            new_document = parse_rich_text(command.get("text"), label="text")
+        except (DocumentError, TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+        store_text_document(db, node_id, new_document)
+        rebuild_backlinks(db, node_id)
+        return command.get("cursor") if isinstance(command.get("cursor"), dict) else None
+    if op == "editNote":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        try:
+            new_note = parse_rich_text(command.get("note"), label="note")
+        except (DocumentError, TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+        payload = serialize_rich_text(new_note)
+        db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
+        return command.get("cursor") if isinstance(command.get("cursor"), dict) else None
+    if op == "toggleCompleted":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        db.execute(
+            "UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?",
+            (None if before_node["completedAt"] else now(), now(), node_id),
+        )
+        return None
+    if op == "setLayoutMode":
+        layout_mode = command.get("layoutMode")
+        if layout_mode not in {"list", "board", "code"}:
+            raise HTTPException(400, "Invalid layout mode")
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        db.execute(
+            "UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?",
+            (layout_mode, now(), node_id),
+        )
+        return None
+    if op == "setCollapsed":
+        placement_id = _require_str(command, "placementId")
+        set_collapsed(db, placement_id, command.get("value", False))
+        return None
+    if op == "rebuildBacklinks":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        rebuild_backlinks(db, node_id)
+        return None
+    if op == "splitPlacement":
+        src_pid = _require_str(command, "placementId")
+        parent_pid = _require_str(command, "parentPlacementId")
+        rank = _require_str(command, "rank")
+        row = db.execute(
+            "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "
+            "FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
+            (src_pid,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(400, "Unknown placement")
+        try:
+            document = parse_rich_text(json.loads(row["text_json"]))
+            offset = command.get("offset")
+            left_document, right_document = split_rich_text(document, offset)
+        except (DocumentError, TypeError, ValueError) as error:
+            raise HTTPException(400, str(error)) from error
+        new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
+        store_text_document(db, row["node_id"], left_document)
+        child_id = ensure_node(db, new_node_id, text=right_document["text"])
+        store_text_document(db, child_id, right_document)
+        rebuild_backlinks(db, row["node_id"])
+        rebuild_backlinks(db, child_id)
+        created_pid = create_node_occurrence(
+            db,
+            child_id,
+            parent_pid,
+            rank,
+            placement_id=command.get("newPlacementId"),
+        )
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "createPlacement":
+        parent_pid = _require_str(command, "parentPlacementId")
+        rank = _require_str(command, "rank")
+        raw_text = command.get("text", "")
+        try:
+            document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
+        except DocumentError as error:
+            raise HTTPException(400, str(error)) from error
+        new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
+        node_id = ensure_node(db, new_node_id, text=document["text"])
+        store_text_document(db, node_id, document)
+        created_pid = create_node_occurrence(
+            db,
+            node_id,
+            parent_pid,
+            rank,
+            placement_id=command.get("newPlacementId"),
+            collapsed=bool(command.get("collapsed", False)),
+        )
+        rebuild_backlinks(db, node_id)
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "createMirror":
+        node_id = _require_str(command, "nodeId")
+        parent_pid = _require_str(command, "parentPlacementId")
+        rank = _require_str(command, "rank")
+        created_pid = create_mirror(db, node_id, parent_pid, rank)
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "detachMirror":
+        pid = _require_str(command, "placementId")
+        changed_nodes: set[str] = set()
+        detach_placement(db, pid, changed_nodes=changed_nodes, uploads_dir=UPLOADS_DIR)
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return {"placementId": pid, "start": 0, "end": 0}
+    if op == "movePlacement":
+        pid = _require_str(command, "placementId")
+        parent_pid = _require_str(command, "parentPlacementId")
+        rank = _require_str(command, "rank")
+        move_placement(db, pid, parent_pid, rank)
+        return {"placementId": pid, "start": 0, "end": 0}
+    if op == "deletePlacement":
+        pid = _require_str(command, "placementId")
+        delete_placement(db, pid, command.get("mode", "location"))
+        return None
+    if op == "mergePlacement":
+        src_pid = _require_str(command, "placementId")
+        target_pid = _require_str(command, "targetPlacementId")
+        join_offset = _apply_merge_placement(db, src_pid, target_pid)
+        return {"placementId": target_pid, "start": join_offset, "end": join_offset}
+    raise HTTPException(400, "Unknown command")
+
+
+def history_result(
+    db: sqlite3.Connection,
+    sequence: int,
+    redo: bool,
+    *,
+    return_delta: bool = False,
+) -> dict[str, Any]:
     row = db.execute("SELECT * FROM operations WHERE sequence = ?", (sequence,)).fetchone()
     if not row:
         db.execute("DELETE FROM operation_typing WHERE sequence = ?", (sequence,))
-        return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
+        cursor = {"placementId": None, "start": 0, "end": 0}
+        if return_delta:
+            return {"delta": client_delta(empty_delta()), "cursor": cursor}
+        return {"snapshot": snapshot(db), "cursor": cursor}
     payload = json.loads(row["forward_ops_json"] if redo else row["inverse_ops_json"])
-    restore_snapshot(db, payload)
+    apply_history_payload(db, payload)
     applied = sequence
     if not redo:
         applied = db.execute(
@@ -215,164 +669,302 @@ def history_result(db: sqlite3.Connection, sequence: int, redo: bool) -> dict[st
     db.execute("DELETE FROM operation_typing WHERE sequence IN (?, ?)", (sequence, applied))
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (applied,))
     cursor = json.loads(row["after_cursor_json"] if redo else row["before_cursor_json"])
-    return {"snapshot": snapshot(db), "cursor": cursor}
+    if return_delta and row["command_name"] == "editNote" and "target" not in cursor:
+        cursor["target"] = "note"
+    refresh_meta = delta_changed_meta(payload) if is_delta_payload(payload) else True
+    if return_delta and is_delta_payload(payload):
+        result: dict[str, Any] = {"delta": client_delta(payload), "cursor": cursor}
+    else:
+        result = {"snapshot": snapshot(db), "cursor": cursor}
+    if refresh_meta:
+        result["refreshMeta"] = True
+    return result
 
 
-def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str, Any]:
+def execute_command(
+    db: sqlite3.Connection,
+    command: dict[str, Any],
+    *,
+    return_delta: bool = False,
+    orphan_uploads: list[str] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(command, dict):
+        raise HTTPException(400, "Invalid command")
     op = command.get("op")
     typing_group = command.get("typingGroup")
     if typing_group is not None and not isinstance(typing_group, str):
         raise HTTPException(400, "typingGroup must be a string")
-    before_payload = history_payload(db, snapshot(db))
     placement_id = command.get("placementId")
+    if placement_id is not None and not isinstance(placement_id, str):
+        raise HTTPException(400, "Invalid placementId")
     raw_cursor = command.get("cursor")
     raw_before_cursor = command.get("beforeCursor")
-    if raw_cursor is not None and not isinstance(raw_cursor, dict):
-        raise HTTPException(400, "Invalid cursor")
-    if raw_before_cursor is not None and not isinstance(raw_before_cursor, dict):
-        raise HTTPException(400, "Invalid beforeCursor")
     after_cursor = (
-        json.loads(json.dumps(raw_cursor))
+        _validate_cursor_shape(raw_cursor, "cursor")
         if raw_cursor is not None
         else {"placementId": placement_id, "start": 0, "end": 0}
     )
     before_cursor = (
-        json.loads(json.dumps(raw_before_cursor))
+        _validate_cursor_shape(raw_before_cursor, "beforeCursor")
         if raw_before_cursor is not None
         else json.loads(json.dumps(after_cursor))
     )
-    if op == "splitPlacement":
-        row = db.execute("SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?", (command["placementId"],)).fetchone()
-        if not row:
-            raise HTTPException(400, "Unknown placement")
+
+    forward_delta: dict[str, Any]
+    inverse_delta: dict[str, Any]
+    merge_join_offset: int | None = None
+    merge_target_pid: str | None = None
+    batch_last_cursor: dict[str, Any] | None = None
+
+    if op == "editText":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
         try:
-            document = parse_rich_text(json.loads(row["text_json"]))
-            if raw_before_cursor is not None:
-                validate_cursor(before_cursor, document["text"], "beforeCursor")
-            if raw_cursor is not None:
-                validate_cursor(after_cursor, document["text"], "cursor")
-            offset = command.get("offset")
-            left_document, right_document = split_rich_text(document, offset)
-        except (DocumentError, TypeError, ValueError) as error:
-            raise HTTPException(400, str(error)) from error
-        if raw_before_cursor is None:
-            before_cursor = {"placementId": command["placementId"], "start": offset, "end": offset}
-        store_text_document(db, row["node_id"], left_document)
-        child_id = ensure_node(db, command.get("newNodeId"), text=right_document["text"])
-        store_text_document(db, child_id, right_document)
-        rebuild_backlinks(db, row["node_id"])
-        rebuild_backlinks(db, child_id)
-        placement_id = create_node_occurrence(
-            db,
-            child_id,
-            command["parentPlacementId"],
-            command["rank"],
-            placement_id=command.get("newPlacementId"),
-        )
-    elif op == "createPlacement":
-        raw_text = command.get("text", "")
-        try:
-            document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
-        except DocumentError as error:
-            raise HTTPException(400, str(error)) from error
-        node_id = ensure_node(db, command.get("newNodeId"), text=document["text"])
-        store_text_document(db, node_id, document)
-        placement_id = create_node_occurrence(
-            db,
-            node_id,
-            command["parentPlacementId"],
-            command["rank"],
-            placement_id=command.get("newPlacementId"),
-            collapsed=bool(command.get("collapsed", False)),
-        )
-        rebuild_backlinks(db, node_id)
-    elif op == "editText":
-        node_id = command.get("nodeId")
-        old_document = load_node_document(db, node_id, "text_json")
-        try:
+            old_document = parse_rich_text(before_node["text"])
             new_document = parse_rich_text(command.get("text"), label="text")
             if raw_before_cursor is not None:
                 validate_cursor(before_cursor, old_document["text"], "beforeCursor")
             if raw_cursor is not None:
                 validate_cursor(after_cursor, new_document["text"], "cursor")
-        except DocumentError as error:
+        except (DocumentError, TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
         if raw_before_cursor is None:
             old_length = utf16_length(old_document["text"])
             before_cursor = {"placementId": placement_id, "start": old_length, "end": old_length}
+            if "target" in after_cursor:
+                before_cursor["target"] = after_cursor["target"]
+        before_links = load_source_backlinks(db, node_id)
         store_text_document(db, node_id, new_document)
         rebuild_backlinks(db, node_id)
+        after_node = load_node_dto(db, node_id)
+        after_links = load_source_backlinks(db, node_id)
+        forward_delta = build_single_node_delta(
+            after_node, backlinks_source_id=node_id, backlinks_insert=after_links
+        )
+        inverse_delta = build_single_node_delta(
+            before_node, backlinks_source_id=node_id, backlinks_insert=before_links
+        )
     elif op == "editNote":
-        node_id = command.get("nodeId")
-        old_note = load_node_document(db, node_id, "note_json")
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
         try:
+            old_note = parse_rich_text(before_node["note"])
             new_note = parse_rich_text(command.get("note"), label="note")
             if raw_before_cursor is not None:
                 validate_cursor(before_cursor, old_note["text"], "beforeCursor")
             if raw_cursor is not None:
                 validate_cursor(after_cursor, new_note["text"], "cursor")
-        except DocumentError as error:
+        except (DocumentError, TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
+        has_explicit_target = (
+            (raw_cursor is not None and "target" in raw_cursor)
+            or (raw_before_cursor is not None and "target" in raw_before_cursor)
+        )
+        if raw_cursor is None:
+            after_cursor["target"] = "note"
+        elif (has_explicit_target or return_delta) and "target" not in after_cursor:
+            after_cursor["target"] = "note"
         if raw_before_cursor is None:
             old_length = utf16_length(old_note["text"])
             before_cursor = {"placementId": placement_id, "start": old_length, "end": old_length}
+            if raw_cursor is None or has_explicit_target or return_delta:
+                before_cursor["target"] = after_cursor.get("target", "note")
+        elif (has_explicit_target or return_delta) and "target" not in before_cursor:
+            before_cursor["target"] = "note"
         payload = serialize_rich_text(new_note)
         db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
+        after_node = load_node_dto(db, node_id)
+        forward_delta = build_single_node_delta(after_node)
+        inverse_delta = build_single_node_delta(before_node)
     elif op == "toggleCompleted":
-        row = db.execute("SELECT completed_at FROM nodes WHERE id = ?", (command["nodeId"],)).fetchone()
-        if not row:
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
             raise HTTPException(400, "Unknown node")
-        db.execute("UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?", (None if row["completed_at"] else now(), now(), command["nodeId"]))
+        db.execute(
+            "UPDATE nodes SET completed_at = ?, updated_at = ? WHERE id = ?",
+            (None if before_node["completedAt"] else now(), now(), node_id),
+        )
+        after_node = load_node_dto(db, node_id)
+        forward_delta = build_single_node_delta(after_node)
+        inverse_delta = build_single_node_delta(before_node)
     elif op == "setLayoutMode":
-        if command["layoutMode"] not in {"list", "board", "code"}:
+        layout_mode = command.get("layoutMode")
+        if layout_mode not in {"list", "board", "code"}:
             raise HTTPException(400, "Invalid layout mode")
-        db.execute("UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?", (command["layoutMode"], now(), command["nodeId"]))
-    elif op == "createMirror":
-        placement_id = create_mirror(
-            db,
-            command["nodeId"],
-            command["parentPlacementId"],
-            command["rank"],
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        db.execute(
+            "UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?",
+            (layout_mode, now(), node_id),
         )
-    elif op == "detachMirror":
-        changed_nodes: set[str] = set()
-        placement_id = detach_placement(
-            db, command["placementId"], changed_nodes=changed_nodes
-        )
-        for node_id in changed_nodes:
-            rebuild_backlinks(db, node_id)
-    elif op == "rebuildBacklinks":
-        rebuild_backlinks(db, command["nodeId"])
+        after_node = load_node_dto(db, node_id)
+        forward_delta = build_single_node_delta(after_node)
+        inverse_delta = build_single_node_delta(before_node)
     elif op == "setCollapsed":
-        set_collapsed(db, placement_id, command.get("value", False))
-    elif op == "movePlacement":
-        placement_id = move_placement(
-            db,
-            placement_id,
-            command["parentPlacementId"],
-            command["rank"],
+        pid = _require_str(command, "placementId")
+        before_placement = load_placement_dto(db, pid)
+        set_collapsed(db, pid, command.get("value", False))
+        after_placement = load_placement_dto(db, pid)
+        forward_delta = build_single_placement_delta(after_placement)
+        inverse_delta = build_single_placement_delta(before_placement)
+    elif op == "rebuildBacklinks":
+        node_id = _require_str(command, "nodeId")
+        before_node = load_node_dto(db, node_id)
+        if before_node is None:
+            raise HTTPException(400, "Unknown node")
+        before_links = load_source_backlinks(db, node_id)
+        rebuild_backlinks(db, node_id)
+        after_links = load_source_backlinks(db, node_id)
+        forward_delta = build_single_node_delta(
+            None, backlinks_source_id=node_id, backlinks_insert=after_links
         )
-    elif op == "deletePlacement":
-        delete_placement(db, placement_id, command.get("mode", "location"))
-        placement_id = None
+        inverse_delta = build_single_node_delta(
+            None, backlinks_source_id=node_id, backlinks_insert=before_links
+        )
+    elif op in {
+        "splitPlacement",
+        "createPlacement",
+        "createMirror",
+        "detachMirror",
+        "movePlacement",
+        "deletePlacement",
+        "mergePlacement",
+        "batch",
+    }:
+        with capture_delta(db) as recorder:
+            if op == "splitPlacement":
+                src_pid = _require_str(command, "placementId")
+                parent_pid = _require_str(command, "parentPlacementId")
+                rank = _require_str(command, "rank")
+                row = db.execute(
+                    "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "
+                    "FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
+                    (src_pid,),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(400, "Unknown placement")
+                try:
+                    document = parse_rich_text(json.loads(row["text_json"]))
+                    if raw_before_cursor is not None:
+                        validate_cursor(before_cursor, document["text"], "beforeCursor")
+                    if raw_cursor is not None:
+                        validate_cursor(after_cursor, document["text"], "cursor")
+                    offset = command.get("offset")
+                    left_document, right_document = split_rich_text(document, offset)
+                except (DocumentError, TypeError, ValueError) as error:
+                    raise HTTPException(400, str(error)) from error
+                new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": src_pid, "start": offset, "end": offset}
+                store_text_document(db, row["node_id"], left_document)
+                child_id = ensure_node(db, new_node_id, text=right_document["text"])
+                store_text_document(db, child_id, right_document)
+                rebuild_backlinks(db, row["node_id"])
+                rebuild_backlinks(db, child_id)
+                placement_id = create_node_occurrence(
+                    db,
+                    child_id,
+                    parent_pid,
+                    rank,
+                    placement_id=command.get("newPlacementId"),
+                )
+            elif op == "createPlacement":
+                parent_pid = _require_str(command, "parentPlacementId")
+                rank = _require_str(command, "rank")
+                raw_text = command.get("text", "")
+                try:
+                    document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
+                except DocumentError as error:
+                    raise HTTPException(400, str(error)) from error
+                new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
+                node_id = ensure_node(db, new_node_id, text=document["text"])
+                store_text_document(db, node_id, document)
+                placement_id = create_node_occurrence(
+                    db,
+                    node_id,
+                    parent_pid,
+                    rank,
+                    placement_id=command.get("newPlacementId"),
+                    collapsed=bool(command.get("collapsed", False)),
+                )
+                rebuild_backlinks(db, node_id)
+            elif op == "createMirror":
+                node_id = _require_str(command, "nodeId")
+                parent_pid = _require_str(command, "parentPlacementId")
+                rank = _require_str(command, "rank")
+                placement_id = create_mirror(db, node_id, parent_pid, rank)
+            elif op == "detachMirror":
+                pid = _require_str(command, "placementId")
+                changed_nodes: set[str] = set()
+                placement_id = detach_placement(
+                    db, pid, changed_nodes=changed_nodes, uploads_dir=UPLOADS_DIR
+                )
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
+            elif op == "movePlacement":
+                pid = _require_str(command, "placementId")
+                parent_pid = _require_str(command, "parentPlacementId")
+                rank = _require_str(command, "rank")
+                placement_id = move_placement(db, pid, parent_pid, rank)
+            elif op == "deletePlacement":
+                pid = _require_str(command, "placementId")
+                delete_placement(db, pid, command.get("mode", "location"))
+                placement_id = None
+            elif op == "mergePlacement":
+                src_pid = _require_str(command, "placementId")
+                target_pid = _require_str(command, "targetPlacementId")
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": src_pid, "start": 0, "end": 0}
+                merge_join_offset = _apply_merge_placement(db, src_pid, target_pid)
+                merge_target_pid = target_pid
+                placement_id = target_pid
+            elif op == "batch":
+                sub_commands = command.get("commands")
+                if not isinstance(sub_commands, list):
+                    raise HTTPException(400, "batch commands must be a list")
+                if len(sub_commands) > MAX_BATCH_COMMANDS:
+                    raise HTTPException(400, f"batch exceeds maximum of {MAX_BATCH_COMMANDS} commands")
+                for item in sub_commands:
+                    if not isinstance(item, dict):
+                        raise HTTPException(400, "Each batch command must be an object")
+                    sub_cursor = _apply_sub_command_in_capture(db, item)
+                    if sub_cursor is not None:
+                        batch_last_cursor = sub_cursor
+        forward_delta = recorder.forward
+        inverse_delta = recorder.inverse
     else:
         raise HTTPException(400, "Unknown command")
+
     cursor = after_cursor
-    if op in {"createPlacement", "splitPlacement"}:
+    if op in {"createPlacement", "splitPlacement", "createMirror"}:
         cursor["placementId"] = placement_id
         cursor["start"] = 0
         cursor["end"] = 0
-    after_snapshot = snapshot(db)
+    elif op == "mergePlacement" and merge_target_pid is not None and merge_join_offset is not None:
+        cursor["placementId"] = merge_target_pid
+        cursor["start"] = merge_join_offset
+        cursor["end"] = merge_join_offset
+    elif op == "batch" and raw_cursor is None and batch_last_cursor is not None:
+        cursor = batch_last_cursor
+
     applied = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()["applied_sequence"]
     db.execute("DELETE FROM operation_typing WHERE sequence > ?", (applied,))
     db.execute("DELETE FROM operations WHERE sequence > ?", (applied,))
     field = "text" if op == "editText" else "note"
     occurrence = _command_occurrence(command)
     current_time = now()
+    forward_json = json.dumps(forward_delta)
     coalesced = False
     if typing_group is not None and op in {"editText", "editNote"} and applied > 0:
         previous = db.execute(
-            "SELECT o.command_name, o.created_at, t.typing_group, t.field, t.node_id, t.placement_key "
+            "SELECT o.command_name, o.created_at, o.forward_ops_json, t.typing_group, t.field, t.node_id, t.placement_key "
             "FROM operations o JOIN operation_typing t ON t.sequence = o.sequence WHERE o.sequence = ?",
             (applied,),
         ).fetchone()
@@ -384,15 +976,20 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
             and previous["node_id"] == command.get("nodeId")
             and previous["placement_key"] == occurrence
             and _typing_window_open(previous["created_at"], current_time)
+            and is_delta_payload(json.loads(previous["forward_ops_json"]))
         ):
             db.execute(
                 "UPDATE operations SET forward_ops_json = ?, after_cursor_json = ?, created_at = ? WHERE sequence = ?",
-                (history_payload(db, after_snapshot), json.dumps(cursor), current_time, applied),
+                (forward_json, json.dumps(cursor), current_time, applied),
             )
             sequence = applied
             coalesced = True
     if not coalesced:
-        db.execute("INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), op, history_payload(db, after_snapshot), before_payload, json.dumps(before_cursor), json.dumps(cursor), current_time))
+        db.execute(
+            "INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, before_cursor_json, after_cursor_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (new_id(), op, forward_json, json.dumps(inverse_delta), json.dumps(before_cursor), json.dumps(cursor), current_time),
+        )
         sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
         if typing_group is not None and op in {"editText", "editNote"}:
             db.execute(
@@ -400,7 +997,99 @@ def execute_command(db: sqlite3.Connection, command: dict[str, Any]) -> dict[str
                 (sequence, typing_group, field, command.get("nodeId"), occurrence),
             )
     db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
-    return {"snapshot": after_snapshot, "cursor": cursor}
+    pruned = _prune_history(db)
+    if pruned and orphan_uploads is not None:
+        orphan_uploads.extend(pruned)
+
+    if return_delta:
+        result: dict[str, Any] = {"delta": client_delta(forward_delta), "cursor": cursor}
+    else:
+        result = {"snapshot": snapshot(db), "cursor": cursor}
+    if delta_changed_meta(forward_delta):
+        result["refreshMeta"] = True
+    return result
+
+
+BOOTSTRAP_DIR = ROOT / "bootstrap"
+BOOTSTRAP_OPML = BOOTSTRAP_DIR / "workspace.opml"
+BOOTSTRAP_META = BOOTSTRAP_DIR / "meta.json"
+
+
+def _should_auto_bootstrap() -> bool:
+    return (
+        not TESTING
+        and os.environ.get("LOOMTREE_SKIP_BOOTSTRAP") != "1"
+        and (DATABASE.resolve() == PERSONAL_DATABASE.resolve() or os.environ.get("LOOMTREE_BOOTSTRAP") == "1")
+    )
+
+
+def seed_bootstrap_if_empty() -> bool:
+    if not BOOTSTRAP_OPML.exists():
+        return False
+    from backend import interchange
+
+    opml_text = BOOTSTRAP_OPML.read_text(encoding="utf-8")
+    meta: dict[str, Any] | None = None
+    if BOOTSTRAP_META.exists():
+        meta = json.loads(BOOTSTRAP_META.read_text(encoding="utf-8"))
+    plan = interchange.parse_opml(opml_text, ROOT_ID)
+
+    with transaction() as db:
+        count = db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        if count > 0:
+            return False
+        timestamp = now()
+        interchange.insert_clean_plan_in_db(
+            db,
+            plan,
+            rebuild_backlinks=rebuild_backlinks,
+            root_id=ROOT_ID,
+            timestamp=timestamp,
+        )
+        if meta:
+            for item in meta.get("starredItems", []):
+                db.execute(
+                    "INSERT OR IGNORE INTO starred_items(id, kind, placement_id, query, label, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        item["id"],
+                        item["kind"],
+                        item.get("placementId"),
+                        item.get("query", ""),
+                        item.get("label", ""),
+                        item.get("createdAt") or timestamp,
+                    ),
+                )
+            for tag, color in (meta.get("tagColors") or {}).items():
+                db.execute(
+                    "INSERT OR IGNORE INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?)",
+                    (tag, color, timestamp),
+                )
+        db.execute("DELETE FROM operation_typing")
+        db.execute("DELETE FROM operations")
+        db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
+    logger.info("Seeded bootstrap workspace into %s", DATABASE)
+    return True
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    _ensure_initialized()
+    if _should_auto_bootstrap():
+        seed_bootstrap_if_empty()
+    try:
+        yield
+    finally:
+        if DATABASE.exists():
+            try:
+                conn = sqlite3.connect(DATABASE, timeout=10.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout = 10000")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                logger.warning("WAL checkpoint on shutdown skipped: %s", exc)
 
 
 class SeedNode(BaseModel):
@@ -414,12 +1103,79 @@ class SeedRequest(BaseModel):
     nodes: list[SeedNode]
 
 
-app = FastAPI(title="LoomTree", docs_url=None if TESTING else "/docs")
+app = FastAPI(
+    title="OneList",
+    version=APP_VERSION,
+    lifespan=lifespan,
+    docs_url=None if (TESTING or PRODUCTION) else "/docs",
+    redoc_url=None if (TESTING or PRODUCTION) else "/redoc",
+    openapi_url=None if (TESTING or PRODUCTION) else "/openapi.json",
+)
+
+
+@app.middleware("http")
+async def spa_static_fallback(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    if response.status_code != 404 or request.method not in {"GET", "HEAD"}:
+        return response
+    path = request.url.path
+    if (
+        path == "/api"
+        or path.startswith("/api/")
+        or path in {"/docs", "/redoc", "/openapi.json"}
+        or path.startswith("/docs/")
+        or path.startswith("/redoc/")
+    ):
+        return response
+    dist_root = DIST_DIR.resolve()
+    index_file = dist_root / "index.html"
+    if not index_file.is_file():
+        return response
+    rel = path.lstrip("/")
+    if rel:
+        candidate = (dist_root / rel).resolve()
+        if candidate.is_relative_to(dist_root) and candidate.is_file():
+            return FileResponse(candidate)
+    return FileResponse(index_file)
+
+
+@app.middleware("http")
+async def csrf_origin_guard(request: Request, call_next: Any) -> Any:
+    if request.method in MUTATING_METHODS and request.url.path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if origin is not None and origin.strip() != "":
+            parsed = urlsplit(origin.strip())
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in {"http", "https"} or host not in LOCALHOST_HOSTS:
+                logger.warning(
+                    "Blocked cross-origin %s %s from origin=%s",
+                    request.method,
+                    request.url.path,
+                    origin,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin request forbidden"},
+                )
+    return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    with read_connection() as db:
+        db.execute("SELECT 1").fetchone()
+    return {"ok": True, "version": APP_VERSION}
 
 
 @app.get("/api/workspace")
 def get_workspace() -> dict[str, Any]:
-    with transaction() as db:
+    with read_connection() as db:
         return snapshot(db)
 
 
@@ -428,49 +1184,84 @@ def search(
     q: str = "",
     showCompleted: bool | None = None,
     show_completed: bool | None = None,
+    rootPlacementId: str | None = None,
+    today: str | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     visible_completed = True
     if showCompleted is not None:
         visible_completed = showCompleted
     elif show_completed is not None:
         visible_completed = show_completed
-    with transaction() as db:
-        return search_workspace(db, q, show_completed=visible_completed)
+    parsed_today = None
+    if today is not None and today.strip():
+        parsed_today = parse_iso_date(today.strip())
+        if parsed_today is None:
+            raise HTTPException(400, "Invalid today date; expected YYYY-MM-DD")
+    if limit is not None and limit < 0:
+        raise HTTPException(400, "Invalid limit")
+    with read_connection() as db:
+        return search_workspace(
+            db,
+            q,
+            show_completed=visible_completed,
+            today=parsed_today,
+            root_placement_id=rootPlacementId,
+            limit=limit,
+        )
 
 
 @app.post("/api/import/plain")
 def import_plain(body: dict[str, Any]) -> dict[str, Any]:
     from backend import interchange
 
-    return interchange.import_plain(
+    orphans: list[str] = []
+
+    def _on_written(db: sqlite3.Connection) -> None:
+        orphans.extend(_prune_history(db))
+
+    result = interchange.import_plain(
         body,
         transaction=transaction,
         snapshot=snapshot,
         history_payload=history_payload,
         rebuild_backlinks=rebuild_backlinks,
         root_id=ROOT_ID,
+        on_history_written=_on_written,
     )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return result
 
 
 @app.post("/api/import/opml")
 def import_opml(body: dict[str, Any]) -> dict[str, Any]:
     from backend import interchange
 
-    return interchange.import_opml(
+    orphans: list[str] = []
+
+    def _on_written(db: sqlite3.Connection) -> None:
+        orphans.extend(_prune_history(db))
+
+    result = interchange.import_opml(
         body,
         transaction=transaction,
         snapshot=snapshot,
         history_payload=history_payload,
         rebuild_backlinks=rebuild_backlinks,
         root_id=ROOT_ID,
+        on_history_written=_on_written,
     )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return result
 
 
 @app.get("/api/export/plain", response_class=PlainTextResponse)
 def export_plain() -> str:
     from backend import interchange
 
-    with transaction() as db:
+    with read_connection() as db:
         data = snapshot(db)
     return interchange.export_plain(data)
 
@@ -479,7 +1270,7 @@ def export_plain() -> str:
 def export_opml() -> str:
     from backend import interchange
 
-    with transaction() as db:
+    with read_connection() as db:
         data = snapshot(db)
         links = [
             dict(row)
@@ -492,20 +1283,36 @@ def export_opml() -> str:
 
 
 @app.post("/api/commands")
-def commands(command: dict[str, Any]) -> dict[str, Any]:
+def commands(command: dict[str, Any], request: Request) -> dict[str, Any]:
+    orphans: list[str] = []
     with transaction() as db:
-        return execute_command(db, command)
+        result = execute_command(
+            db,
+            command,
+            return_delta=_wants_delta(request),
+            orphan_uploads=orphans,
+        )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return result
 
 
 @app.get("/api/nodes/{node_id}/backlinks")
 def backlinks(node_id: str) -> list[dict[str, Any]]:
-    with transaction() as db:
-        return [dict(row) for row in db.execute("SELECT source_node_id, target_node_id, start_offset, end_offset, display_text FROM backlinks WHERE target_node_id = ? ORDER BY source_node_id, start_offset", (node_id,)).fetchall()]
+    with read_connection() as db:
+        return [
+            dict(row)
+            for row in db.execute(
+                "SELECT source_node_id, target_node_id, start_offset, end_offset, display_text "
+                "FROM backlinks WHERE target_node_id = ? ORDER BY source_node_id, start_offset",
+                (node_id,),
+            ).fetchall()
+        ]
 
 
 @app.get("/api/backlinks")
 def all_backlinks() -> list[dict[str, Any]]:
-    with transaction() as db:
+    with read_connection() as db:
         return [
             dict(row)
             for row in db.execute(
@@ -517,7 +1324,7 @@ def all_backlinks() -> list[dict[str, Any]]:
 
 @app.get("/api/attachments")
 def list_attachments() -> list[dict[str, Any]]:
-    with transaction() as db:
+    with read_connection() as db:
         rows = db.execute("SELECT * FROM attachments ORDER BY created_at, id").fetchall()
         return [_attachment_dto(row) for row in rows]
 
@@ -526,9 +1333,19 @@ def list_attachments() -> list[dict[str, Any]]:
 async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
     content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if content_type == "application/json":
-        payload = await request.json()
+        body_bytes = await _read_bounded_body(
+            request,
+            MAX_JSON_ATTACHMENT_BODY_BYTES,
+            "Attachment exceeds 25 MB limit",
+        )
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as error:
+            raise HTTPException(400, "Invalid JSON payload") from error
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Invalid JSON payload")
         filename = _safe_filename(str(payload.get("filename") or "attachment.bin"))
-        mime_type = str(payload.get("mimeType") or "").strip().lower()
+        mime_type = _validate_mime_type(str(payload.get("mimeType") or ""))
         data_b64 = payload.get("dataBase64")
         if not isinstance(data_b64, str):
             raise HTTPException(400, "Missing attachment data")
@@ -538,8 +1355,12 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
             raise HTTPException(400, "Invalid base64 attachment") from error
     else:
         filename = _safe_filename(request.headers.get("x-filename") or "attachment.bin")
-        mime_type = content_type
-        raw_bytes = await request.body()
+        mime_type = _validate_mime_type(content_type)
+        raw_bytes = await _read_bounded_body(
+            request,
+            MAX_ATTACHMENT_BYTES,
+            "Attachment exceeds 25 MB limit",
+        )
 
     if not raw_bytes:
         raise HTTPException(400, "Empty attachment")
@@ -548,46 +1369,87 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
 
     if not mime_type or mime_type == "application/octet-stream":
         guessed, _ = mimetypes.guess_type(filename)
-        mime_type = (guessed or "application/octet-stream").lower()
+        candidate = (guessed or "application/octet-stream").strip().lower()
+        mime_type = candidate if MIME_TYPE_RE.match(candidate) else "application/octet-stream"
+
+    # Fail fast before disk I/O if the target node does not exist.
+    with read_connection() as db:
+        if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone():
+            raise HTTPException(404, "Unknown node")
 
     attachment_id = new_id()
     storage_name = f"{attachment_id}_{filename}"
+    target_path = _resolve_upload_path(storage_name)
+    if target_path is None:
+        raise HTTPException(400, "Invalid attachment filename")
     timestamp = now()
     default_width = 480 if mime_type.startswith("image/") else None
 
-    with transaction() as db:
-        exists = db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
-        if not exists:
-            raise HTTPException(404, "Unknown node")
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        target_path = UPLOADS_DIR / storage_name
-        target_path.write_bytes(raw_bytes)
-        db.execute(
-            "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (attachment_id, node_id, filename, mime_type, len(raw_bytes), storage_name, default_width, timestamp),
-        )
-        row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
-        return _attachment_dto(row)
+    # Write payload to a temporary file outside the SQLite write transaction.
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload_", dir=UPLOADS_DIR)
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_bytes)
+
+        with transaction() as db:
+            exists = db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            if not exists:
+                raise HTTPException(404, "Unknown node")
+            db.execute(
+                "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (attachment_id, node_id, filename, mime_type, len(raw_bytes), storage_name, default_width, timestamp),
+            )
+            row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+            dto = _attachment_dto(row)
+
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+        return dto
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 @app.get("/api/attachments/{attachment_id}/content")
 def get_attachment_content(attachment_id: str, download: int = 0) -> FileResponse:
-    with transaction() as db:
+    with read_connection() as db:
         row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Attachment not found")
-    file_path = UPLOADS_DIR / row["storage_name"]
-    if not file_path.is_file():
+    file_path = _resolve_upload_path(row["storage_name"])
+    if file_path is None or not file_path.is_file():
         raise HTTPException(404, "Attachment file missing")
-    mime_type = row["mime_type"] or "application/octet-stream"
-    inline = not download and mime_type in SAFE_INLINE_IMAGE_TYPES
-    disposition = "inline" if inline else "attachment"
+    try:
+        with file_path.open("rb") as handle:
+            header = handle.read(32)
+    except OSError as error:
+        raise HTTPException(404, "Attachment file missing") from error
+    stored_mime = (row["mime_type"] or "application/octet-stream").strip().lower()
+    sniffed = _sniff_safe_image_mime(header)
+    can_inline = (
+        not download
+        and bool(MIME_TYPE_RE.match(stored_mime))
+        and stored_mime in SAFE_INLINE_IMAGE_TYPES
+        and sniffed == stored_mime
+    )
+    if can_inline:
+        disposition = "inline"
+        response_media_type = stored_mime
+    else:
+        disposition = "attachment"
+        response_media_type = "application/octet-stream"
     return FileResponse(
         path=file_path,
-        media_type=mime_type,
+        media_type=response_media_type,
         headers={
-            "Content-Disposition": f'{disposition}; filename="{row["filename"]}"',
+            "Content-Disposition": _content_disposition(disposition, row["filename"]),
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -612,15 +1474,21 @@ def update_attachment(attachment_id: str, body: dict[str, Any]) -> dict[str, Any
 @app.delete("/api/attachments/{attachment_id}")
 def delete_attachment(attachment_id: str) -> dict[str, bool]:
     storage_name: str | None = None
+    should_unlink = False
     with transaction() as db:
         row = db.execute("SELECT storage_name FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Attachment not found")
         storage_name = row["storage_name"]
         db.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
-    if storage_name:
-        file_path = UPLOADS_DIR / storage_name
-        if file_path.is_file():
+        still_used = db.execute(
+            "SELECT 1 FROM attachments WHERE storage_name = ? LIMIT 1",
+            (storage_name,),
+        ).fetchone()
+        should_unlink = not still_used
+    if storage_name and should_unlink:
+        file_path = _resolve_upload_path(storage_name)
+        if file_path and file_path.is_file():
             try:
                 file_path.unlink()
             except OSError:
@@ -630,7 +1498,7 @@ def delete_attachment(attachment_id: str) -> dict[str, bool]:
 
 @app.get("/api/starred")
 def list_starred() -> list[dict[str, Any]]:
-    with transaction() as db:
+    with read_connection() as db:
         rows = db.execute("SELECT * FROM starred_items ORDER BY created_at, id").fetchall()
         return [_starred_dto(row) for row in rows]
 
@@ -693,12 +1561,12 @@ def delete_starred(star_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
-VALID_TAG_COLORS = {"red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "gray"}
+VALID_TAG_COLORS = {"red", "orange", "yellow", "green", "teal", "sky", "blue", "purple", "pink", "gray"}
 
 
 @app.get("/api/tag-colors")
 def list_tag_colors() -> dict[str, str]:
-    with transaction() as db:
+    with read_connection() as db:
         rows = db.execute("SELECT tag, color FROM tag_colors ORDER BY tag").fetchall()
         return {row["tag"]: row["color"] for row in rows}
 
@@ -726,21 +1594,29 @@ def upsert_tag_color(body: dict[str, Any]) -> dict[str, str]:
 
 
 @app.post("/api/history/undo")
-def undo() -> dict[str, Any]:
+def undo(request: Request) -> dict[str, Any]:
+    wants_delta = _wants_delta(request)
     with transaction() as db:
         state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
-        return history_result(db, state["applied_sequence"], False)
+        return history_result(db, state["applied_sequence"], False, return_delta=wants_delta)
 
 
 @app.post("/api/history/redo")
-def redo() -> dict[str, Any]:
+def redo(request: Request) -> dict[str, Any]:
+    wants_delta = _wants_delta(request)
     with transaction() as db:
         state = db.execute("SELECT applied_sequence FROM history_state WHERE singleton = 1").fetchone()
-        next_row = db.execute("SELECT sequence FROM operations WHERE sequence > ? ORDER BY sequence LIMIT 1", (state["applied_sequence"],)).fetchone()
+        next_row = db.execute(
+            "SELECT sequence FROM operations WHERE sequence > ? ORDER BY sequence LIMIT 1",
+            (state["applied_sequence"],),
+        ).fetchone()
         if next_row:
-            return history_result(db, next_row["sequence"], True)
+            return history_result(db, next_row["sequence"], True, return_delta=wants_delta)
         db.execute("DELETE FROM operation_typing WHERE sequence = ?", (state["applied_sequence"],))
-        return {"snapshot": snapshot(db), "cursor": {"placementId": None, "start": 0, "end": 0}}
+        cursor = {"placementId": None, "start": 0, "end": 0}
+        if wants_delta:
+            return {"delta": client_delta(empty_delta()), "cursor": cursor}
+        return {"snapshot": snapshot(db), "cursor": cursor}
 
 
 if TESTING:
@@ -778,58 +1654,9 @@ if TESTING:
             return result
 
 
-BOOTSTRAP_DIR = ROOT / "bootstrap"
-BOOTSTRAP_OPML = BOOTSTRAP_DIR / "workspace.opml"
-BOOTSTRAP_META = BOOTSTRAP_DIR / "meta.json"
+def main() -> None:
+    import uvicorn
 
-
-def seed_bootstrap_if_empty() -> bool:
-    if not BOOTSTRAP_OPML.exists():
-        return False
-    with transaction() as db:
-        count = db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-        if count > 0:
-            return False
-    from backend import interchange
-
-    interchange.import_opml(
-        {"opml": BOOTSTRAP_OPML.read_text(encoding="utf-8")},
-        transaction=transaction,
-        snapshot=snapshot,
-        history_payload=history_payload,
-        rebuild_backlinks=rebuild_backlinks,
-        root_id=ROOT_ID,
-    )
-    with transaction() as db:
-        if BOOTSTRAP_META.exists():
-            meta = json.loads(BOOTSTRAP_META.read_text(encoding="utf-8"))
-            for item in meta.get("starredItems", []):
-                db.execute(
-                    "INSERT OR IGNORE INTO starred_items(id, kind, placement_id, query, label, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        item["id"],
-                        item["kind"],
-                        item.get("placementId"),
-                        item.get("query", ""),
-                        item.get("label", ""),
-                        item.get("createdAt") or now(),
-                    ),
-                )
-            for tag, color in (meta.get("tagColors") or {}).items():
-                db.execute(
-                    "INSERT OR IGNORE INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?)",
-                    (tag, color, now()),
-                )
-        db.execute("DELETE FROM operation_typing")
-        db.execute("DELETE FROM operations")
-        db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")
-    return True
-
-
-if (
-    not TESTING
-    and os.environ.get("LOOMTREE_SKIP_BOOTSTRAP") != "1"
-    and (DATABASE.resolve() == PERSONAL_DATABASE.resolve() or os.environ.get("LOOMTREE_BOOTSTRAP") == "1")
-):
-    seed_bootstrap_if_empty()
+    host = os.environ.get("ONELIST_HOST", "127.0.0.1")
+    port = int(os.environ.get("ONELIST_PORT", "8000"))
+    uvicorn.run("backend.app:app", host=host, port=port)

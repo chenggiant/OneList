@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { extractTokens, type Query } from '../search'
 
 type Props = {
@@ -9,6 +9,7 @@ type Props = {
   onChange: (value: string, after: { start: number; end: number }) => void
   onExit: (reason: 'escape' | 'shiftEnter') => void
   onNavigate?: (direction: 'up' | 'down' | 'left' | 'right', column: number) => void
+  onBlur?: () => void
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
 }
@@ -16,6 +17,46 @@ type Props = {
 function resize(textarea: HTMLTextAreaElement) {
   textarea.style.height = 'auto'
   textarea.style.height = `${textarea.scrollHeight}px`
+}
+
+function isTextareaCaretOnVisualEdge(textarea: HTMLTextAreaElement, offset: number, edge: 'first' | 'last'): boolean {
+  const value = textarea.value
+  if (edge === 'first' && value.slice(0, offset).includes('\n')) return false
+  if (edge === 'last' && value.slice(offset).includes('\n')) return false
+  const style = getComputedStyle(textarea)
+  const fontSize = parseFloat(style.fontSize) || 13
+  const lineHeight = parseFloat(style.lineHeight) || fontSize * 1.45
+  const padTop = parseFloat(style.paddingTop) || 0
+  const padBottom = parseFloat(style.paddingBottom) || 0
+  if (textarea.scrollHeight - padTop - padBottom <= lineHeight * 1.55) return true
+  const mirror = document.createElement('div')
+  mirror.style.position = 'fixed'
+  mirror.style.visibility = 'hidden'
+  mirror.style.pointerEvents = 'none'
+  mirror.style.left = '-9999px'
+  mirror.style.top = '0'
+  mirror.style.width = `${textarea.clientWidth}px`
+  mirror.style.boxSizing = style.boxSizing
+  mirror.style.padding = style.padding
+  mirror.style.border = style.border
+  mirror.style.font = style.font
+  mirror.style.letterSpacing = style.letterSpacing
+  mirror.style.lineHeight = style.lineHeight
+  mirror.style.whiteSpace = 'pre-wrap'
+  mirror.style.wordBreak = style.wordBreak
+  mirror.style.overflowWrap = style.overflowWrap
+  const before = document.createTextNode(value.slice(0, offset))
+  const marker = document.createElement('span')
+  marker.textContent = '\u200b'
+  const after = document.createTextNode(value.slice(offset))
+  mirror.append(before, marker, after)
+  document.body.appendChild(mirror)
+  const markerTop = marker.offsetTop
+  const markerBottom = marker.offsetTop + (marker.offsetHeight || lineHeight)
+  const totalHeight = mirror.scrollHeight
+  mirror.remove()
+  if (edge === 'first') return markerTop <= padTop + lineHeight * 0.65
+  return markerBottom >= totalHeight - padBottom - lineHeight * 0.65
 }
 
 function escapeRegExp(value: string): string {
@@ -32,7 +73,7 @@ function renderNotePreview(
   if (!text) return null
   const extracted = text.includes('#') || text.includes('@') ? extractTokens(text) : null
   const tokens = extracted?.tokens ?? []
-  const textTerms = searchQuery?.text ?? []
+  const textTerms = searchQuery ? [...searchQuery.text, ...(searchQuery.noteText ?? [])] : []
   if (!tokens.length && !textTerms.length) return null
 
   const spans: Array<{
@@ -115,9 +156,10 @@ function renderNotePreview(
   return nodes
 }
 
-export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange, onExit, onNavigate, onToggleTag, onOpenTagColor }: Props) {
+export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange, onExit, onNavigate, onBlur, onToggleTag, onOpenTagColor }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
+  const preCompositionTextRef = useRef(text)
   const preview = useMemo(
     () => renderNotePreview(text, searchQuery, onToggleTag, tagColors, onOpenTagColor),
     [text, searchQuery, onToggleTag, tagColors, onOpenTagColor],
@@ -130,6 +172,14 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
     resize(element)
   }, [text])
 
+  useEffect(() => {
+    const element = ref.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => resize(element))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
   return (
     <div className={'note-wrap' + (preview ? ' has-note-preview' : '')}>
       <textarea
@@ -140,12 +190,18 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
         aria-label="Edit note"
         rows={1}
         spellCheck={false}
-        onCompositionStart={() => { composing.current = true }}
+        onBlur={() => onBlur?.()}
+        onCompositionStart={event => {
+          composing.current = true
+          preCompositionTextRef.current = event.currentTarget.value
+        }}
         onCompositionEnd={event => {
           composing.current = false
-          resize(event.currentTarget)
           const element = event.currentTarget
-          onChange(element.value, { start: element.selectionStart, end: element.selectionEnd })
+          resize(element)
+          if (element.value !== preCompositionTextRef.current || element.value !== text) {
+            onChange(element.value, { start: element.selectionStart, end: element.selectionEnd })
+          }
         }}
         onInput={event => {
           if (composing.current) return
@@ -174,7 +230,7 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
           if (start !== end) return
           const value = element.value
           if (event.key === 'ArrowUp') {
-            if (!value.slice(0, start).includes('\n')) {
+            if (isTextareaCaretOnVisualEdge(element, start, 'first')) {
               event.preventDefault()
               event.stopPropagation()
               onNavigate('up', start)
@@ -182,7 +238,7 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
             return
           }
           if (event.key === 'ArrowDown') {
-            if (!value.slice(end).includes('\n')) {
+            if (isTextareaCaretOnVisualEdge(element, end, 'last')) {
               event.preventDefault()
               event.stopPropagation()
               const lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1

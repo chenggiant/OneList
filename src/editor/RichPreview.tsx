@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from 'react'
+import type { KeyboardEvent, MouseEvent, ReactNode } from 'react'
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
 import { dateMarkMatchesQuery, type Query } from '../search'
 import { referenceTitle, safeHref } from './richText'
@@ -184,6 +184,7 @@ function tagElement(
         className: 'tag-color-trigger',
         'data-testid': 'tag-color-trigger',
         role: 'button',
+        tabIndex: 0,
         'aria-label': `Colorize ${raw}`,
         title: `Colorize ${raw}`,
         onMouseDown: (event: MouseEvent<HTMLSpanElement>) => {
@@ -191,6 +192,13 @@ function tagElement(
           event.stopPropagation()
         },
         onClick: (event: MouseEvent<HTMLSpanElement>) => {
+          event.preventDefault()
+          event.stopPropagation()
+          const rect = event.currentTarget.getBoundingClientRect()
+          onOpenTagColor(raw, { left: rect.left, bottom: rect.bottom })
+        },
+        onKeyDown: (event: KeyboardEvent<HTMLSpanElement>) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return
           event.preventDefault()
           event.stopPropagation()
           const rect = event.currentTarget.getBoundingClientRect()
@@ -251,6 +259,34 @@ function dateElement(
   return { tag: 'time', props, children: [raw] }
 }
 
+function wrapCoveringFormats(
+  content: VChild,
+  marks: readonly Mark[],
+  tokenStart: number,
+  tokenEnd: number,
+): VChild {
+  const covering = marks
+    .filter(
+      mark =>
+        (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code')
+        && mark.start <= tokenStart
+        && mark.end >= tokenEnd,
+    )
+    .sort((a, b) => {
+      const bySpan = (a.end - a.start) - (b.end - b.start)
+      if (bySpan) return bySpan
+      return KIND_ORDER[b.kind] - KIND_ORDER[a.kind] || b.end - a.end || a.start - b.start
+    })
+  let result = content
+  for (const mark of covering) {
+    if (mark.kind === 'bold') result = wrap(result, 'b')
+    else if (mark.kind === 'italic') result = wrap(result, 'i')
+    else if (mark.kind === 'underline') result = wrap(result, 'u')
+    else if (mark.kind === 'code') result = wrap(result, 'code', { className: 'inline-code' })
+  }
+  return result
+}
+
 export function buildPreviewNodes(
   doc: RichText,
   nodes: ReadonlyMap<NodeId, Node>,
@@ -298,13 +334,12 @@ export function buildPreviewNodes(
 
     if (reference) {
       if (start !== reference.start) continue
-      let content: VChild = anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly)
-      for (const mark of active) {
-        if (mark.kind === 'bold') content = wrap(content, 'b')
-        else if (mark.kind === 'italic') content = wrap(content, 'i')
-        else if (mark.kind === 'underline') content = wrap(content, 'u')
-        else if (mark.kind === 'code') content = wrap(content, 'code', { className: 'inline-code' })
-      }
+      const content = wrapCoveringFormats(
+        anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly),
+        doc.marks,
+        reference.start,
+        reference.end,
+      )
       appendChild(children, content)
       continue
     }
@@ -313,7 +348,13 @@ export function buildPreviewNodes(
       if (start !== dateMark.start) continue
       const raw = doc.text.slice(dateMark.start, dateMark.end)
       const matched = dateMarkMatchesQuery(dateMark, searchQuery)
-      appendChild(children, dateElement(raw, dateMark, matched, onEditDate, onSearchDate, onRemoveDate, staticOnly))
+      const content = wrapCoveringFormats(
+        dateElement(raw, dateMark, matched, onEditDate, onSearchDate, onRemoveDate, staticOnly),
+        doc.marks,
+        dateMark.start,
+        dateMark.end,
+      )
+      appendChild(children, content)
       continue
     }
 
@@ -326,7 +367,13 @@ export function buildPreviewNodes(
         || (tagMark.kind === 'mention' && searchQuery?.mentions.includes(normalized))
         || textTerms.some(term => raw.toLowerCase().includes(term)),
       )
-      appendChild(children, tagElement(raw, tagMark.kind, matched, onToggleTag, tagColors, onOpenTagColor))
+      const content = wrapCoveringFormats(
+        tagElement(raw, tagMark.kind, matched, onToggleTag, tagColors, onOpenTagColor),
+        doc.marks,
+        tagMark.start,
+        tagMark.end,
+      )
+      appendChild(children, content)
       continue
     }
 

@@ -28,9 +28,10 @@ export type Placement = {
 }
 export type ChildEdge = { id: string; parentNodeId: NodeId; childNodeId: NodeId; rank: string }
 export type Workspace = { version: 2; rootPlacementId: PlacementId; nodes: Node[]; placements: Placement[]; edges: ChildEdge[] }
-export type Cursor = { placementId: PlacementId | null; start: number; end: number }
+export type Cursor = { placementId: PlacementId | null; start: number; end: number; target?: 'content' | 'note' }
 export type Command =
   | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId }
+  | { op: 'mergePlacement'; placementId: PlacementId; targetPlacementId: PlacementId; beforeCursor?: Cursor }
   | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
   | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: LayoutMode }
   | { op: 'createMirror'; nodeId: NodeId; parentPlacementId: PlacementId; rank: string }
@@ -42,6 +43,7 @@ export type Command =
   | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
   | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
   | { op: 'deletePlacement'; placementId: PlacementId; mode?: 'location' | 'allMirrors'; beforeCursor?: Cursor }
+  | { op: 'batch'; commands: Command[]; beforeCursor?: Cursor }
 export type Attachment = {
   id: string
   nodeId: NodeId
@@ -67,12 +69,27 @@ export type StarredItem = {
   label: string
   createdAt: string
 }
-export type CommandResult = { snapshot: Workspace; cursor: Cursor }
+export type WorkspaceDelta = {
+  nodes: { upsert: Node[]; delete: NodeId[] }
+  edges: { upsert: ChildEdge[]; delete: string[] }
+  placements: { upsert: Placement[]; delete: PlacementId[] }
+}
+export type CommandResult = { snapshot?: Workspace; delta?: WorkspaceDelta; cursor: Cursor; refreshMeta?: boolean }
 
 export function isWorkspace(value: unknown): value is Workspace {
   if (!value || typeof value !== 'object') return false
   const w = value as Partial<Workspace>
   return w.version === 2 && typeof w.rootPlacementId === 'string' && Array.isArray(w.nodes) && Array.isArray(w.placements) && Array.isArray(w.edges)
+}
+
+export function isWorkspaceDelta(value: unknown): value is WorkspaceDelta {
+  if (!value || typeof value !== 'object') return false
+  const d = value as Partial<WorkspaceDelta>
+  return Boolean(
+    d.nodes && Array.isArray(d.nodes.upsert) && Array.isArray(d.nodes.delete)
+    && d.edges && Array.isArray(d.edges.upsert) && Array.isArray(d.edges.delete)
+    && d.placements && Array.isArray(d.placements.upsert) && Array.isArray(d.placements.delete),
+  )
 }
 export const text = (value: RichText) => value.text
 export const emptyRichText = (value = ''): RichText => ({ text: value, marks: [] })

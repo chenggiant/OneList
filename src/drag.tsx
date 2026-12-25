@@ -119,7 +119,8 @@ function findDropTarget(kind: DragKind, x: number, y: number): Hit | null {
     const row = hit.closest<HTMLElement>('[data-drag-kind="row"]')
     const id = row?.dataset.dragId as PlacementId | undefined
     if (!row || !id) return null
-    const rect = row.getBoundingClientRect()
+    const line = row.querySelector<HTMLElement>(':scope > .line') ?? row
+    const rect = line.getBoundingClientRect()
     const ratio = rect.height ? (y - rect.top) / rect.height : 0.5
     const position = ratio < 0.28 ? 'before' : ratio > 0.72 ? 'after' : 'inside'
     return { element: row, target: { kind: 'row', placementId: id, position } }
@@ -146,10 +147,11 @@ export function beginPointerDrag(options: {
   event: ReactPointerEvent
   thresholdPx?: number
   onDragActivated?: () => void
+  onEnd?: (dropped: boolean) => void
   getMove: (target: DropTarget) => ResolvedMove | null
   onDrop: (move: ResolvedMove, selection: DragSelection) => void
 }): void {
-  const { kind, placementId, source, event, thresholdPx = 0, onDragActivated, getMove, onDrop } = options
+  const { kind, placementId, source, event, thresholdPx = 0, onDragActivated, onEnd, getMove, onDrop } = options
   if (event.button !== 0) return
   const selection = captureSelectionFor(placementId)
   const pointerId = event.pointerId
@@ -234,7 +236,9 @@ export function beginPointerDrag(options: {
     if (finished) return
     finished = true
     cleanup()
-    if (drop && activated && currentMove) onDrop(currentMove, selection)
+    const didDrop = Boolean(drop && activated && currentMove)
+    if (didDrop && currentMove) onDrop(currentMove, selection)
+    onEnd?.(didDrop)
   }
 
   function onMove(moveEvent: PointerEvent) {
@@ -249,6 +253,16 @@ export function beginPointerDrag(options: {
     moveEvent.preventDefault()
     if (preview) {
       preview.style.transform = `translate3d(${moveEvent.clientX - offsetX}px, ${moveEvent.clientY - offsetY}px, 0)`
+    }
+    const edgeThreshold = 56
+    if (moveEvent.clientY < edgeThreshold) {
+      const scroller = source.closest<HTMLElement>('main')
+      if (scroller) scroller.scrollTop -= 12
+      else window.scrollBy(0, -12)
+    } else if (moveEvent.clientY > window.innerHeight - edgeThreshold) {
+      const scroller = source.closest<HTMLElement>('main')
+      if (scroller) scroller.scrollTop += 12
+      else window.scrollBy(0, 12)
     }
     const hit = findDropTarget(kind, moveEvent.clientX, moveEvent.clientY)
     if (!hit) {

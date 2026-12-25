@@ -11,6 +11,8 @@ from backend.dates import is_valid_iso_date
 
 MARK_KINDS = frozenset({"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"})
 SIMPLE_MARKS = frozenset({"bold", "italic", "underline", "code"})
+ATOMIC_MARK_KINDS = frozenset({"date", "reference", "tag", "mention"})
+CURSOR_TARGETS = frozenset({"content", "note"})
 MARK_FIELDS = {
     "bold": {"kind", "start", "end"},
     "italic": {"kind", "start", "end"},
@@ -184,6 +186,9 @@ def validate_cursor(cursor: Any, text: str, label: str = "cursor") -> dict[str, 
     placement_id = cursor.get("placementId")
     if placement_id is not None and not isinstance(placement_id, str):
         raise DocumentError(f"{label} placementId must be a string or null")
+    if "target" in cursor and cursor["target"] is not None:
+        if cursor["target"] not in CURSOR_TARGETS:
+            raise DocumentError(f"{label} target must be 'content' or 'note'")
     start = cursor.get("start", 0)
     end = cursor.get("end", 0)
     utf16_len = utf16_length(text)
@@ -210,6 +215,8 @@ def split_rich_text(document: dict[str, Any], offset: int) -> tuple[dict[str, An
     for mark in parsed["marks"]:
         start = mark["start"]
         end = mark["end"]
+        if mark["kind"] in ATOMIC_MARK_KINDS and start < offset < end:
+            continue
         if start < offset:
             clipped_end = min(end, offset)
             if clipped_end > start:

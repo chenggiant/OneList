@@ -13,7 +13,7 @@ export function download(data: Workspace) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
   const a = document.createElement('a')
   a.href = url
-  a.download = 'LoomTree-' + new Date().toISOString().replaceAll(':', '-') + '.json'
+  a.download = 'OneList-' + new Date().toISOString().replaceAll(':', '-') + '.json'
   a.click()
   setTimeout(() => URL.revokeObjectURL(url), 5000)
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import sqlite3
@@ -21,10 +22,47 @@ from backend.dates import (
 )
 
 IGNORED_PATTERN = re.compile(
-    r"(?:https?://|www\.)[^\s<>()]+|`[^`\n]*`|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}",
+    r"(?:https?://|www\.)[^\s<>()]+|`[^`\n]*`|[\w.%+-]+@[\w.-]+\.[^\W\d_]{2,}",
     re.UNICODE,
 )
-QUERY_TOKEN_PATTERN = re.compile(r'"[^"]*"|\S+')
+
+# Exact Unicode Extended_Pictographic ranges matching JS /\p{Extended_Pictographic}/u.
+_EXTENDED_PICTOGRAPHIC_STARTS: tuple[int, ...] = (
+    0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2194, 0x21A9, 0x231A, 0x2328,
+    0x23CF, 0x23E9, 0x23F8, 0x24C2, 0x25AA, 0x25B6, 0x25C0, 0x25FB, 0x2600, 0x260E,
+    0x2611, 0x2614, 0x2618, 0x261D, 0x2620, 0x2622, 0x2626, 0x262A, 0x262E, 0x2638,
+    0x2640, 0x2642, 0x2648, 0x265F, 0x2663, 0x2665, 0x2668, 0x267B, 0x267E, 0x2692,
+    0x2699, 0x269B, 0x26A0, 0x26A7, 0x26AA, 0x26B0, 0x26BD, 0x26C4, 0x26C8, 0x26CE,
+    0x26D1, 0x26D3, 0x26E9, 0x26F0, 0x26F7, 0x26FD, 0x2702, 0x2705, 0x2708, 0x270F,
+    0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2733, 0x2744, 0x2747, 0x274C,
+    0x274E, 0x2753, 0x2757, 0x2763, 0x2795, 0x27A1, 0x27B0, 0x27BF, 0x2934, 0x2B05,
+    0x2B1B, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299, 0x1F004, 0x1F02C, 0x1F094,
+    0x1F0AF, 0x1F0C0, 0x1F0CF, 0x1F0F6, 0x1F170, 0x1F17E, 0x1F18E, 0x1F191, 0x1F1AF, 0x1F201,
+    0x1F21A, 0x1F22F, 0x1F232, 0x1F23C, 0x1F249, 0x1F266, 0x1F324, 0x1F396, 0x1F399, 0x1F39E,
+    0x1F3F3, 0x1F3F7, 0x1F400, 0x1F4FF, 0x1F549, 0x1F550, 0x1F56F, 0x1F573, 0x1F587, 0x1F58A,
+    0x1F590, 0x1F595, 0x1F5A4, 0x1F5A8, 0x1F5B1, 0x1F5BC, 0x1F5C2, 0x1F5D1, 0x1F5DC, 0x1F5E1,
+    0x1F5E3, 0x1F5E8, 0x1F5EF, 0x1F5F3, 0x1F5FA, 0x1F680, 0x1F6CB, 0x1F6D5, 0x1F6E9, 0x1F6EB,
+    0x1F6F3, 0x1F7DC, 0x1F80C, 0x1F848, 0x1F85A, 0x1F888, 0x1F8AE, 0x1F8BC, 0x1F8C2, 0x1F8D9,
+    0x1F90C, 0x1F93C, 0x1F947, 0x1FA58, 0x1FA6E, 0x1FC00,
+)
+_EXTENDED_PICTOGRAPHIC_ENDS: tuple[int, ...] = (
+    0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2199, 0x21AA, 0x231B, 0x2328,
+    0x23CF, 0x23F3, 0x23FA, 0x24C2, 0x25AB, 0x25B6, 0x25C0, 0x25FE, 0x2604, 0x260E,
+    0x2611, 0x2615, 0x2618, 0x261D, 0x2620, 0x2623, 0x2626, 0x262A, 0x262F, 0x263A,
+    0x2640, 0x2642, 0x2653, 0x2660, 0x2663, 0x2666, 0x2668, 0x267B, 0x267F, 0x2697,
+    0x2699, 0x269C, 0x26A1, 0x26A7, 0x26AB, 0x26B1, 0x26BE, 0x26C5, 0x26C8, 0x26CF,
+    0x26D1, 0x26D4, 0x26EA, 0x26F5, 0x26FA, 0x26FD, 0x2702, 0x2705, 0x270D, 0x270F,
+    0x2712, 0x2714, 0x2716, 0x271D, 0x2721, 0x2728, 0x2734, 0x2744, 0x2747, 0x274C,
+    0x274E, 0x2755, 0x2757, 0x2764, 0x2797, 0x27A1, 0x27B0, 0x27BF, 0x2935, 0x2B07,
+    0x2B1C, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299, 0x1F004, 0x1F02F, 0x1F09F,
+    0x1F0B0, 0x1F0C0, 0x1F0D0, 0x1F0FF, 0x1F171, 0x1F17F, 0x1F18E, 0x1F19A, 0x1F1E5, 0x1F20F,
+    0x1F21A, 0x1F22F, 0x1F23A, 0x1F23F, 0x1F25F, 0x1F321, 0x1F393, 0x1F397, 0x1F39B, 0x1F3F0,
+    0x1F3F5, 0x1F3FA, 0x1F4FD, 0x1F53D, 0x1F54E, 0x1F567, 0x1F570, 0x1F57A, 0x1F587, 0x1F58D,
+    0x1F590, 0x1F596, 0x1F5A5, 0x1F5A8, 0x1F5B2, 0x1F5BC, 0x1F5C4, 0x1F5D3, 0x1F5DE, 0x1F5E1,
+    0x1F5E3, 0x1F5E8, 0x1F5EF, 0x1F5F3, 0x1F64F, 0x1F6C5, 0x1F6D2, 0x1F6E5, 0x1F6E9, 0x1F6F0,
+    0x1F6FF, 0x1F7F0, 0x1F80F, 0x1F84F, 0x1F85F, 0x1F88F, 0x1F8AF, 0x1F8BF, 0x1F8CF, 0x1F8FF,
+    0x1F93A, 0x1F945, 0x1F9FF, 0x1FA5F, 0x1FAFF, 0x1FFFD,
+)
 
 
 def _mask_ignored(text: str) -> str:
@@ -37,11 +75,12 @@ def _mask_ignored(text: str) -> str:
 
 def _is_emoji_char(char: str) -> bool:
     code = ord(char)
+    if code < 0x00A9:
+        return False
     if code in {0xFE0F, 0x200D, 0x20E3}:
         return True
-    if 0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF:
-        return True
-    return unicodedata.category(char) in {"So", "Me"}
+    idx = bisect.bisect_right(_EXTENDED_PICTOGRAPHIC_STARTS, code) - 1
+    return idx >= 0 and code <= _EXTENDED_PICTOGRAPHIC_ENDS[idx]
 
 
 def _is_token_char(char: str) -> bool:
@@ -110,17 +149,46 @@ def extract_tokens(text: str) -> dict[str, Any]:
 
 def tokenize_query(raw: str) -> list[dict[str, Any]]:
     tokens: list[dict[str, Any]] = []
-    for match in QUERY_TOKEN_PATTERN.finditer(raw):
-        raw_token = match.group(0)
-        value = raw_token[1:-1] if len(raw_token) >= 2 and raw_token[0] == raw_token[-1] == '"' else raw_token
-        tokens.append(
-            {
-                "raw": raw_token,
-                "value": value,
-                "start": match.start(),
-                "end": match.end(),
-            }
-        )
+    index = 0
+    length = len(raw)
+    while index < length:
+        while index < length and raw[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        start = index
+        if raw[index] == '"':
+            index += 1
+            chars: list[str] = []
+            while index < length and raw[index] != '"':
+                if raw[index] == "\\" and index + 1 < length:
+                    chars.append(raw[index + 1])
+                    index += 2
+                else:
+                    chars.append(raw[index])
+                    index += 1
+            if index < length and raw[index] == '"':
+                index += 1
+            tokens.append(
+                {
+                    "raw": raw[start:index],
+                    "value": "".join(chars),
+                    "start": start,
+                    "end": index,
+                }
+            )
+        else:
+            while index < length and not raw[index].isspace():
+                index += 1
+            raw_token = raw[start:index]
+            tokens.append(
+                {
+                    "raw": raw_token,
+                    "value": raw_token,
+                    "start": start,
+                    "end": index,
+                }
+            )
     return tokens
 
 
@@ -128,6 +196,7 @@ def _empty_clause() -> dict[str, Any]:
     return {
         "text": [],
         "noteText": [],
+        "excludedNoteText": [],
         "tags": [],
         "mentions": [],
         "completion": [],
@@ -149,6 +218,7 @@ def _clause_has_terms(clause: dict[str, Any]) -> bool:
         for key in (
             "text",
             "noteText",
+            "excludedNoteText",
             "tags",
             "mentions",
             "completion",
@@ -342,10 +412,17 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
 
         lower = value.lower()
         kind = "text"
+        if is_quoted:
+            current["text"].append(lower)
+            query["text"].append(lower)
+            query["tokens"].append({**token, "kind": kind, "value": value})
+            index += 1
+            continue
+
         prop = _property_for(lower)
         neg_prop = _property_for(lower[1:]) if lower.startswith("-") else None
-        prefixed_date = None if is_quoted else _parse_prefixed_date_filter(lower, today)
-        neg_prefixed_date = _parse_prefixed_date_filter(lower[1:], today) if (not is_quoted and lower.startswith("-")) else None
+        prefixed_date = _parse_prefixed_date_filter(lower, today)
+        neg_prefixed_date = _parse_prefixed_date_filter(lower[1:], today) if lower.startswith("-") else None
 
         if lower in {"is:completed", "is:complete"}:
             kind = "completed"
@@ -396,9 +473,13 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
             value = value[len("in:note:") :]
             current["noteText"].append(value.lower())
             query["noteText"].append(value.lower())
-            query["text"].append(value.lower())
-        elif not is_quoted and _match_bare_date_phrase(raw_tokens, index, today):
-            bare_filter, consumed, negated = _match_bare_date_phrase(raw_tokens, index, today)  # type: ignore[misc]
+        elif lower.startswith("-in:note:") and len(lower) > len("-in:note:"):
+            kind = "excluded"
+            value = value[len("-in:note:") :]
+            current["excludedNoteText"].append(value.lower())
+            query["excludedNoteText"].append(value.lower())
+        elif (bare_match := _match_bare_date_phrase(raw_tokens, index, today)) is not None:
+            bare_filter, consumed, negated = bare_match
             end_token = raw_tokens[index + consumed - 1]
             span_raw = raw[token["start"] : end_token["end"]]
             if negated:
@@ -553,6 +634,8 @@ def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str,
         return False
     if any(term not in doc["noteLower"] for term in clause["noteText"]):
         return False
+    if any(term in doc["noteLower"] for term in clause.get("excludedNoteText", ())):
+        return False
     if any(term in doc["combinedLower"] for term in clause["excluded"]):
         return False
     if any(tag in doc["tags"] for tag in clause["excludedTags"]):
@@ -629,12 +712,15 @@ def search_workspace(
     raw_query: str,
     show_completed: bool = True,
     today: date | None = None,
+    root_placement_id: str | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Project matching placements and their complete ancestor paths."""
 
     query = parse_query(raw_query, today=today)
     root_row = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
-    root = root_row["root_placement_id"] if root_row else "home"
+    workspace_root = root_row["root_placement_id"] if root_row else "home"
+    root = root_placement_id or workspace_root
     if not raw_query.strip() or not query["tokens"]:
         return _empty_result(root, query, show_completed)
 
@@ -650,6 +736,7 @@ def search_workspace(
 
     placements: dict[str, dict[str, Any]] = {}
     children: dict[str, list[dict[str, Any]]] = {}
+    occurrence_counts: dict[str, int] = {}
     for row in db.execute(
         "SELECT * FROM placements ORDER BY parent_placement_id, rank COLLATE BINARY, id"
     ):
@@ -665,36 +752,14 @@ def search_workspace(
         placements[placement["id"]] = placement
         if placement["parentPlacementId"]:
             children.setdefault(placement["parentPlacementId"], []).append(placement)
-    for siblings in children.values():
-        siblings.sort(key=lambda item: (item["rank"], item["id"]))
-
-    explicit_completion = bool(query["completion"] or query["excludedCompletion"])
-    docs: dict[str, dict[str, Any]] = {}
-    order: list[tuple[dict[str, Any], dict[str, Any], int]] = []
-    seen: set[str] = set()
-    stack: list[tuple[dict[str, Any], int]] = [
-        (placement, 0) for placement in reversed(children.get(root, []))
-    ]
-    while stack:
-        placement, depth = stack.pop()
-        placement_id = placement["id"]
-        if placement_id in seen:
-            continue
-        node = nodes.get(placement["nodeId"]) if placement["nodeId"] else None
-        if not node:
-            continue
-        seen.add(placement_id)
-        if node["completedAt"] is not None and not show_completed and not explicit_completion:
-            continue
-        order.append((placement, node, depth))
-        for child in reversed(children.get(placement_id, [])):
-            stack.append((child, depth + 1))
-
-    occurrence_counts: dict[str, int] = {}
-    for placement in placements.values():
         nid = placement["nodeId"]
         if nid:
             occurrence_counts[nid] = occurrence_counts.get(nid, 0) + 1
+    for siblings in children.values():
+        siblings.sort(key=lambda item: (item["rank"], item["id"]))
+
+    if root not in placements:
+        return _empty_result(root, query, show_completed)
 
     attachment_node_ids: set[str] = set()
     image_node_ids: set[str] = set()
@@ -716,42 +781,46 @@ def search_workspace(
         "imageNodeIds": image_node_ids,
         "backlinkTargetIds": backlink_target_ids,
     }
-    needs_ancestors = any(branch.get("ancestors") for branch in query.get("branches") or [])
 
-    def ancestors_for(placement_id: str) -> list[dict[str, Any]]:
-        if not needs_ancestors:
-            return []
-        result: list[dict[str, Any]] = []
-        cursor = placements.get(placement_id, {}).get("parentPlacementId")
-        visited: set[str] = set()
-        while cursor and cursor != root and cursor not in visited:
-            visited.add(cursor)
-            p = placements.get(cursor)
-            if not p:
-                break
-            n = nodes.get(p["nodeId"]) if p["nodeId"] else None
-            if n:
-                result.append(n)
-            cursor = p["parentPlacementId"]
-        result.reverse()
-        return result
-
+    explicit_completion = bool(query["completion"] or query["excludedCompletion"])
+    docs: dict[str, dict[str, Any]] = {}
+    order: list[tuple[dict[str, Any], dict[str, Any], int]] = []
+    seen: set[str] = set()
     hits: set[str] = set()
     matched_fields: dict[str, dict[str, bool]] = {}
-    hit_details: list[dict[str, Any]] = []
-    for placement, node, _depth in order:
+    ancestor_stack: list[dict[str, Any]] = []
+    stack: list[tuple[dict[str, Any], int]] = [
+        (placement, 0) for placement in reversed(children.get(root, []))
+    ]
+    while stack:
+        placement, depth = stack.pop()
+        placement_id = placement["id"]
+        if placement_id in seen:
+            continue
+        node = nodes.get(placement["nodeId"]) if placement["nodeId"] else None
+        if not node:
+            continue
+        seen.add(placement_id)
+        if node["completedAt"] is not None and not show_completed and not explicit_completion:
+            continue
+        del ancestor_stack[depth:]
+        order.append((placement, node, depth))
         doc = docs.get(node["id"])
         if doc is None:
             doc = _node_doc(node)
             docs[node["id"]] = doc
-        if not _matches_node(node, doc, query, ctx, ancestors_for(placement["id"]), docs):
-            continue
-        placement_id = placement["id"]
-        hits.add(placement_id)
-        matched_fields[placement_id] = {
-            "text": _field_has_match(doc, "text", query),
-            "note": _field_has_match(doc, "note", query),
-        }
+        if _matches_node(node, doc, query, ctx, ancestor_stack, docs):
+            if limit is None or len(hits) < limit:
+                hits.add(placement_id)
+                matched_fields[placement_id] = {
+                    "text": _field_has_match(doc, "text", query),
+                    "note": _field_has_match(doc, "note", query),
+                }
+        ancestor_stack.append(node)
+        for child in reversed(children.get(placement_id, [])):
+            stack.append((child, depth + 1))
+
+    hit_details: list[dict[str, Any]] = []
 
     included: set[str] = set()
     for hit_id in hits:

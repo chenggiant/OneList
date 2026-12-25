@@ -1,5 +1,5 @@
-import { memo, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import type { Attachment, BacklinkEntry, Mark, Node, NodeId, PlacementId, RichText, Workspace } from '../domain'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import type { Attachment, BacklinkEntry, Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
 import type { Row } from '../workspace'
 import type { Query } from '../search'
 import { BulletMark, ExpandTriangle, RowDotsIcon } from '../icons'
@@ -36,6 +36,7 @@ type Props = {
   row: Row
   workspace: Workspace
   nodes: ReadonlyMap<NodeId, Node>
+  placementsById?: ReadonlyMap<PlacementId, Placement>
   placementByNode: ReadonlyMap<NodeId, PlacementId>
   tagColors: ReadonlyMap<string, string>
   displayDoc: RichText
@@ -91,6 +92,7 @@ type Props = {
   onNoteChange: (placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) => void
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
+  onNoteBlur?: (placementId: PlacementId, node: Node) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
@@ -160,6 +162,20 @@ function sameReferenceTitles(
   return true
 }
 
+function sameBacklinkSources(
+  entries: readonly BacklinkEntry[],
+  aNodes: ReadonlyMap<NodeId, Node>,
+  bNodes: ReadonlyMap<NodeId, Node>,
+): boolean {
+  if (aNodes === bNodes) return true
+  for (const entry of entries) {
+    const a = aNodes.get(entry.source_node_id)
+    const b = bNodes.get(entry.source_node_id)
+    if (a !== b && (!a || !b || !sameRichText(a.text, b.text))) return false
+  }
+  return true
+}
+
 function propsEqual(prev: Props, next: Props): boolean {
   if (!samePlacement(prev.row.placement, next.row.placement) || prev.row.depth !== next.row.depth) return false
   if (prev.row.node.id !== next.row.node.id
@@ -178,7 +194,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     || prev.searchHit !== next.searchHit
     || prev.searchQuery !== next.searchQuery
     || prev.tagColors !== next.tagColors) return false
-  if (next.backlinks.length > 0 && (prev.workspace !== next.workspace || prev.nodes !== next.nodes)) return false
+  if (next.backlinks.length > 0 && !sameBacklinkSources(next.backlinks, prev.nodes, next.nodes)) return false
   if (!sameChrome(prev.chrome, next.chrome) || !sameSuggestions(prev.suggestions, next.suggestions)) return false
   return prev.onToggleCollapse === next.onToggleCollapse
     && prev.onZoom === next.onZoom
@@ -220,6 +236,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onNoteChange === next.onNoteChange
     && prev.onNoteExit === next.onNoteExit
     && prev.onNoteNavigate === next.onNoteNavigate
+    && prev.onNoteBlur === next.onNoteBlur
     && prev.onNavigate === next.onNavigate
     && prev.onOpenBacklinkSource === next.onOpenBacklinkSource
     && prev.onDragStart === next.onDragStart
@@ -229,6 +246,7 @@ export const NodeRow = memo(function NodeRow({
   row,
   workspace,
   nodes,
+  placementsById,
   placementByNode,
   tagColors,
   displayDoc,
@@ -284,12 +302,17 @@ export const NodeRow = memo(function NodeRow({
   onNoteChange,
   onNoteExit,
   onNoteNavigate,
+  onNoteBlur,
   onNavigate,
   onOpenBacklinkSource,
   onDragStart,
 }: Props) {
   const [dragOverFiles, setDragOverFiles] = useState(false)
   const [copiedCode, setCopiedCode] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  const menuTriggerRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null)
   const { placement, node } = row
   const isCodeBlock = node.layoutMode === 'code'
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
@@ -299,6 +322,105 @@ export const NodeRow = memo(function NodeRow({
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
   const isFolded = placement.collapsed && hasChildren
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!mirrorMenuOpen) {
+      setMenuPos(null)
+      return
+    }
+    const updatePosition = () => {
+      const trigger = menuTriggerRef.current
+      const menu = menuRef.current
+      if (!trigger || !menu) return
+      const triggerRect = trigger.getBoundingClientRect()
+      const menuRect = menu.getBoundingClientRect()
+      const menuW = menuRect.width || 200
+      const menuH = menuRect.height || 320
+      const pad = 12
+      const left = Math.max(pad, Math.min(triggerRect.left, window.innerWidth - menuW - pad))
+      const fitsBelow = triggerRect.bottom + 4 + menuH <= window.innerHeight - pad
+      const top = fitsBelow
+        ? triggerRect.bottom + 4
+        : Math.max(pad, triggerRect.top - 4 - menuH)
+      setMenuPos({ left: Math.round(left), top: Math.round(top) })
+    }
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
+  }, [mirrorMenuOpen])
+
+  function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])]
+    if (!items.length) return
+    const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      event.stopPropagation()
+      items[(activeIndex + 1 + items.length) % items.length]?.focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      event.stopPropagation()
+      items[(activeIndex - 1 + items.length) % items.length]?.focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      event.stopPropagation()
+      items[0]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      event.stopPropagation()
+      items[items.length - 1]?.focus()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      onToggleMirrorMenu(placement.id)
+      menuTriggerRef.current?.focus()
+    }
+  }
+
+  function handleCopyCode() {
+    const textToCopy = node.text.text
+    const markCopied = () => {
+      setCopiedCode(true)
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCode(false)
+        copyTimerRef.current = null
+      }, 1500)
+    }
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(textToCopy).then(markCopied).catch(() => {
+        try {
+          const area = document.createElement('textarea')
+          area.value = textToCopy
+          area.style.position = 'fixed'
+          area.style.opacity = '0'
+          document.body.appendChild(area)
+          area.select()
+          if (document.execCommand('copy')) markCopied()
+          area.remove()
+        } catch { /* Ignore fallback failure. */ }
+      })
+    } else {
+      try {
+        const area = document.createElement('textarea')
+        area.value = textToCopy
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        if (document.execCommand('copy')) markCopied()
+        area.remove()
+      } catch { /* Ignore fallback failure. */ }
+    }
+  }
   return (
     <div
       className={
@@ -356,10 +478,10 @@ export const NodeRow = memo(function NodeRow({
           key={level}
           className="guide"
           aria-hidden="true"
-          style={{ left: level * 36 + 10 }}
+          style={{ left: `calc(var(--wf-indent, 36px) * ${level} + 10px)` }}
         />
       ))}
-      <div className="line" style={!isBoardItem && indent > 0 ? { marginLeft: indent * 36 } : undefined}>
+      <div className="line" style={!isBoardItem && indent > 0 ? { marginLeft: `calc(var(--wf-indent, 36px) * ${indent})` } : undefined}>
         <div className="row-gutter">
           {chrome.handleKind && (
             <DragHandle
@@ -369,12 +491,13 @@ export const NodeRow = memo(function NodeRow({
           )}
           <div className="mirror-controls">
             <button
+              ref={menuTriggerRef}
               type="button"
               className="row-dots-btn"
-              title="Mirror options"
-              aria-label="Mirror options"
+              title="Node options"
+              aria-label="Node options"
               data-testid="mirror-menu-button"
-              aria-haspopup="true"
+              aria-haspopup="menu"
               aria-expanded={mirrorMenuOpen}
               onClick={event => {
                 event.stopPropagation()
@@ -383,43 +506,6 @@ export const NodeRow = memo(function NodeRow({
             >
               <RowDotsIcon />
             </button>
-            {mirrorMenuOpen && <div className="row-menu" data-testid="mirror-menu">
-              <button
-                type="button"
-                data-testid="row-menu-complete"
-                onClick={() => onToggleComplete(row)}
-              >{node.completedAt ? 'Uncomplete' : 'Complete'}</button>
-              <button
-                type="button"
-                data-testid="row-menu-note"
-                onClick={() => onAddNote(row)}
-              >{node.note.text ? 'Edit note' : 'Add note'}</button>
-              <button
-                type="button"
-                data-testid="row-menu-layout"
-                onClick={() => onToggleLayout(row)}
-              >{node.layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}</button>
-              <button
-                type="button"
-                data-testid="row-menu-code-block"
-                onClick={() => onToggleCodeBlock(row)}
-              >{isCodeBlock ? 'Turn into Bullet' : 'Turn into Code block'}</button>
-              <button
-                type="button"
-                data-testid="row-menu-move"
-                onClick={() => onOpenMovePicker(row)}
-              >Move to…</button>
-              <button
-                type="button"
-                data-testid="upload-file-menu-button"
-                onClick={() => onUploadFileRequest(node.id)}
-              >Upload file</button>
-              <hr className="wf-menu-divider" />
-              <button type="button" onClick={() => onCreateMirror(row)}>Create mirror</button>
-              {occurrenceCount > 1 && <button type="button" onClick={() => onDetachMirror(row)}>Detach mirror</button>}
-              <button type="button" onClick={() => onRemoveOccurrence(row)}>Remove occurrence</button>
-              <button type="button" className="danger" onClick={() => onDeleteAllMirrors(row)}>Delete all mirrors</button>
-            </div>}
           </div>
           {hasChildren && (
             <button
@@ -440,11 +526,12 @@ export const NodeRow = memo(function NodeRow({
           aria-label="Zoom"
           draggable={false}
           onPointerDown={event => {
-            if (!isBoardItem && !event.altKey && !event.shiftKey) {
+            if (!isBoardItem && !event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
               onBulletPointerDown(event, placement.id)
             }
           }}
           onClick={event => {
+            if (event.metaKey || event.ctrlKey) return
             event.preventDefault()
             if (event.altKey) onSelectRow(placement.id, 'toggle')
             else if (event.shiftKey) onSelectRow(placement.id, 'range')
@@ -482,11 +569,7 @@ export const NodeRow = memo(function NodeRow({
                 aria-label="Copy code"
                 title="Copy code"
                 onMouseDown={event => event.preventDefault()}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(node.text.text).catch(() => {})
-                  setCopiedCode(true)
-                  setTimeout(() => setCopiedCode(false), 1500)
-                }}
+                onClick={handleCopyCode}
               >
                 {copiedCode ? 'Copied' : 'Copy'}
               </button>
@@ -516,6 +599,7 @@ export const NodeRow = memo(function NodeRow({
               onChange={(value, after) => onNoteChange(placement.id, node, value, after)}
               onExit={reason => onNoteExit(placement.id, node, reason)}
               onNavigate={(direction, column) => onNoteNavigate(placement.id, node, direction, column)}
+              onBlur={() => onNoteBlur?.(placement.id, node)}
               onToggleTag={onToggleTag}
               onOpenTagColor={onOpenTagColor}
             />
@@ -538,11 +622,81 @@ export const NodeRow = memo(function NodeRow({
           />}
         </div>
       </div>
+      {mirrorMenuOpen && <div
+        ref={menuRef}
+        className="row-menu"
+        data-testid="mirror-menu"
+        role="menu"
+        aria-label="Node options"
+        onKeyDown={handleMenuKeyDown}
+        style={menuPos ? {
+          position: 'fixed',
+          left: `${menuPos.left}px`,
+          top: `${menuPos.top}px`,
+          right: 'auto',
+          bottom: 'auto',
+          zIndex: 1000,
+          maxHeight: 'calc(100dvh - 24px)',
+          overflowY: 'auto',
+        } : {
+          position: 'fixed',
+          zIndex: 1000,
+          visibility: 'hidden',
+        }}
+      >
+        {isBoardItem && (
+          <button
+            type="button"
+            data-testid="row-menu-zoom"
+            onClick={() => {
+              onToggleMirrorMenu(placement.id)
+              onZoom(placement.id)
+            }}
+          >Zoom in</button>
+        )}
+        <button
+          type="button"
+          data-testid="row-menu-complete"
+          onClick={() => onToggleComplete(row)}
+        >{node.completedAt ? 'Uncomplete' : 'Complete'}</button>
+        <button
+          type="button"
+          data-testid="row-menu-note"
+          onClick={() => onAddNote(row)}
+        >{node.note.text ? 'Edit note' : 'Add note'}</button>
+        <button
+          type="button"
+          data-testid="row-menu-layout"
+          onClick={() => onToggleLayout(row)}
+        >{node.layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}</button>
+        <button
+          type="button"
+          data-testid="row-menu-code-block"
+          onClick={() => onToggleCodeBlock(row)}
+        >{isCodeBlock ? 'Turn into Bullet' : 'Turn into Code block'}</button>
+        <button
+          type="button"
+          data-testid="row-menu-move"
+          onClick={() => onOpenMovePicker(row)}
+        >Move to…</button>
+        <button
+          type="button"
+          data-testid="upload-file-menu-button"
+          onClick={() => onUploadFileRequest(node.id)}
+        >Upload file</button>
+        <hr className="wf-menu-divider" />
+        <button type="button" onClick={() => onCreateMirror(row)}>Create mirror</button>
+        {occurrenceCount > 1 && <button type="button" onClick={() => onDetachMirror(row)}>Detach mirror</button>}
+        <button type="button" onClick={() => onRemoveOccurrence(row)}>Remove occurrence</button>
+        <button type="button" className="danger" onClick={() => onDeleteAllMirrors(row)}>Delete all mirrors</button>
+      </div>}
       {!isBoardItem && !placement.collapsed && backlinks.length > 0 && (
         <InlineBacklinks
           entries={backlinks}
           workspace={workspace}
           nodes={nodes}
+          placementsById={placementsById}
+          placementByNode={placementByNode}
           depth={indent + 1}
           onOpenSource={onOpenBacklinkSource}
           onZoom={onZoom}

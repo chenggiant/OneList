@@ -28,12 +28,20 @@ function midpoint(lower: string, upper: string): string {
   return lower + 'a'
 }
 
+function above(lower: string): string {
+  const last = INDEX.get(lower[lower.length - 1])!
+  if (last < ALPHABET.length - 1) {
+    return lower.slice(0, -1) + ALPHABET[last + 1]
+  }
+  return lower + 'a'
+}
+
 export function rankBetween(before: string | undefined, after: string | undefined): string {
   if (before !== undefined) assertRank(before, 'lower')
   if (after !== undefined) assertRank(after, 'upper')
   if (before === undefined && after === undefined) return 'a'
   if (before === undefined) return below(after!)
-  if (after === undefined) return before + 'a'
+  if (after === undefined) return above(before)
   if (!(before < after)) throw new Error(`Lower rank ${before} must sort before ${after}`)
   return midpoint(before, after)
 }

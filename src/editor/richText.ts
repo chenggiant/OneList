@@ -6,8 +6,38 @@ export type TextRange = { start: number; end: number }
 export type TextDiff = { start: number; oldEnd: number; newEnd: number }
 
 const FORMAT_KINDS: FormatKind[] = ['bold', 'italic', 'underline', 'code']
+const ATOMIC_MARK_KINDS = new Set<Mark['kind']>(['date', 'reference', 'tag', 'mention'])
 
-export function diffText(oldText: string, newText: string): TextDiff {
+export function diffText(oldText: string, newText: string, anchor?: TextRange): TextDiff {
+  if (anchor) {
+    const start = Math.max(0, Math.min(anchor.start, oldText.length))
+    const end = Math.max(start, Math.min(anchor.end, oldText.length))
+    const prefix = oldText.slice(0, start)
+    const suffix = oldText.slice(end)
+    if (
+      newText.length >= prefix.length + suffix.length
+      && newText.startsWith(prefix)
+      && newText.endsWith(suffix)
+    ) {
+      return { start, oldEnd: end, newEnd: newText.length - suffix.length }
+    }
+    if (start === end && newText.length < oldText.length) {
+      const deleted = oldText.length - newText.length
+      if (
+        start >= deleted
+        && newText.startsWith(oldText.slice(0, start - deleted))
+        && newText.endsWith(suffix)
+      ) {
+        return { start: start - deleted, oldEnd: end, newEnd: start - deleted }
+      }
+      if (
+        newText.startsWith(prefix)
+        && oldText.slice(end + deleted) === newText.slice(start)
+      ) {
+        return { start, oldEnd: end + deleted, newEnd: start }
+      }
+    }
+  }
   const min = Math.min(oldText.length, newText.length)
   let start = 0
   while (start < min && oldText[start] === newText[start]) start++
@@ -19,6 +49,7 @@ export function diffText(oldText: string, newText: string): TextDiff {
 export function safeHref(raw: string): string | null {
   const value = raw.trim()
   if (!value) return null
+  if (/[\u0000-\u001f\u007f]/.test(value)) return null
   let candidate = value
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)
   if (!hasScheme) {
@@ -28,6 +59,7 @@ export function safeHref(raw: string): string | null {
   try {
     const url = new URL(candidate)
     if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'mailto:') return null
+    if (url.protocol === 'mailto:' && !url.pathname.trim()) return null
     return candidate
   } catch {
     return null
@@ -104,8 +136,8 @@ export function normalizeMarks(marks: Mark[], length: number): Mark[] {
   return result.sort((a, b) => a.start - b.start || a.end - b.end || a.kind.localeCompare(b.kind))
 }
 
-export function applyTextEdit(doc: RichText, newText: string): RichText {
-  const { start: changeStart, oldEnd: changeEnd, newEnd } = diffText(doc.text, newText)
+export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange): RichText {
+  const { start: changeStart, oldEnd: changeEnd, newEnd } = diffText(doc.text, newText, anchor)
   const delta = newText.length - doc.text.length
   const insertion = changeStart === changeEnd
   const mapStart = (position: number) => {
@@ -144,6 +176,7 @@ export function splitRichText(doc: RichText, offset: number): [RichText, RichTex
   const leftMarks: Mark[] = []
   const rightMarks: Mark[] = []
   for (const mark of doc.marks) {
+    if (ATOMIC_MARK_KINDS.has(mark.kind) && mark.start < position && mark.end > position) continue
     if (mark.start < position) {
       const end = Math.min(mark.end, position)
       if (end > mark.start) leftMarks.push({ ...mark, start: mark.start, end })
@@ -158,6 +191,13 @@ export function splitRichText(doc: RichText, offset: number): [RichText, RichTex
     { text: leftText, marks: normalizeMarks(leftMarks, leftText.length) },
     { text: rightText, marks: normalizeMarks(rightMarks, rightText.length) },
   ]
+}
+
+export function mergeRichText(left: RichText, right: RichText): RichText {
+  const offset = left.text.length
+  const text = left.text + right.text
+  const shifted = right.marks.map(mark => ({ ...mark, start: mark.start + offset, end: mark.end + offset }))
+  return { text, marks: normalizeMarks([...left.marks, ...shifted], text.length) }
 }
 
 export function buildTitleIndex(nodes: Iterable<Node>): Map<string, Node> {
@@ -233,17 +273,25 @@ export function activeLinkInRange(doc: RichText, start: number, end: number): Ex
   return null
 }
 
+export function setFormat(doc: RichText, kind: FormatKind, start: number, end: number, enabled: boolean): RichText {
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  if (to <= from) return doc
+  const ranges = formatRanges(doc, kind)
+  const nextRanges = enabled
+    ? mergeRanges([...ranges, { start: from, end: to }])
+    : subtractRange(ranges, from, to)
+  const marks = doc.marks.filter(mark => mark.kind !== kind)
+  for (const range of nextRanges) marks.push({ kind, start: range.start, end: range.end })
+  return { text: doc.text, marks: normalizeMarks(marks, doc.text.length) }
+}
+
 export function toggleFormat(doc: RichText, kind: FormatKind, start: number, end: number): RichText {
   const from = Math.max(0, Math.min(start, doc.text.length))
   const to = Math.max(from, Math.min(end, doc.text.length))
   if (to <= from) return doc
   const ranges = formatRanges(doc, kind)
-  const nextRanges = covers(ranges, from, to)
-    ? subtractRange(ranges, from, to)
-    : mergeRanges([...ranges, { start: from, end: to }])
-  const marks = doc.marks.filter(mark => mark.kind !== kind)
-  for (const range of nextRanges) marks.push({ kind, start: range.start, end: range.end })
-  return { text: doc.text, marks: normalizeMarks(marks, doc.text.length) }
+  return setFormat(doc, kind, from, to, !covers(ranges, from, to))
 }
 
 export function applyLink(doc: RichText, start: number, end: number, rawHref: string | null): RichText | null {
@@ -299,19 +347,25 @@ export function insertDateMark(
   const label = formatDateRange(normalized.date, normalized.endDate)
   const from = Math.max(0, Math.min(start, doc.text.length))
   const to = Math.max(from, Math.min(end, doc.text.length))
+  const before = doc.text.slice(0, from)
   const after = doc.text.slice(to)
-  const addSpace = after.length === 0 || !/^\s/.test(after)
-  const replacement = label + (addSpace ? ' ' : '')
-  const newText = doc.text.slice(0, from) + replacement + after
-  const adjusted = applyTextEdit(doc, newText)
+  const addLeadSpace = from > 0 && !/\s/.test(doc.text[from - 1])
+  const addTrailSpace = after.length === 0 || !/^\s/.test(after)
+  const lead = addLeadSpace ? ' ' : ''
+  const trail = addTrailSpace ? ' ' : ''
+  const markStart = from + lead.length
+  const markEnd = markStart + label.length
+  const replacement = lead + label + trail
+  const newText = before + replacement + after
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to })
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'date') return true
-    return mark.end <= from || mark.start >= from + label.length
+    return mark.end <= markStart || mark.start >= markEnd
   })
   marks.push(
     normalized.endDate
-      ? { kind: 'date', start: from, end: from + label.length, date: normalized.date, endDate: normalized.endDate }
-      : { kind: 'date', start: from, end: from + label.length, date: normalized.date },
+      ? { kind: 'date', start: markStart, end: markEnd, date: normalized.date, endDate: normalized.endDate }
+      : { kind: 'date', start: markStart, end: markEnd, date: normalized.date },
   )
   return {
     doc: { text: newText, marks: normalizeMarks(marks, newText.length) },

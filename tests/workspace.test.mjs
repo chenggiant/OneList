@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { emptyRichText, isWorkspace, text } from '../src/domain.ts'
-import { children, descendants, edgeForPlacement, findPlacement, nodeMap, path, placementMap, visible } from '../src/workspace.ts'
+import { applyWorkspaceDelta, children, descendants, edgeForPlacement, findPlacement, nodeMap, path, placementMap, visible } from '../src/workspace.ts'
+import { deriveWorkspace } from '../src/derived.ts'
 import { rankBetween } from '../src/rank.ts'
 import { highlight, parseQuery, searchRows } from '../src/search.ts'
 
@@ -144,4 +145,62 @@ test('search retains ancestor paths, matches mirrors, and traverses collapsed pl
   assert.deepEqual(highlight('Alpha beta', 'alpha').map(({ text, hit }) => ({ text, hit })), [
     { text: 'Alpha', hit: true }, { text: ' beta', hit: false },
   ])
+})
+
+test('applyWorkspaceDelta preserves untouched arrays and scales incrementally on 50k nodes', () => {
+  const nodes = []
+  const edges = []
+  const placements = [{ id: 'root', parentPlacementId: null, nodeId: null, childEdgeId: null, kind: 'root', rank: '', collapsed: false }]
+  for (let i = 0; i < 100; i++) {
+    const nid = `f-${i}`
+    const pid = `pf-${i}`
+    nodes.push(makeNode(nid, `Folder ${i}`))
+    placements.push(makePlacement(pid, 'root', nid, `a${String(i).padStart(6, '0')}`, { kind: 'mirror', collapsed: true }))
+    for (let j = 0; j < 500; j++) {
+      const cid = `n-${i}-${j}`
+      const eid = `e-${i}-${j}`
+      const cpid = `p-${i}-${j}`
+      const rank = `a${String(j).padStart(6, '0')}`
+      nodes.push(makeNode(cid, `Item ${i}-${j} #work`))
+      edges.push({ id: eid, parentNodeId: nid, childNodeId: cid, rank })
+      placements.push(makePlacement(cpid, pid, cid, rank, { childEdgeId: eid }))
+    }
+  }
+  let ws = { version: 2, rootPlacementId: 'root', nodes, placements, edges }
+  const initialPlacementsRef = ws.placements
+  const initialEdgesRef = ws.edges
+
+  // Warm initial index.
+  const d0 = deriveWorkspace(ws)
+  assert.equal(d0.occurrenceCounts.get('f-0'), 1)
+  assert.equal(d0.childCounts.get('pf-0'), 500)
+
+  // Apply 80 edits (crossing overlay compaction threshold of 64) and verify speed + correctness.
+  const start = performance.now()
+  for (let k = 0; k < 80; k++) {
+    const targetId = `f-${k}`
+    ws = applyWorkspaceDelta(ws, {
+      nodes: { upsert: [makeNode(targetId, `Folder ${k} updated #tag`)], delete: [] },
+      edges: { upsert: [], delete: [] },
+      placements: { upsert: [], delete: [] },
+    })
+    assert.equal(ws.placements, initialPlacementsRef)
+    assert.equal(ws.edges, initialEdgesRef)
+    const dk = deriveWorkspace(ws)
+    assert.equal(dk.index.nodes.get(targetId)?.text.text, `Folder ${k} updated #tag`)
+    assert.equal(dk.displayDocs.get(targetId)?.marks.some(m => m.kind === 'tag' && m.value === '#tag'), true)
+  }
+  const elapsedMs = performance.now() - start
+  assert.ok(elapsedMs < 500, `80 incremental 50k-node updates took ${elapsedMs.toFixed(1)}ms`)
+
+  // Delete + insert delta updates collections cleanly.
+  const afterDelete = applyWorkspaceDelta(ws, {
+    nodes: { upsert: [makeNode('n-new', 'Brand new')], delete: ['f-99'] },
+    edges: { upsert: [], delete: ['e-99-0'] },
+    placements: { upsert: [makePlacement('p-new', 'root', 'n-new', 'z', { kind: 'mirror' })], delete: ['pf-99'] },
+  })
+  assert.equal(nodeMap(afterDelete).has('f-99'), false)
+  assert.equal(nodeMap(afterDelete).get('n-new')?.text.text, 'Brand new')
+  assert.equal(placementMap(afterDelete).has('pf-99'), false)
+  assert.equal(placementMap(afterDelete).has('p-new'), true)
 })

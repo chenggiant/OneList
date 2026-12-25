@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import {
+  dateMarkMatchesQuery,
   extractTokens,
   highlight,
   parseQuery,
@@ -350,4 +351,124 @@ test('property operators (has:note, has:file, has:image, is:mirror, is:backlinks
   assert.deepEqual([...searchRows(codeWorkspace, 'home', 'is:code-block').hits], ['p-code'])
   assert.deepEqual([...searchRows(codeWorkspace, 'home', 'is:code-block return').hits], ['p-code'])
   assert.ok(!searchRows(codeWorkspace, 'home', '-is:code-block').hits.has('p-code'))
+})
+
+test('quoted operators search literal text instead of acting as search operators', () => {
+  const q1 = parseQuery('"-foo" "is:completed" "has:note" "#tag" "@bob" "in:note:secret" "-is:completed" "date:today"')
+  assert.deepEqual(q1.text, ['-foo', 'is:completed', 'has:note', '#tag', '@bob', 'in:note:secret', '-is:completed', 'date:today'])
+  assert.deepEqual(q1.excluded, [])
+  assert.deepEqual(q1.completion, [])
+  assert.deepEqual(q1.excludedCompletion, [])
+  assert.deepEqual(q1.properties, [])
+  assert.deepEqual(q1.tags, [])
+  assert.deepEqual(q1.mentions, [])
+  assert.deepEqual(q1.noteText, [])
+  assert.deepEqual(q1.dateFilters, [])
+  assert.ok(q1.tokens.every(t => t.kind === 'text'))
+
+  const workspace = makeWorkspace(
+    [
+      makeNode('a', 'Flag -foo and is:completed literal'),
+      makeNode('b', 'Normal item'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('pa', 'home', 'a', 'a'),
+      makePlacement('pb', 'home', 'b', 'b'),
+    ],
+  )
+  assert.deepEqual([...searchRows(workspace, 'home', '"-foo"').hits], ['pa'])
+  assert.deepEqual([...searchRows(workspace, 'home', '"is:completed"').hits], ['pa'])
+})
+
+test('in:note: and -in:note: scope strictly to notes and highlight only note field', () => {
+  const query = parseQuery('in:note:secret')
+  assert.deepEqual(query.noteText, ['secret'])
+  assert.deepEqual(query.text, [])
+  assert.deepEqual(query.excludedNoteText, [])
+
+  const negQuery = parseQuery('-in:note:secret')
+  assert.deepEqual(negQuery.excludedNoteText, ['secret'])
+  assert.deepEqual(negQuery.excluded, [])
+  assert.equal(negQuery.tokens[0].kind, 'excludedInNote')
+
+  const workspace = makeWorkspace(
+    [
+      makeNode('titleOnly', 'secret in title only', 'ordinary note'),
+      makeNode('noteOnly', 'Ordinary title', 'contains secret detail'),
+      makeNode('both', 'secret title', 'secret note'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p1', 'home', 'titleOnly', 'a'),
+      makePlacement('p2', 'home', 'noteOnly', 'b'),
+      makePlacement('p3', 'home', 'both', 'c'),
+    ],
+  )
+
+  const res = searchRows(workspace, 'home', 'in:note:secret')
+  assert.deepEqual([...res.hits], ['p2', 'p3'])
+  assert.deepEqual(res.matchedFields.get('p3'), { text: false, note: true })
+
+  // Default highlight ('text') must NOT highlight in:note: terms
+  assert.deepEqual(highlight('secret title', query), [{ text: 'secret title', hit: false }])
+  assert.deepEqual(highlight('secret title', query, 'text'), [{ text: 'secret title', hit: false }])
+  // Note highlight ('note') MUST highlight in:note: terms
+  const noteParts = highlight('contains secret detail', query, 'note')
+  assert.deepEqual(noteParts.filter(p => p.hit).map(p => p.text), ['secret'])
+
+  // -in:note:secret excludes nodes whose note contains secret, keeping title-only match
+  assert.deepEqual([...searchRows(workspace, 'home', '-in:note:secret').hits], ['p1'])
+})
+
+test('negated bare dates require a date without highlighting all date marks, and date ranges preserve max end', () => {
+  const NOW = new Date(2026, 11, 23)
+  const negToday = parseQuery('-today', NOW)
+  assert.ok(!negToday.properties.includes('hasDate'))
+  assert.equal(dateMarkMatchesQuery({ date: '2026-12-25' }, negToday), false)
+  assert.equal(dateMarkMatchesQuery({ date: '2026-12-25' }, parseQuery('has:date', NOW)), true)
+
+  // OR branch with negated bare date still matches non-date items in the other branch
+  const workspace = makeWorkspace(
+    [
+      { ...makeNode('d1', 'Today 2026-12-23'), text: { text: 'Today 2026-12-23', marks: [{ kind: 'date', start: 6, end: 16, date: '2026-12-23' }] } },
+      { ...makeNode('d2', 'Later 2026-12-25'), text: { text: 'Later 2026-12-25', marks: [{ kind: 'date', start: 6, end: 16, date: '2026-12-25' }] } },
+      makeNode('plain', 'Undated alpha'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p1', 'home', 'd1', 'a'),
+      makePlacement('p2', 'home', 'd2', 'b'),
+      makePlacement('p3', 'home', 'plain', 'c'),
+    ],
+  )
+  assert.deepEqual([...searchRows(workspace, 'home', '-today', { now: NOW }).hits], ['p2'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-today OR alpha', { now: NOW }).hits], ['p2', 'p3'])
+
+  // Wide left range + narrower right date preserves max(leftEnd, rightEnd)
+  const rangeQuery = parseQuery('this year - Dec 1', NOW)
+  assert.deepEqual(rangeQuery.dateFilters, [{ op: 'range', start: '2026-01-01', end: '2026-12-31' }])
+})
+
+test('nested > search ancestor stack isolates sibling branches accurately', () => {
+  const workspace = makeWorkspace(
+    [
+      makeNode('a', 'BranchA'),
+      makeNode('a1', 'SubA'),
+      makeNode('a1x', 'Target #x'),
+      makeNode('b', 'BranchB'),
+      makeNode('b1', 'Target #x'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('pa', 'home', 'a', 'a'),
+      makePlacement('pa1', 'pa', 'a1', 'a'),
+      makePlacement('pa1x', 'pa1', 'a1x', 'a'),
+      makePlacement('pb', 'home', 'b', 'b'),
+      makePlacement('pb1', 'pb', 'b1', 'a'),
+    ],
+  )
+  assert.deepEqual([...searchRows(workspace, 'home', 'BranchA > #x').hits], ['pa1x'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'BranchB > #x').hits], ['pb1'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'SubA > BranchB').hits], [])
 })

@@ -32,6 +32,8 @@ SCHEMA_STATEMENTS = [
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )""",
+    """CREATE INDEX IF NOT EXISTS nodes_title_lower_idx
+  ON nodes(lower(json_extract(text_json, '$.text')))""",
     """CREATE TABLE IF NOT EXISTS child_edges (
   id TEXT PRIMARY KEY,
   parent_node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -540,10 +542,21 @@ def _migrate(db: sqlite3.Connection) -> None:
         _record_version(db)
 
 
+def _ensure_indexes(db: sqlite3.Connection) -> None:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'nodes_title_lower_idx'"
+    ).fetchone():
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS nodes_title_lower_idx "
+            "ON nodes(lower(json_extract(text_json, '$.text')))"
+        )
+
+
 def migrate(db: sqlite3.Connection) -> None:
     if db.row_factory is None:
         db.row_factory = sqlite3.Row
     if _is_current(db):
+        _ensure_indexes(db)
         return
     if db.in_transaction:
         db.execute("SAVEPOINT loomtree_migration")
@@ -565,15 +578,30 @@ def migrate(db: sqlite3.Connection) -> None:
         raise
 
 
-def connect_database(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
+def connect_database(
+    path: Path,
+    *,
+    run_migrations: bool = True,
+    read_only: bool = False,
+) -> sqlite3.Connection:
+    if not read_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(
+        path,
+        timeout=10.0,
+        isolation_level=None if read_only else "",
+    )
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("PRAGMA journal_mode = WAL")
-    db.execute("PRAGMA synchronous = NORMAL")
     try:
-        migrate(db)
+        db.execute("PRAGMA busy_timeout = 10000")
+        db.execute("PRAGMA foreign_keys = ON")
+        if read_only:
+            db.execute("PRAGMA query_only = ON")
+        else:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+            if run_migrations:
+                migrate(db)
     except BaseException:
         db.close()
         raise

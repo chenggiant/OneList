@@ -30,6 +30,7 @@ record one history operation, and roll back completely on any failure.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -39,6 +40,12 @@ from xml.etree import ElementTree
 from fastapi import HTTPException
 
 from backend.documents import DocumentError, parse_rich_text, validate_cursor
+from backend.graph import materialize_children, resolve_rank, sequence_rank
+from backend.history import capture_delta
+
+MAX_IMPORT_BYTES = 50 * 1024 * 1024
+XML_DTD_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # Native OPML metadata attributes.  They are ordinary XML attributes so any
 # standards-compliant OPML reader can ignore them.
@@ -85,8 +92,9 @@ def _local_name(tag: str) -> str:
 
 
 def _xml_attr(name: str, value: str) -> str:
+    cleaned = ILLEGAL_XML_CHARS_RE.sub("", value)
     escaped = (
-        value.replace("&", "&amp;")
+        cleaned.replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace('"', "&quot;")
@@ -180,7 +188,10 @@ def parse_plain(text: str, root_id: str = "home") -> ImportPlan:
     """Parse indented plain text into a validated import plan."""
     if not isinstance(text, str):
         raise HTTPException(422, "Plain text is required")
-    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > MAX_IMPORT_BYTES or len(text.encode("utf-8")) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Import payload exceeds 50 MB limit")
+    cleaned = ILLEGAL_XML_CHARS_RE.sub("", text)
+    normalized = cleaned.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     items: list[tuple[int, str]] = []
     for raw_line in normalized.splitlines():
         index = 0
@@ -274,6 +285,12 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
     """Parse standard or native LoomTree OPML into a validated import plan."""
     if not isinstance(xml, str):
         raise HTTPException(422, "OPML is required")
+    if len(xml) > MAX_IMPORT_BYTES or len(xml.encode("utf-8")) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Import payload exceeds 50 MB limit")
+    if XML_DTD_ENTITY_RE.search(xml):
+        raise HTTPException(422, "XML DTD and entity declarations are not allowed")
+    if ILLEGAL_XML_CHARS_RE.search(xml):
+        raise HTTPException(422, "OPML contains illegal XML control characters")
     try:
         root = ElementTree.fromstring(xml)
     except (ElementTree.ParseError, ValueError) as error:
@@ -759,7 +776,7 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<opml version="2.0">',
-        "<head><title>LoomTree</title></head>",
+        "<head><title>OneList</title></head>",
         "<body>",
     ]
     seen: set[str] = set()
@@ -828,6 +845,212 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
     return "".join(parts)
 
 
+def _append_ranks(existing_ranks: set[str], count: int) -> list[str]:
+    if count <= 0:
+        return []
+    prefix = (max(existing_ranks) + "z") if existing_ranks else ""
+    used = set(existing_ranks)
+    result: list[str] = []
+    for index in range(count):
+        candidate = prefix + sequence_rank(index, count)
+        if candidate in used:
+            candidate = resolve_rank(used, candidate)
+        used.add(candidate)
+        result.append(candidate)
+    return result
+
+
+def _remap_colliding_ids(db: Any, plan: ImportPlan, root_id: str) -> ImportPlan:
+    existing_nodes = {row["id"] for row in db.execute("SELECT id FROM nodes").fetchall()}
+    existing_edges = {row["id"] for row in db.execute("SELECT id FROM child_edges").fetchall()}
+    existing_placements = {row["id"] for row in db.execute("SELECT id FROM placements").fetchall()}
+
+    node_map: dict[str, str] = {}
+    used_nodes = set(existing_nodes)
+    for node in plan.nodes:
+        old_id = node["id"]
+        if old_id in used_nodes:
+            new_id = _new_id()
+            while new_id in used_nodes:
+                new_id = _new_id()
+            node_map[old_id] = new_id
+            used_nodes.add(new_id)
+        else:
+            node_map[old_id] = old_id
+            used_nodes.add(old_id)
+
+    edge_map: dict[str, str] = {}
+    used_edges = set(existing_edges)
+    for edge in plan.edges:
+        old_id = edge["id"]
+        if old_id in used_edges:
+            new_id = _new_id()
+            while new_id in used_edges:
+                new_id = _new_id()
+            edge_map[old_id] = new_id
+            used_edges.add(new_id)
+        else:
+            edge_map[old_id] = old_id
+            used_edges.add(old_id)
+
+    placement_map: dict[str, str] = {}
+    used_placements = set(existing_placements) | {root_id}
+    for placement in plan.placements:
+        old_id = placement["id"]
+        if old_id in used_placements:
+            new_id = _new_id()
+            while new_id in used_placements:
+                new_id = _new_id()
+            placement_map[old_id] = new_id
+            used_placements.add(new_id)
+        else:
+            placement_map[old_id] = old_id
+            used_placements.add(old_id)
+
+    def remap_marks(doc: dict[str, Any]) -> dict[str, Any]:
+        marks = []
+        for mark in doc.get("marks", []):
+            if mark.get("kind") == "reference" and mark.get("target") in node_map:
+                marks.append({**mark, "target": node_map[mark["target"]]})
+            else:
+                marks.append(dict(mark))
+        return {"text": doc["text"], "marks": marks}
+
+    new_nodes = [
+        {
+            **node,
+            "id": node_map[node["id"]],
+            "text": remap_marks(node["text"]),
+            "note": remap_marks(node["note"]),
+        }
+        for node in plan.nodes
+    ]
+    new_edges = [
+        {
+            **edge,
+            "id": edge_map[edge["id"]],
+            "parentNodeId": node_map[edge["parentNodeId"]],
+            "childNodeId": node_map[edge["childNodeId"]],
+        }
+        for edge in plan.edges
+    ]
+    new_placements = [
+        {
+            **placement,
+            "id": placement_map[placement["id"]],
+            "parentPlacementId": (
+                placement_map[placement["parentPlacementId"]]
+                if placement["parentPlacementId"] is not None
+                else None
+            ),
+            "nodeId": node_map[placement["nodeId"]],
+            "childEdgeId": (
+                edge_map[placement["childEdgeId"]]
+                if placement["childEdgeId"] is not None
+                else None
+            ),
+        }
+        for placement in plan.placements
+    ]
+    new_backlinks: dict[str, list[dict[str, Any]]] | None = None
+    if plan.backlinks is not None:
+        new_backlinks = {}
+        for source_id, entries in plan.backlinks.items():
+            mapped_source = node_map.get(source_id, source_id)
+            new_backlinks[mapped_source] = [
+                {
+                    **entry,
+                    "target_node_id": node_map.get(entry["target_node_id"], entry["target_node_id"]),
+                }
+                for entry in entries
+            ]
+    return ImportPlan(new_nodes, new_edges, new_placements, new_backlinks)
+
+
+def insert_clean_plan_in_db(
+    db: Any,
+    plan: ImportPlan,
+    *,
+    rebuild_backlinks: Callable[[Any, str], None],
+    root_id: str,
+    timestamp: str | None = None,
+) -> None:
+    ts = timestamp or _now()
+    db.executemany(
+        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                node["id"],
+                json.dumps(node["text"]),
+                json.dumps(node["note"]),
+                node["completedAt"],
+                node["layoutMode"],
+                ts,
+                ts,
+            )
+            for node in plan.nodes
+        ],
+    )
+    db.executemany(
+        "INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                edge["id"],
+                edge["parentNodeId"],
+                edge["childNodeId"],
+                edge["rank"],
+                ts,
+                ts,
+            )
+            for edge in plan.edges
+        ],
+    )
+    db.executemany(
+        "INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, "
+        "is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                placement["id"],
+                placement["parentPlacementId"] if placement["parentPlacementId"] is not None else root_id,
+                placement["nodeId"],
+                placement["childEdgeId"],
+                placement["kind"],
+                placement["rank"],
+                int(bool(placement["collapsed"])),
+                ts,
+                ts,
+            )
+            for placement in plan.placements
+        ],
+    )
+    db.execute("DELETE FROM backlinks")
+    for node in plan.nodes:
+        node_id = node["id"]
+        if plan.backlinks is not None and node_id in plan.backlinks:
+            db.executemany(
+                "INSERT INTO backlinks(source_node_id, target_node_id, start_offset, "
+                "end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        node_id,
+                        entry["target_node_id"],
+                        entry["start_offset"],
+                        entry["end_offset"],
+                        entry["display_text"],
+                    )
+                    for entry in plan.backlinks[node_id]
+                ],
+            )
+        else:
+            text = node["text"]["text"]
+            if "[[" in text or any(
+                mark.get("kind") == "reference" for mark in node["text"]["marks"]
+            ):
+                rebuild_backlinks(db, node_id)
+
+
 def _execute_import(
     plan: ImportPlan,
     *,
@@ -837,123 +1060,257 @@ def _execute_import(
     history_payload: Callable[[Any, dict[str, Any]], str],
     rebuild_backlinks: Callable[[Any, str], None],
     root_id: str,
+    mode: str = "clean",
+    parent_placement_id: str | None = None,
+    on_history_written: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
+    if mode not in {"clean", "append"}:
+        raise HTTPException(422, "Invalid import mode")
+    if parent_placement_id is not None and (not isinstance(parent_placement_id, str) or not parent_placement_id.strip()):
+        raise HTTPException(422, "Invalid parentPlacementId")
     timestamp = _now()
     with transaction() as db:
-        has_content = (
-            db.execute("SELECT 1 FROM nodes LIMIT 1").fetchone()
-            or db.execute("SELECT 1 FROM child_edges LIMIT 1").fetchone()
-            or db.execute("SELECT 1 FROM placements WHERE kind <> 'root' LIMIT 1").fetchone()
-        )
-        if has_content:
-            raise HTTPException(409, "Import requires a clean workspace")
+        if mode == "clean":
+            has_content = (
+                db.execute("SELECT 1 FROM nodes LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM child_edges LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM placements WHERE kind <> 'root' LIMIT 1").fetchone()
+            )
+            if has_content:
+                raise HTTPException(409, "Import requires a clean workspace")
 
-        before_snapshot = snapshot(db)
-        before_payload = history_payload(db, before_snapshot)
+            insert_clean_plan_in_db(
+                db,
+                plan,
+                rebuild_backlinks=rebuild_backlinks,
+                root_id=root_id,
+                timestamp=timestamp,
+            )
 
-        db.executemany(
-            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    node["id"],
-                    json.dumps(node["text"]),
-                    json.dumps(node["note"]),
-                    node["completedAt"],
-                    node["layoutMode"],
-                    timestamp,
-                    timestamp,
-                )
-                for node in plan.nodes
-            ],
-        )
-        db.executemany(
-            "INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    edge["id"],
-                    edge["parentNodeId"],
-                    edge["childNodeId"],
-                    edge["rank"],
-                    timestamp,
-                    timestamp,
-                )
-                for edge in plan.edges
-            ],
-        )
-        db.executemany(
-            "INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, "
-            "is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    placement["id"],
-                    placement["parentPlacementId"] if placement["parentPlacementId"] is not None else root_id,
-                    placement["nodeId"],
-                    placement["childEdgeId"],
-                    placement["kind"],
-                    placement["rank"],
-                    int(bool(placement["collapsed"])),
-                    timestamp,
-                    timestamp,
-                )
+            after_snapshot = snapshot(db)
+            snapshot_placements = {placement["id"]: placement for placement in after_snapshot["placements"]}
+            ordered_placements = [
+                snapshot_placements.pop(placement["id"])
                 for placement in plan.placements
-            ],
-        )
-        db.execute("DELETE FROM backlinks")
-        for node in plan.nodes:
-            node_id = node["id"]
-            if plan.backlinks is not None and node_id in plan.backlinks:
-                db.executemany(
-                    "INSERT INTO backlinks(source_node_id, target_node_id, start_offset, "
-                    "end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (
-                            node_id,
-                            entry["target_node_id"],
-                            entry["start_offset"],
-                            entry["end_offset"],
-                            entry["display_text"],
-                        )
-                        for entry in plan.backlinks[node_id]
-                    ],
-                )
-            else:
-                text = node["text"]["text"]
-                if "[[" in text or any(
-                    mark.get("kind") == "reference" for mark in node["text"]["marks"]
-                ):
-                    rebuild_backlinks(db, node_id)
+                if placement["id"] in snapshot_placements
+            ]
+            ordered_placements.extend(snapshot_placements.values())
+            non_root_placements = [p for p in ordered_placements if p.get("kind") != "root"]
+            links = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT source_node_id, target_node_id, start_offset, end_offset, display_text FROM backlinks"
+                ).fetchall()
+            ]
+            forward_delta = {
+                "format": "delta",
+                "nodes": {"upsert": after_snapshot["nodes"], "delete": []},
+                "edges": {"upsert": after_snapshot["edges"], "delete": []},
+                "placements": {"upsert": non_root_placements, "delete": []},
+                "backlinks": {"deleteSources": [], "delete": [], "insert": links},
+                "attachments": {"upsert": [], "delete": []},
+                "starredItems": {"upsert": [], "delete": []},
+            }
+            inverse_delta = {
+                "format": "delta",
+                "nodes": {"upsert": [], "delete": [node["id"] for node in after_snapshot["nodes"]]},
+                "edges": {"upsert": [], "delete": [edge["id"] for edge in after_snapshot["edges"]]},
+                "placements": {
+                    "upsert": [],
+                    "delete": [placement["id"] for placement in reversed(non_root_placements)],
+                },
+                "backlinks": {"deleteSources": [node["id"] for node in after_snapshot["nodes"]], "delete": [], "insert": []},
+                "attachments": {"upsert": [], "delete": []},
+                "starredItems": {"upsert": [], "delete": []},
+            }
+            first_top_level = next(
+                (placement["id"] for placement in plan.placements if placement["parentPlacementId"] is None),
+                root_id,
+            )
+            before_cursor = {"placementId": root_id, "start": 0, "end": 0}
+            after_cursor = {"placementId": first_top_level, "start": 0, "end": 0}
+        else:
+            target_parent_id = parent_placement_id or root_id
+            target_parent = db.execute(
+                "SELECT id, kind, node_id FROM placements WHERE id = ?",
+                (target_parent_id,),
+            ).fetchone()
+            if not target_parent:
+                raise HTTPException(400, "Unknown parent placement")
 
-        after_snapshot = snapshot(db)
-        # Keep forward placements parent-first so history restore inserts a
-        # deep imported chain in one pass instead of rescanning remaining rows.
-        snapshot_placements = {placement["id"]: placement for placement in after_snapshot["placements"]}
-        ordered_placements = [
-            snapshot_placements.pop(placement["id"])
-            for placement in plan.placements
-            if placement["id"] in snapshot_placements
-        ]
-        ordered_placements.extend(snapshot_placements.values())
-        forward_snapshot = {**after_snapshot, "placements": ordered_placements}
+            remapped = _remap_colliding_ids(db, plan, root_id)
+            top_indices = [
+                idx for idx, p in enumerate(remapped.placements) if p["parentPlacementId"] is None
+            ]
+            first_top_level = (
+                remapped.placements[top_indices[0]]["id"] if top_indices else target_parent_id
+            )
+            with capture_delta(db) as recorder:
+                if remapped.nodes:
+                    db.executemany(
+                        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (
+                                node["id"],
+                                json.dumps(node["text"]),
+                                json.dumps(node["note"]),
+                                node["completedAt"],
+                                node["layoutMode"],
+                                timestamp,
+                                timestamp,
+                            )
+                            for node in remapped.nodes
+                        ],
+                    )
+                extra_edges: list[dict[str, Any]] = []
+                placements_to_insert = [dict(p) for p in remapped.placements]
+                if target_parent["kind"] == "root":
+                    existing_ranks = {
+                        row["rank"]
+                        for row in db.execute(
+                            "SELECT rank FROM placements WHERE parent_placement_id = ?",
+                            (target_parent_id,),
+                        ).fetchall()
+                    }
+                    new_ranks = _append_ranks(existing_ranks, len(top_indices))
+                    for rank_val, idx in zip(new_ranks, top_indices):
+                        placements_to_insert[idx]["parentPlacementId"] = target_parent_id
+                        placements_to_insert[idx]["kind"] = "mirror"
+                        placements_to_insert[idx]["childEdgeId"] = None
+                        placements_to_insert[idx]["rank"] = rank_val
+                else:
+                    parent_node_id = target_parent["node_id"]
+                    if not parent_node_id:
+                        raise HTTPException(400, "Invalid parent placement")
+                    existing_ranks = {
+                        row["rank"]
+                        for row in db.execute(
+                            "SELECT rank FROM child_edges WHERE parent_node_id = ?",
+                            (parent_node_id,),
+                        ).fetchall()
+                    }
+                    existing_ranks.update(
+                        row["rank"]
+                        for row in db.execute(
+                            "SELECT child.rank FROM placements child "
+                            "JOIN placements parent ON parent.id = child.parent_placement_id "
+                            "WHERE parent.node_id = ?",
+                            (parent_node_id,),
+                        ).fetchall()
+                    )
+                    new_ranks = _append_ranks(existing_ranks, len(top_indices))
+                    seen_parent_child: set[str] = set()
+                    for rank_val, idx in zip(new_ranks, top_indices):
+                        child_node_id = placements_to_insert[idx]["nodeId"]
+                        if child_node_id in seen_parent_child:
+                            placements_to_insert[idx]["parentPlacementId"] = target_parent_id
+                            placements_to_insert[idx]["kind"] = "mirror"
+                            placements_to_insert[idx]["childEdgeId"] = None
+                            placements_to_insert[idx]["rank"] = rank_val
+                        else:
+                            seen_parent_child.add(child_node_id)
+                            edge_id = _new_id()
+                            extra_edges.append(
+                                {
+                                    "id": edge_id,
+                                    "parentNodeId": parent_node_id,
+                                    "childNodeId": child_node_id,
+                                    "rank": rank_val,
+                                }
+                            )
+                            placements_to_insert[idx]["parentPlacementId"] = target_parent_id
+                            placements_to_insert[idx]["kind"] = "edge"
+                            placements_to_insert[idx]["childEdgeId"] = edge_id
+                            placements_to_insert[idx]["rank"] = rank_val
+
+                all_edges = [*remapped.edges, *extra_edges]
+                if all_edges:
+                    db.executemany(
+                        "INSERT INTO child_edges(id, parent_node_id, child_node_id, rank, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            (
+                                edge["id"],
+                                edge["parentNodeId"],
+                                edge["childNodeId"],
+                                edge["rank"],
+                                timestamp,
+                                timestamp,
+                            )
+                            for edge in all_edges
+                        ],
+                    )
+                if placements_to_insert:
+                    db.executemany(
+                        "INSERT INTO placements(id, parent_placement_id, node_id, child_edge_id, kind, rank, "
+                        "is_collapsed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (
+                                placement["id"],
+                                placement["parentPlacementId"],
+                                placement["nodeId"],
+                                placement["childEdgeId"],
+                                placement["kind"],
+                                placement["rank"],
+                                int(bool(placement["collapsed"])),
+                                timestamp,
+                                timestamp,
+                            )
+                            for placement in placements_to_insert
+                        ],
+                    )
+                if target_parent["kind"] != "root" and target_parent["node_id"]:
+                    parent_node_id = target_parent["node_id"]
+                    for occ in db.execute(
+                        "SELECT id FROM placements WHERE node_id = ? AND id <> ? ORDER BY id",
+                        (parent_node_id, target_parent_id),
+                    ).fetchall():
+                        materialize_children(db, parent_node_id, occ["id"], timestamp)
+
+                for node in remapped.nodes:
+                    node_id = node["id"]
+                    if remapped.backlinks is not None and node_id in remapped.backlinks:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO backlinks(source_node_id, target_node_id, start_offset, "
+                            "end_offset, display_text) VALUES (?, ?, ?, ?, ?)",
+                            [
+                                (
+                                    node_id,
+                                    entry["target_node_id"],
+                                    entry["start_offset"],
+                                    entry["end_offset"],
+                                    entry["display_text"],
+                                )
+                                for entry in remapped.backlinks[node_id]
+                            ],
+                        )
+                    else:
+                        text = node["text"]["text"]
+                        if "[[" in text or any(
+                            mark.get("kind") == "reference" for mark in node["text"]["marks"]
+                        ):
+                            rebuild_backlinks(db, node_id)
+
+            forward_delta = recorder.forward
+            inverse_delta = recorder.inverse
+            after_snapshot = snapshot(db)
+            before_cursor = {"placementId": target_parent_id, "start": 0, "end": 0}
+            after_cursor = {"placementId": first_top_level, "start": 0, "end": 0}
+
         last_sequence = db.execute(
             "SELECT applied_sequence FROM history_state WHERE singleton = 1"
         ).fetchone()["applied_sequence"]
+        db.execute("DELETE FROM operation_typing WHERE sequence > ?", (last_sequence,))
         db.execute("DELETE FROM operations WHERE sequence > ?", (last_sequence,))
-        first_top_level = next(
-            (placement["id"] for placement in plan.placements if placement["parentPlacementId"] is None),
-            root_id,
-        )
-        before_cursor = {"placementId": root_id, "start": 0, "end": 0}
-        after_cursor = {"placementId": first_top_level, "start": 0, "end": 0}
         db.execute(
             "INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, "
             "before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 _new_id(),
                 command_name,
-                history_payload(db, forward_snapshot),
-                before_payload,
+                json.dumps(forward_delta),
+                json.dumps(inverse_delta),
                 json.dumps(before_cursor),
                 json.dumps(after_cursor),
                 timestamp,
@@ -961,6 +1318,8 @@ def _execute_import(
         )
         sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
         db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
+        if on_history_written is not None:
+            on_history_written(db)
         return after_snapshot
 
 
@@ -972,9 +1331,12 @@ def import_plain(
     history_payload: Callable[[Any, dict[str, Any]], str],
     rebuild_backlinks: Callable[[Any, str], None],
     root_id: str = "home",
+    on_history_written: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(body, dict) or not isinstance(body.get("text"), str):
         raise HTTPException(422, "Plain text is required")
+    mode = body.get("mode", "clean")
+    parent_placement_id = body.get("parentPlacementId")
     plan = parse_plain(body["text"], root_id)
     return _execute_import(
         plan,
@@ -984,6 +1346,9 @@ def import_plain(
         history_payload=history_payload,
         rebuild_backlinks=rebuild_backlinks,
         root_id=root_id,
+        mode=mode,
+        parent_placement_id=parent_placement_id,
+        on_history_written=on_history_written,
     )
 
 
@@ -995,9 +1360,12 @@ def import_opml(
     history_payload: Callable[[Any, dict[str, Any]], str],
     rebuild_backlinks: Callable[[Any, str], None],
     root_id: str = "home",
+    on_history_written: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(body, dict) or not isinstance(body.get("opml"), str):
         raise HTTPException(422, "OPML is required")
+    mode = body.get("mode", "clean")
+    parent_placement_id = body.get("parentPlacementId")
     plan = parse_opml(body["opml"], root_id)
     return _execute_import(
         plan,
@@ -1007,4 +1375,7 @@ def import_opml(
         history_payload=history_payload,
         rebuild_backlinks=rebuild_backlinks,
         root_id=root_id,
+        mode=mode,
+        parent_placement_id=parent_placement_id,
+        on_history_written=on_history_written,
     )

@@ -1,6 +1,6 @@
 /**
  * Date tag parsing, formatting (YYYY-MM-DD default), natural-language resolution,
- * and calendar helpers for LoomTree.
+ * and calendar helpers for OneList.
  */
 
 export type DateRange = {
@@ -203,9 +203,12 @@ function resolveWeekday(targetDay: number, modifier: '' | 'next' | 'last', base:
     return formatIsoDate(addDays(base, -diff))
   }
   if (modifier === 'next') {
-    // Next occurrence in the upcoming week (at least 1-7 days ahead; if same or earlier weekday, next week)
+    // Upcoming week's occurrence; if today is the day before (e.g. Saturday -> "next sunday"),
+    // skip tomorrow (+1) and advance to the following week (+8).
     const daysUntilSunday = 7 - current
-    return formatIsoDate(addDays(base, daysUntilSunday + targetDay))
+    let offset = daysUntilSunday + targetDay
+    if (offset <= 1) offset += 7
+    return formatIsoDate(addDays(base, offset))
   }
   const diff = (targetDay - current + 7) % 7
   return formatIsoDate(addDays(base, diff))
@@ -302,7 +305,11 @@ export function parseDateInput(raw: string, now: Date = new Date()): DateRange |
     const left = parseSingleDateExpression(leftRaw, now)
     const right = parseSingleDateExpression(rightRaw, now)
     if (left && right) {
-      return normalizeDateRange(left.date, right.endDate ?? right.date)
+      const leftEnd = left.endDate ?? left.date
+      const rightEnd = right.endDate ?? right.date
+      const startIso = left.date <= right.date ? left.date : right.date
+      const endIso = leftEnd >= rightEnd ? leftEnd : rightEnd
+      return normalizeDateRange(startIso, endIso)
     }
   }
   return parseSingleDateExpression(trimmed, now)
@@ -339,19 +346,28 @@ export function dateRangeHasWeekday(startIso: string, endIso: string | undefined
   return false
 }
 
+const MONTH_RE_SRC =
+  '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?'
+const NUMERIC_RE_SRC = '(?:\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}|\\d{1,2}[-/]\\d{1,2}(?:[-/]\\d{2,4})?)'
+const MONTH_DAY_RE_SRC = `(?:${MONTH_RE_SRC}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?)`
+const DAY_MONTH_RE_SRC = `(?:\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_RE_SRC}(?:,?\\s+\\d{4})?)`
+const RANGE_ENDPOINT_RE_SRC = `(?:${NUMERIC_RE_SRC}|${MONTH_DAY_RE_SRC}|${DAY_MONTH_RE_SRC}|today|tomorrow|yesterday)`
+
 const INLINE_PATTERNS: RegExp[] = [
-  // Date range: `<single> - <single>` (e.g. `today - tomorrow`, `2026-12-23 - 2026-12-30`, `12/23 - 12/30`)
-  /(?:^|\s)((?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?|today|tomorrow|yesterday)\s+-\s+(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?|today|tomorrow|yesterday))$/i,
-  // Relative day offsets: `in 2 days`, `2 days ago`
-  /(?:^|\s)(in\s+\d{1,3}\s+days?|\d{1,3}\s+days?\s+ago)$/i,
+  // Date range: `<single> - <single>` or `<single> to <single>` (e.g. `today - tomorrow`, `today to tomorrow`, `Dec 25 - Dec 30`, `25 Dec - 30 Dec`, `2026-12-23 - 2026-12-30`)
+  new RegExp(`(?:^|\\s)(${RANGE_ENDPOINT_RE_SRC}\\s+(?:-|to)\\s+${RANGE_ENDPOINT_RE_SRC})$`, 'i'),
+  // Relative day offsets & rolling ranges: `in 2 days`, `2 days ago`, `next 7 days`, `last 7 days`
+  /(?:^|\s)(in\s+\d{1,3}\s+days?|\d{1,3}\s+days?\s+ago|(?:next|last)\s+\d{1,3}\s+days?)$/i,
   // Month + Day (+ optional Year): `Dec 25`, `December 25, 2026`, `Jan 5`
-  /(?:^|\s)((?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?)$/i,
+  new RegExp(`(?:^|\\s)(${MONTH_DAY_RE_SRC})$`, 'i'),
+  // Day + Month (+ optional Year): `25 Dec`, `25th December 2026`
+  new RegExp(`(?:^|\\s)(${DAY_MONTH_RE_SRC})$`, 'i'),
   // Two-word natural periods / weekdays: `this week`, `next monday`, `last month`, etc.
   /(?:^|\s)((?:this|next|last)\s+(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun))$/i,
   // Single-word natural dates: `today`, `tomorrow`, `yesterday`
   /(?:^|\s)(today|tomorrow|yesterday)$/i,
   // Numeric dates: `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `MM-DD-YYYY`, `MM/DD/YY`, `MM-DD-YY`, `MM/DD`, `MM-DD`
-  /(?:^|\s)(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?)$/,
+  new RegExp(`(?:^|\\s)(${NUMERIC_RE_SRC})$`),
 ]
 
 /**

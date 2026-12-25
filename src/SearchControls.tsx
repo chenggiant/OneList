@@ -55,6 +55,14 @@ const DATE_FILTER_PRESETS: Array<{ label: string; token: string }> = [
   { label: 'This month', token: 'this month' },
 ]
 
+function hasExternalModalOrDrawer(): boolean {
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"], [role="alertdialog"], dialog[open], [data-testid="shortcuts-drawer"], .wf-shortcuts-drawer',
+    ),
+  )
+}
+
 function operatorTokenAtCaret(raw: string, caret: number) {
   const pos = Math.max(0, Math.min(caret, raw.length))
   const before = raw.slice(0, pos)
@@ -97,7 +105,7 @@ function operatorTokenAtCaret(raw: string, caret: number) {
   }
 
   const pool = negated
-    ? SEARCH_OPERATORS.filter((op) => !op.startsWith('in:')).map((op) => '-' + op)
+    ? SEARCH_OPERATORS.map((op) => '-' + op)
     : [...SEARCH_OPERATORS]
   const items = pool.filter((op) => {
     const candidate = negated ? op.slice(1) : op
@@ -157,6 +165,7 @@ export function SearchControls({
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (hasExternalModalOrDrawer()) return
         event.preventDefault()
         event.stopPropagation()
         setFilterMenuOpen(false)
@@ -259,21 +268,36 @@ export function SearchControls({
                 event.preventDefault()
                 choose(suggestions[active])
               } else if (event.key === 'Escape') {
+                if (hasExternalModalOrDrawer()) return
                 event.preventDefault()
                 event.stopPropagation()
                 event.nativeEvent.stopPropagation()
                 setDismissedValue(value)
               }
             } else if (event.key === 'Escape') {
-              event.preventDefault()
-              event.stopPropagation()
-              event.nativeEvent.stopPropagation()
+              if (hasExternalModalOrDrawer()) return
               if (filterMenuOpen) {
+                event.preventDefault()
+                event.stopPropagation()
+                event.nativeEvent.stopPropagation()
                 setFilterMenuOpen(false)
                 return
               }
-              if (value) update('')
-              event.currentTarget.blur()
+              if (value) {
+                event.preventDefault()
+                update('')
+                event.currentTarget.blur()
+                return
+              }
+              // Search is empty/inactive: let Escape bubble so external modals, drawers,
+              // or selection handlers can process it; blur only if nothing handled it.
+              const nativeEvent = event.nativeEvent
+              const target = event.currentTarget
+              queueMicrotask(() => {
+                if (!nativeEvent.defaultPrevented && document.activeElement === target) {
+                  target.blur()
+                }
+              })
             }
           }}
         />
@@ -317,6 +341,28 @@ export function SearchControls({
           </button>
         )}
       </div>
+      {filterTokens.length > 0 && (
+        <div className="search-filters" data-testid="search-filters" aria-label="Active search filters">
+          {filterTokens.map(({ token, index }) => (
+            <button
+              type="button"
+              className={
+                'filter-pill query-pill '
+                + token.kind
+                + (token.kind === 'excludedInNote' || token.kind === 'excludedDate' ? ' excluded' : '')
+              }
+              data-testid="query-pill"
+              data-token={token.raw}
+              aria-label={'Remove filter ' + token.raw}
+              key={token.start + token.raw}
+              onClick={() => update(removeQueryToken(value, index))}
+            >
+              {token.raw}
+              <Icon name="close" size={11} />
+            </button>
+          ))}
+        </div>
+      )}
       <button
         type="button"
         className={'wf-icon-btn completion-pill' + (showCompleted ? ' active' : '')}
@@ -428,24 +474,6 @@ export function SearchControls({
           ))}
         </div>
       )}
-      {filterTokens.length > 0 && (
-        <div className="search-filters" data-testid="search-filters" aria-label="Active search filters">
-          {filterTokens.map(({ token, index }) => (
-            <button
-              type="button"
-              className={'filter-pill query-pill ' + token.kind}
-              data-testid="query-pill"
-              data-token={token.raw}
-              aria-label={'Remove filter ' + token.raw}
-              key={token.start + token.raw}
-              onClick={() => update(removeQueryToken(value, index))}
-            >
-              {token.raw}
-              <Icon name="close" size={11} />
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   )
 }
@@ -506,8 +534,8 @@ type SearchPreviewProps = {
 }
 
 export function SearchPreview({ node, query, onFilter }: SearchPreviewProps) {
-  const textParts = useMemo(() => highlight(node.text.text, query), [node.text.text, query])
-  const noteParts = useMemo(() => highlight(node.note.text, query), [node.note.text, query])
+  const textParts = useMemo(() => highlight(node.text.text, query, 'text'), [node.text.text, query])
+  const noteParts = useMemo(() => highlight(node.note.text, query, 'note'), [node.note.text, query])
   if (!hasPositiveTerms(query)) return null
   const textHit = textParts.some((part) => part.hit)
   const noteHit = noteParts.some((part) => part.hit)

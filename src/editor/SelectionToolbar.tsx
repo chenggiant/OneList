@@ -50,6 +50,7 @@ export function SelectionToolbar({ nodes, linkTriggerToken = 0, onFormat, onLink
     const content = anchor?.closest<HTMLElement>('[data-testid="node-content"]')
     if (!content || content !== focus?.closest<HTMLElement>('[data-testid="node-content"]')) return null
     const row = content.closest<HTMLElement>('[data-placement-id]')
+    if (row?.dataset.nodeType === 'code-block') return null
     const placementId = row?.dataset.placementId
     const nodeId = row?.dataset.nodeId
     if (!placementId || !nodeId) return null
@@ -107,12 +108,33 @@ export function SelectionToolbar({ nodes, linkTriggerToken = 0, onFormat, onLink
     const onPointerDown = (event: globalThis.PointerEvent) => {
       const target = event.target
       if (target instanceof Element && toolbarRef.current?.contains(target)) return
+      linkOpenRef.current = false
       setLinkOpen(false)
       setError('')
+      queueMicrotask(() => {
+        const next = readSelection()
+        if (!next) setSelection(null)
+      })
     }
     document.addEventListener('pointerdown', onPointerDown)
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [linkOpen])
+
+  useEffect(() => {
+    if (!selection || linkOpen) return
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      event.preventDefault()
+      event.stopPropagation()
+      const domSelection = window.getSelection()
+      if (domSelection && !domSelection.isCollapsed) {
+        domSelection.collapseToEnd()
+      }
+      setSelection(null)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [selection, linkOpen])
 
   useEffect(() => {
     if (linkTriggerToken === lastLinkTokenRef.current) return
@@ -120,6 +142,7 @@ export function SelectionToolbar({ nodes, linkTriggerToken = 0, onFormat, onLink
     const fresh = readSelection() ?? selection
     if (!fresh) return
     const node = nodes.get(fresh.nodeId)
+    if (node?.layoutMode === 'code') return
     const existing = node ? activeLinkInRange(node.text, fresh.start, fresh.end) : null
     setSelection(fresh)
     setUrl(existing?.href ?? '')
@@ -297,6 +320,13 @@ export function SelectionToolbar({ nodes, linkTriggerToken = 0, onFormat, onLink
             onKeyDown={event => {
               if (event.key === 'Escape') {
                 event.preventDefault()
+                event.stopPropagation()
+                closeLinkForm(true)
+                return
+              }
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+                event.preventDefault()
+                event.stopPropagation()
                 closeLinkForm(true)
               }
             }}

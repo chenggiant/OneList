@@ -1,47 +1,95 @@
-import type { Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from './domain'
-import { workspaceIndex, type Row, type WorkspaceIndex } from './workspace'
-import { buildTitleIndex, normalizeMarks, reconcileReferencesWithIndex } from './editor/richText'
-import { extractTokens } from './search'
+import type { Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from './domain.ts'
+import { placementStats, workspaceIndex, type Row, type WorkspaceIndex } from './workspace.ts'
+import { buildTitleIndex, normalizeMarks, reconcileReferencesWithIndex } from './editor/richText.ts'
+import { extractTokens } from './search.ts'
+
+export type DisplayDocLookup = Pick<ReadonlyMap<NodeId, RichText>, 'get' | 'has'>
 
 export type WorkspaceDerived = {
   index: WorkspaceIndex
-  titleIndex: Map<string, Node>
+  readonly titleIndex: Map<string, Node>
   occurrenceCounts: Map<NodeId, number>
   childCounts: Map<PlacementId, number>
-  displayDocs: Map<NodeId, RichText>
+  displayDocs: DisplayDocLookup
+}
+
+const plainDisplayDocCache = new WeakMap<RichText, RichText>()
+const titleIndexCache = new WeakMap<Node[], Map<string, Node>>()
+
+function getTitleIndex(nodes: Node[]): Map<string, Node> {
+  const cached = titleIndexCache.get(nodes)
+  if (cached) return cached
+  const built = buildTitleIndex(nodes)
+  titleIndexCache.set(nodes, built)
+  return built
+}
+
+function appendInlineTokenMarks(doc: RichText): RichText {
+  if (!doc.text.includes('#') && !doc.text.includes('@')) return doc
+  const extracted = extractTokens(doc.text)
+  if (extracted.tokens.length === 0) return doc
+  const extra: Mark[] = extracted.tokens.map(token => ({
+    kind: token.kind,
+    start: token.start,
+    end: token.end,
+    value: token.raw,
+  }))
+  return { text: doc.text, marks: normalizeMarks([...doc.marks, ...extra], doc.text.length) }
+}
+
+function needsReferenceReconcile(doc: RichText): boolean {
+  if (doc.text.includes('[[')) return true
+  for (let i = 0; i < doc.marks.length; i++) {
+    if (doc.marks[i].kind === 'reference') return true
+  }
+  return false
 }
 
 export function deriveWorkspace(workspace: Workspace): WorkspaceDerived {
   const index = workspaceIndex(workspace)
-  const titleIndex = buildTitleIndex(index.nodes.values())
-  const occurrenceCounts = new Map<NodeId, number>()
-  for (const placement of workspace.placements) {
-    if (!placement.nodeId) continue
-    occurrenceCounts.set(placement.nodeId, (occurrenceCounts.get(placement.nodeId) ?? 0) + 1)
+  const stats = placementStats(workspace)
+  const nodesList = workspace.nodes
+  let lazyTitleIndex: Map<string, Node> | null = null
+  const resolveTitleIndex = () => {
+    if (!lazyTitleIndex) lazyTitleIndex = getTitleIndex(nodesList)
+    return lazyTitleIndex
   }
-  const childCounts = new Map<PlacementId, number>()
-  for (const [parentId, kids] of index.childrenByParent) childCounts.set(parentId, kids.length)
-  const displayDocs = new Map<NodeId, RichText>()
-  for (const node of index.nodes.values()) {
-    let doc = node.text
-    if (doc.marks.length > 0 || doc.text.includes('[[')) {
-      doc = reconcileReferencesWithIndex(doc, titleIndex)
-    }
-    if (doc.text.includes('#') || doc.text.includes('@')) {
-      const extracted = extractTokens(doc.text)
-      if (extracted.tokens.length > 0) {
-        const extra: Mark[] = extracted.tokens.map(token => ({
-          kind: token.kind,
-          start: token.start,
-          end: token.end,
-          value: token.raw,
-        }))
-        doc = { text: doc.text, marks: normalizeMarks([...doc.marks, ...extra], doc.text.length) }
+  const perDerivedCache = new Map<NodeId, RichText>()
+  const displayDocs: DisplayDocLookup = {
+    has(nodeId: NodeId): boolean {
+      return index.nodes.has(nodeId)
+    },
+    get(nodeId: NodeId): RichText | undefined {
+      const hit = perDerivedCache.get(nodeId)
+      if (hit !== undefined) return hit
+      const node = index.nodes.get(nodeId)
+      if (!node) return undefined
+      const rawDoc = node.text
+      let doc: RichText
+      if (needsReferenceReconcile(rawDoc)) {
+        doc = appendInlineTokenMarks(reconcileReferencesWithIndex(rawDoc, resolveTitleIndex()))
+      } else {
+        const plainCached = plainDisplayDocCache.get(rawDoc)
+        if (plainCached !== undefined) {
+          doc = plainCached
+        } else {
+          doc = appendInlineTokenMarks(rawDoc)
+          plainDisplayDocCache.set(rawDoc, doc)
+        }
       }
-    }
-    displayDocs.set(node.id, doc)
+      perDerivedCache.set(nodeId, doc)
+      return doc
+    },
   }
-  return { index, titleIndex, occurrenceCounts, childCounts, displayDocs }
+  return {
+    index,
+    get titleIndex() {
+      return resolveTitleIndex()
+    },
+    occurrenceCounts: stats.occurrenceCounts,
+    childCounts: stats.childCounts,
+    displayDocs,
+  }
 }
 
 function sameMark(a: Mark, b: Mark): boolean {

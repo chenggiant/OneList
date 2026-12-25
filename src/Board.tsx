@@ -336,13 +336,14 @@ export const Board = memo(function Board({
       {boardMode && !includedIds && (
         <button
           type="button"
-          className="board-add-column"
+          className={columns.length === 0 ? 'board-add-column board-add-column-empty' : 'board-add-column'}
           data-testid="add-column"
           aria-label="Add column"
           title="Add column"
           onClick={() => onAddChild(boardPlacement.id)}
         >
           <Icon name="plus" size={18} />
+          {columns.length === 0 && <span>Add column</span>}
         </button>
       )}
     </div>

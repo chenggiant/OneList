@@ -181,7 +181,15 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
         event.preventDefault()
         if (!busy) close()
       }}
-      onKeyDown={(event) => trapTabKey(event, dialogRef.current)}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!busy) close()
+          return
+        }
+        trapTabKey(event, dialogRef.current)
+      }}
       onClick={(event) => {
         if (event.target === dialogRef.current && !busy) close()
       }}
@@ -189,8 +197,15 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
       <div className="sheet interchange-sheet">
         <header>
           <strong>Import and export</strong>
-          <button type="button" title="Close" aria-label="Close" disabled={busy} onClick={close}>
-            ×
+          <button
+            type="button"
+            className="wf-icon-btn"
+            title="Close"
+            aria-label="Close"
+            disabled={busy}
+            onClick={close}
+          >
+            <Icon name="close" size={16} />
           </button>
         </header>
 
@@ -245,6 +260,9 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
                 onChange={handleFile}
               />
             </div>
+            <p className="interchange-warning" role="note">
+              Importing into a clean workspace replaces existing outline data once cleared. Export a backup below before overwriting data you want to keep.
+            </p>
             <div className="interchange-actions">
               <button className="primary" type="submit" data-testid="interchange-import" disabled={busy || !content.trim()}>
                 Import

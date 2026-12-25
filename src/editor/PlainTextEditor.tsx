@@ -36,10 +36,10 @@ export function parsePastedLines(raw: string): PastedLine[] {
     nonEmpty.push({ text: stripped || trimmed, spaces })
   }
   if (nonEmpty.length < 2) return []
-  const minSpaces = Math.min(...nonEmpty.map(item => item.spaces))
+  const stops = [...new Set(nonEmpty.map(item => item.spaces))].sort((a, b) => a - b)
   return nonEmpty.map(item => ({
     text: item.text,
-    indent: Math.floor((item.spaces - minSpaces) / 2),
+    indent: stops.indexOf(item.spaces),
   }))
 }
 
@@ -95,7 +95,7 @@ export function mirrorQuery(text: string, caret: number) {
 
 export function slashQuery(text: string, caret: number) {
   const prefix = text.slice(0, caret)
-  const match = /(?:^|\s)(\/([a-zA-Z]*(?: [a-zA-Z]*)?))$/.exec(prefix)
+  const match = /(?:^|\s)(\/((?:[a-zA-Z]+(?: [a-zA-Z]*)?)?))$/.exec(prefix)
   if (!match) return null
   const raw = match[1]
   const cmd = match[2]
@@ -128,11 +128,17 @@ export function syncPlainContentDom(element: HTMLElement, text: string, isCodeBl
     }
     return
   }
+  const focused = document.activeElement === element
+  const saved = focused ? selectionOffset() : null
   element.textContent = text
   if (needsSentinel) {
     const br = document.createElement('br')
     br.dataset.codeSentinel = 'true'
     element.appendChild(br)
+  }
+  if (saved) {
+    const placementId = element.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
+    if (placementId) restoreCaret(placementId, saved.start, saved.end)
   }
 }
 
@@ -155,6 +161,8 @@ export function PlainTextEditor({
 }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const composing = useRef(false)
+  const lastCompositionEndRef = useRef(0)
+  const preCompositionTextRef = useRef(text)
   const before = useRef<{ start: number; end: number } | undefined>(undefined)
 
   useLayoutEffect(() => {
@@ -234,7 +242,11 @@ export function PlainTextEditor({
       onBeforeInput={() => { if (!composing.current) before.current = selectionOffset() }}
       onKeyDown={event => {
         if (!composing.current) before.current = selectionOffset()
-        onKeyDown(event, composing.current, event.currentTarget.textContent ?? '')
+        const safariPostCompEnter = event.key === 'Enter'
+          && !composing.current
+          && !event.nativeEvent.isComposing
+          && performance.now() - lastCompositionEndRef.current < 80
+        onKeyDown(event, composing.current || safariPostCompEnter, event.currentTarget.textContent ?? '')
       }}
       onKeyUp={event => {
         if (composing.current || event.nativeEvent.isComposing || event.key === 'Escape' || isCodeBlock) return
@@ -248,6 +260,12 @@ export function PlainTextEditor({
         }
         onSuggest?.(value, caret)
       }}
+      onMouseUp={event => {
+        if (composing.current || isCodeBlock) return
+        const value = event.currentTarget.textContent ?? ''
+        const caret = selectionOffset().end
+        publishTextState(value, caret)
+      }}
       onPaste={event => {
         const files = event.clipboardData?.files
         if (files && files.length > 0 && onPasteFiles) {
@@ -255,8 +273,9 @@ export function PlainTextEditor({
           onPasteFiles(Array.from(files))
           return
         }
+        if (!event.clipboardData) return
         if (isCodeBlock) {
-          const raw = (event.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
+          const raw = (event.clipboardData.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
           event.preventDefault()
           const element = event.currentTarget
           const currentValue = element.textContent ?? ''
@@ -270,20 +289,33 @@ export function PlainTextEditor({
           before.current = after
           return
         }
-        if (onPasteLines) {
-          const raw = event.clipboardData?.getData('text/plain') ?? ''
-          if (raw.includes('\n')) {
-            const parsed = parsePastedLines(raw)
-            if (parsed.length >= 2) {
-              event.preventDefault()
-              onPasteLines(parsed)
-            }
+        const raw = event.clipboardData.getData('text/plain') ?? ''
+        if (onPasteLines && raw.includes('\n')) {
+          const parsed = parsePastedLines(raw)
+          if (parsed.length >= 2) {
+            event.preventDefault()
+            onPasteLines(parsed)
+            return
           }
         }
+        event.preventDefault()
+        const single = raw.replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '').replace(/\n+/g, ' ')
+        const element = event.currentTarget
+        const currentValue = element.textContent ?? ''
+        const sel = selectionOffset()
+        const nextValue = currentValue.slice(0, sel.start) + single + currentValue.slice(sel.end)
+        const nextCaret = sel.start + single.length
+        syncPlainContentDom(element, nextValue, false)
+        restoreCaret(placementId, nextCaret, nextCaret)
+        const after = { start: nextCaret, end: nextCaret }
+        onInput(nextValue, sel, after)
+        before.current = after
+        publishTextState(nextValue, nextCaret)
       }}
       onBlur={() => onBlur?.()}
-      onCompositionStart={() => {
+      onCompositionStart={event => {
         composing.current = true
+        preCompositionTextRef.current = event.currentTarget.textContent ?? text
         onLinkQuery(null)
         onMirrorQuery?.(null)
         onSlashQuery?.(null)
@@ -292,9 +324,12 @@ export function PlainTextEditor({
       }}
       onCompositionEnd={event => {
         composing.current = false
+        lastCompositionEndRef.current = performance.now()
         const value = event.currentTarget.textContent ?? ''
         const after = selectionOffset()
-        onInput(value, before.current, after)
+        if (value !== preCompositionTextRef.current || value !== text) {
+          onInput(value, before.current, after)
+        }
         before.current = after
         publishTextState(value, after.end)
       }}

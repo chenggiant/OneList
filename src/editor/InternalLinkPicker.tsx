@@ -1,15 +1,24 @@
 import { useEffect, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import type { Node } from '../domain'
+import type { Node, NodeId } from '../domain'
 import type { LinkQueryState } from './PlainTextEditor'
 
 type Props = {
   query: LinkQueryState
   activeIndex: number
   nodes: Node[]
+  breadcrumbsFor?: (nodeId: NodeId) => string[]
   onActive: (index: number) => void
   onChoose: (node: Node) => void
   onClose: () => void
+}
+
+function matchRank(title: string, needle: string): number {
+  if (!needle) return 0
+  if (title === needle) return 0
+  if (title.startsWith(needle)) return 1
+  if (title.includes(' ' + needle)) return 2
+  return 3
 }
 
 export function linkCandidates(nodes: readonly Node[], current: string, query: string) {
@@ -20,11 +29,14 @@ export function linkCandidates(nodes: readonly Node[], current: string, query: s
     .sort((a, b) => {
       const titleA = (a.text.text || 'Untitled').toLowerCase()
       const titleB = (b.text.text || 'Untitled').toLowerCase()
+      const rankDiff = matchRank(titleA, needle) - matchRank(titleB, needle)
+      if (rankDiff !== 0) return rankDiff
       return titleA.localeCompare(titleB) || a.id.localeCompare(b.id)
     })
+    .slice(0, 30)
 }
 
-export function InternalLinkPicker({ query, activeIndex, nodes, onActive, onChoose, onClose }: Props) {
+export function InternalLinkPicker({ query, activeIndex, nodes, breadcrumbsFor, onActive, onChoose, onClose }: Props) {
   const candidates = useMemo(() => linkCandidates(nodes, query.nodeId, query.query), [nodes, query.nodeId, query.query])
 
   useEffect(() => {
@@ -43,9 +55,9 @@ export function InternalLinkPicker({ query, activeIndex, nodes, onActive, onChoo
     return () => document.removeEventListener('mousedown', onPointer)
   }, [onClose])
 
-  const width = 260
+  const width = 280
   const left = Math.max(8, Math.min(query.rect.left, window.innerWidth - width - 8))
-  const top = Math.min(query.rect.bottom + 4, Math.max(8, window.innerHeight - 240))
+  const top = Math.max(8, Math.min(query.rect.bottom + 4, Math.max(8, window.innerHeight - 240)))
 
   const picker = (
     <div
@@ -58,8 +70,9 @@ export function InternalLinkPicker({ query, activeIndex, nodes, onActive, onChoo
       {candidates.length === 0 && <div className="picker-empty">No matching nodes</div>}
       {candidates.map((node, index) => {
         const title = node.text.text || 'Untitled'
+        const crumbs = breadcrumbsFor ? breadcrumbsFor(node.id) : []
         const selected = index === Math.min(activeIndex, candidates.length - 1)
-        const option = (
+        return (
           <div
             key={node.id}
             className={'picker-option' + (selected ? ' selected' : '')}
@@ -71,10 +84,12 @@ export function InternalLinkPicker({ query, activeIndex, nodes, onActive, onChoo
             onMouseEnter={() => onActive(index)}
             onClick={() => onChoose(node)}
           >
-            {title}
+            <span className="picker-option-title">{title}</span>
+            {crumbs.length > 0 && (
+              <span className="picker-option-crumbs">{crumbs.join(' › ')}</span>
+            )}
           </div>
         )
-        return option
       })}
     </div>
   )

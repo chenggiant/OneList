@@ -1,5 +1,5 @@
 import type { Mark, Node, NodeId, PlacementId, Workspace } from './domain.ts'
-import { workspaceIndex, type Row } from './workspace.ts'
+import { placementStats, workspaceIndex, type Row } from './workspace.ts'
 import {
   dateRangeHasMonth,
   dateRangeHasWeekday,
@@ -13,12 +13,13 @@ import {
 
 export type CompletionOperator = 'completed' | 'incomplete'
 export type PropertyOperator = 'hasNote' | 'hasFile' | 'hasImage' | 'hasDate' | 'isMirror' | 'isBacklinks' | 'isBoard' | 'isCodeBlock'
-export type DateFilter =
+export type DateFilter = (
   | { op: 'range'; start: string; end: string; allowTextFallback?: string }
   | { op: 'month'; month: number }
   | { op: 'before'; date: string }
   | { op: 'after'; date: string }
   | { op: 'weekday'; weekday: number }
+) & { requireDate?: boolean }
 export type QueryTokenKind =
   | 'text'
   | 'tag'
@@ -34,6 +35,7 @@ export type QueryTokenKind =
   | 'excludedProperty'
   | 'excludedDate'
   | 'inNote'
+  | 'excludedInNote'
   | 'or'
   | 'nested'
 
@@ -41,6 +43,7 @@ export type QueryToken = { raw: string; value: string; kind: QueryTokenKind; sta
 export type QueryClause = {
   text: string[]
   noteText: string[]
+  excludedNoteText: string[]
   tags: string[]
   mentions: string[]
   completion: CompletionOperator[]
@@ -184,6 +187,7 @@ function emptyClause(): QueryClause {
   return {
     text: [],
     noteText: [],
+    excludedNoteText: [],
     tags: [],
     mentions: [],
     completion: [],
@@ -203,6 +207,7 @@ function clauseHasTerms(clause: QueryClause): boolean {
   return (
     clause.text.length > 0
     || clause.noteText.length > 0
+    || clause.excludedNoteText.length > 0
     || clause.tags.length > 0
     || clause.mentions.length > 0
     || clause.completion.length > 0
@@ -292,10 +297,10 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
         const rightText = rawTokens.slice(dashIdx + 1, rightEnd).map(t => t.value).join(' ')
         const rightDate = parseSingleDateExpression(rightText, now)
         if (!rightDate) continue
-        const startIso = leftDate.date <= (rightDate.endDate ?? rightDate.date) ? leftDate.date : rightDate.date
-        const endIso = leftDate.date <= (rightDate.endDate ?? rightDate.date)
-          ? (rightDate.endDate ?? rightDate.date)
-          : (leftDate.endDate ?? leftDate.date)
+        const leftEndIso = leftDate.endDate ?? leftDate.date
+        const rightEndIso = rightDate.endDate ?? rightDate.date
+        const startIso = leftDate.date <= rightDate.date ? leftDate.date : rightDate.date
+        const endIso = leftEndIso >= rightEndIso ? leftEndIso : rightEndIso
         return { filter: { op: 'range', start: startIso, end: endIso }, consumed: leftLen + 1 + rightLen, negated: false }
       }
     }
@@ -406,24 +411,24 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
     const lower = token.value.toLowerCase()
     let kind: QueryTokenKind = 'text'
     let value = token.value
-    const prop = propertyFor(lower)
-    const negProp = lower.startsWith('-') ? propertyFor(lower.slice(1)) : null
+    const prop = !isQuoted ? propertyFor(lower) : null
+    const negProp = !isQuoted && lower.startsWith('-') ? propertyFor(lower.slice(1)) : null
     const prefixedDate = !isQuoted ? parsePrefixedDateFilter(lower, now) : null
     const negPrefixedDate = !isQuoted && lower.startsWith('-') ? parsePrefixedDateFilter(lower.slice(1), now) : null
 
-    if (lower === 'is:completed' || lower === 'is:complete') {
+    if (!isQuoted && (lower === 'is:completed' || lower === 'is:complete')) {
       kind = 'completed'
       pushUnique(current.completion, 'completed')
       pushUnique(query.completion, 'completed')
-    } else if (lower === 'is:incomplete' || lower === 'is:open' || lower === 'is:todo') {
+    } else if (!isQuoted && (lower === 'is:incomplete' || lower === 'is:open' || lower === 'is:todo')) {
       kind = 'incomplete'
       pushUnique(current.completion, 'incomplete')
       pushUnique(query.completion, 'incomplete')
-    } else if (lower === '-is:completed' || lower === '-is:complete') {
+    } else if (!isQuoted && (lower === '-is:completed' || lower === '-is:complete')) {
       kind = 'excludedCompletion'
       pushUnique(current.excludedCompletion, 'completed')
       pushUnique(query.excludedCompletion, 'completed')
-    } else if (lower === '-is:incomplete') {
+    } else if (!isQuoted && lower === '-is:incomplete') {
       kind = 'excludedCompletion'
       pushUnique(current.excludedCompletion, 'incomplete')
       pushUnique(query.excludedCompletion, 'incomplete')
@@ -443,67 +448,75 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
       kind = 'excludedDate'
       current.excludedDateFilters.push(negPrefixedDate)
       query.excludedDateFilters.push(negPrefixedDate)
-    } else if (lower.startsWith('in:note:') && lower.length > 'in:note:'.length) {
+    } else if (!isQuoted && lower.startsWith('in:note:') && lower.length > 'in:note:'.length) {
       kind = 'inNote'
       value = token.value.slice('in:note:'.length)
       const normalized = value.toLowerCase()
       current.noteText.push(normalized)
       query.noteText.push(normalized)
-      query.text.push(normalized)
-    } else if (!isQuoted && matchBareDatePhrase(rawTokens, index, now)) {
-      const bare = matchBareDatePhrase(rawTokens, index, now)!
-      const endToken = rawTokens[index + bare.consumed - 1]
-      const spanRaw = raw.slice(token.start, endToken.end)
-      if (bare.negated) {
-        // Matches Workflowy: bare negated dates (-Dec, -today, -this week) implicitly require has:date
-        pushUnique(current.properties, 'hasDate')
-        pushUnique(query.properties, 'hasDate')
-        current.excludedDateFilters.push(bare.filter)
-        query.excludedDateFilters.push(bare.filter)
-        query.tokens.push({ raw: spanRaw, value: spanRaw, kind: 'excludedDate', start: token.start, end: endToken.end })
-      } else {
-        current.dateFilters.push(bare.filter)
-        query.dateFilters.push(bare.filter)
-        query.tokens.push({ raw: spanRaw, value: spanRaw, kind: 'date', start: token.start, end: endToken.end })
-      }
-      index += bare.consumed - 1
-      continue
-    } else if (token.value.startsWith('-') && token.value.length > 1) {
-      const body = token.value.slice(1)
-      if (body.startsWith('#') && body.length > 1) {
-        kind = 'excludedTag'
-        value = body.slice(1)
-        const normalized = value.toLowerCase()
-        current.excludedTags.push(normalized)
-        query.excludedTags.push(normalized)
-      } else if (body.startsWith('@') && body.length > 1) {
-        kind = 'excludedMention'
-        value = body.slice(1)
-        const normalized = value.toLowerCase()
-        current.excludedMentions.push(normalized)
-        query.excludedMentions.push(normalized)
-      } else {
-        kind = 'excluded'
-        value = body
-        const normalized = body.toLowerCase()
-        current.excluded.push(normalized)
-        query.excluded.push(normalized)
-      }
-    } else if (token.value.startsWith('#') && token.value.length > 1) {
-      kind = 'tag'
-      value = token.value.slice(1)
+    } else if (!isQuoted && lower.startsWith('-in:note:') && lower.length > '-in:note:'.length) {
+      kind = 'excludedInNote'
+      value = token.value.slice('-in:note:'.length)
       const normalized = value.toLowerCase()
-      current.tags.push(normalized)
-      query.tags.push(normalized)
-    } else if (token.value.startsWith('@') && token.value.length > 1) {
-      kind = 'mention'
-      value = token.value.slice(1)
-      const normalized = value.toLowerCase()
-      current.mentions.push(normalized)
-      query.mentions.push(normalized)
+      current.excludedNoteText.push(normalized)
+      query.excludedNoteText.push(normalized)
     } else {
-      current.text.push(lower)
-      query.text.push(lower)
+      const bare = !isQuoted ? matchBareDatePhrase(rawTokens, index, now) : null
+      if (bare) {
+        const endToken = rawTokens[index + bare.consumed - 1]
+        const spanRaw = raw.slice(token.start, endToken.end)
+        if (bare.negated) {
+          // Matches Workflowy: bare negated dates (-Dec, -today, -this week) implicitly require hasDate
+          // without adding 'hasDate' to query.properties (so dateMarkMatchesQuery does not highlight every date).
+          const filter: DateFilter = { ...bare.filter, requireDate: true }
+          current.excludedDateFilters.push(filter)
+          query.excludedDateFilters.push(filter)
+          query.tokens.push({ raw: spanRaw, value: spanRaw, kind: 'excludedDate', start: token.start, end: endToken.end })
+        } else {
+          current.dateFilters.push(bare.filter)
+          query.dateFilters.push(bare.filter)
+          query.tokens.push({ raw: spanRaw, value: spanRaw, kind: 'date', start: token.start, end: endToken.end })
+        }
+        index += bare.consumed - 1
+        continue
+      }
+      if (!isQuoted && token.value.startsWith('-') && token.value.length > 1) {
+        const body = token.value.slice(1)
+        if (body.startsWith('#') && body.length > 1) {
+          kind = 'excludedTag'
+          value = body.slice(1)
+          const normalized = value.toLowerCase()
+          current.excludedTags.push(normalized)
+          query.excludedTags.push(normalized)
+        } else if (body.startsWith('@') && body.length > 1) {
+          kind = 'excludedMention'
+          value = body.slice(1)
+          const normalized = value.toLowerCase()
+          current.excludedMentions.push(normalized)
+          query.excludedMentions.push(normalized)
+        } else {
+          kind = 'excluded'
+          value = body
+          const normalized = body.toLowerCase()
+          current.excluded.push(normalized)
+          query.excluded.push(normalized)
+        }
+      } else if (!isQuoted && token.value.startsWith('#') && token.value.length > 1) {
+        kind = 'tag'
+        value = token.value.slice(1)
+        const normalized = value.toLowerCase()
+        current.tags.push(normalized)
+        query.tags.push(normalized)
+      } else if (!isQuoted && token.value.startsWith('@') && token.value.length > 1) {
+        kind = 'mention'
+        value = token.value.slice(1)
+        const normalized = value.toLowerCase()
+        current.mentions.push(normalized)
+        query.mentions.push(normalized)
+      } else {
+        current.text.push(lower)
+        query.text.push(lower)
+      }
     }
     query.tokens.push({ ...token, kind, value })
   }
@@ -526,7 +539,7 @@ export function toggleQueryToken(raw: string, token: string): string {
 }
 
 export function hasPositiveTerms(query: Query): boolean {
-  return query.text.length > 0 || query.tags.length > 0 || query.mentions.length > 0
+  return query.text.length > 0 || query.noteText.length > 0 || query.tags.length > 0 || query.mentions.length > 0
 }
 
 export function removeQueryToken(raw: string, index: number): string {
@@ -722,11 +735,12 @@ function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause, ctx: Match
   if (clause.properties.some((prop) => !hasProperty(node, doc, prop, ctx))) return false
   if (clause.excludedProperties.some((prop) => hasProperty(node, doc, prop, ctx))) return false
   if (clause.dateFilters.some((filter) => !matchesDateFilter(doc, filter))) return false
-  if (clause.excludedDateFilters.some((filter) => matchesDateFilter(doc, filter))) return false
+  if (clause.excludedDateFilters.some((filter) => (filter.requireDate && doc.dates.length === 0) || matchesDateFilter(doc, filter))) return false
   if (clause.tags.some((tag) => !doc.tags.has(tag))) return false
   if (clause.mentions.some((mention) => !doc.mentions.has(mention))) return false
   if (clause.text.some((term) => !doc.combinedLower.includes(term))) return false
   if (clause.noteText.some((term) => !doc.noteLower.includes(term))) return false
+  if (clause.excludedNoteText.some((term) => doc.noteLower.includes(term))) return false
   if (clause.excluded.some((term) => doc.combinedLower.includes(term))) return false
   if (clause.excludedTags.some((tag) => doc.tags.has(tag))) return false
   if (clause.excludedMentions.some((mention) => doc.mentions.has(mention))) return false
@@ -786,10 +800,7 @@ export function searchRows(
   const index = workspaceIndex(workspace)
   const showCompleted = options.showCompleted ?? true
   const explicitCompletion = query.completion.length > 0 || query.excludedCompletion.length > 0
-  const occurrenceCounts = new Map<NodeId, number>()
-  for (const placement of workspace.placements) {
-    if (placement.nodeId) occurrenceCounts.set(placement.nodeId, (occurrenceCounts.get(placement.nodeId) ?? 0) + 1)
-  }
+  const { occurrenceCounts } = placementStats(workspace)
   const ctx: MatchContext = {
     occurrenceCounts,
     attachmentNodeIds: options.attachmentNodeIds,
@@ -809,7 +820,11 @@ export function searchRows(
       keepCurrent = index.placements.get(keepCurrent)!.parentPlacementId
     }
   }
+  const needsAncestors = query.branches.some(branch => branch.ancestors.length > 0)
+  const ancestorStack: Node[] = []
   const order: Row[] = []
+  const hits = new Set<PlacementId>()
+  const matchedFields = new Map<PlacementId, MatchedFields>()
   const seen = new Set<PlacementId>()
   const stack: Row[] = []
   const roots = index.childrenByParent.get(rootId) ?? []
@@ -824,41 +839,25 @@ export function searchRows(
     seen.add(row.placement.id)
     const completed = Boolean(row.node.completedAt)
     if (completed && !showCompleted && !explicitCompletion && !keepPath.has(row.placement.id)) continue
+    if (needsAncestors) ancestorStack.length = row.depth
     order.push(row)
-    const kids = index.childrenByParent.get(row.placement.id) ?? []
-    for (let i = kids.length - 1; i >= 0; i--) {
-      const placement = kids[i]
-      const node = placement.nodeId ? index.nodes.get(placement.nodeId) : undefined
-      if (node) stack.push({ placement, node, depth: row.depth + 1 })
-    }
-  }
-  const needsAncestors = query.branches.some(branch => branch.ancestors.length > 0)
-  const ancestorsFor = (placementId: PlacementId): Node[] => {
-    if (!needsAncestors) return []
-    const list: Node[] = []
-    let cursor = index.placements.get(placementId)?.parentPlacementId ?? null
-    const visited = new Set<PlacementId>()
-    while (cursor && cursor !== rootId && !visited.has(cursor)) {
-      visited.add(cursor)
-      const p = index.placements.get(cursor)
-      if (!p) break
-      const n = p.nodeId ? index.nodes.get(p.nodeId) : undefined
-      if (n) list.push(n)
-      cursor = p.parentPlacementId
-    }
-    list.reverse()
-    return list
-  }
-  const hits = new Set<PlacementId>()
-  const matchedFields = new Map<PlacementId, MatchedFields>()
-  for (const row of order) {
     const doc = nodeDoc(row.node)
-    if (!matchesNode(row.node, doc, query, ctx, ancestorsFor(row.placement.id))) continue
-    hits.add(row.placement.id)
-    matchedFields.set(row.placement.id, {
-      text: fieldHasMatch(doc, 'text', query),
-      note: fieldHasMatch(doc, 'note', query),
-    })
+    if (matchesNode(row.node, doc, query, ctx, ancestorStack)) {
+      hits.add(row.placement.id)
+      matchedFields.set(row.placement.id, {
+        text: fieldHasMatch(doc, 'text', query),
+        note: fieldHasMatch(doc, 'note', query),
+      })
+    }
+    const kids = index.childrenByParent.get(row.placement.id) ?? []
+    if (kids.length) {
+      if (needsAncestors) ancestorStack[row.depth] = row.node
+      for (let i = kids.length - 1; i >= 0; i--) {
+        const placement = kids[i]
+        const node = placement.nodeId ? index.nodes.get(placement.nodeId) : undefined
+        if (node) stack.push({ placement, node, depth: row.depth + 1 })
+      }
+    }
   }
   const included = new Set<PlacementId>()
   const includePath = (start: PlacementId) => {
@@ -914,9 +913,12 @@ export function suggestionsFor(workspace: Workspace, kind: 'tag' | 'mention', pr
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-export function highlight(text: string, rawOrQuery: string | Query): HighlightPart[] {
+export function highlight(text: string, rawOrQuery: string | Query, field: 'text' | 'note' = 'text'): HighlightPart[] {
   const query = typeof rawOrQuery === 'string' ? parseQuery(rawOrQuery) : rawOrQuery
-  if (!hasPositiveTerms(query)) return [{ text, hit: false }]
+  const terms = field === 'note' ? [...query.text, ...query.noteText] : query.text
+  if (terms.length === 0 && query.tags.length === 0 && query.mentions.length === 0) {
+    return [{ text, hit: false }]
+  }
   const extracted = text ? extractTokens(text) : { tokens: [], tags: new Set<string>(), mentions: new Set<string>() }
   const hitSpans: Array<{ start: number; end: number; kind: 'text' | 'tag' | 'mention'; token: string }> = []
   for (const token of extracted.tokens) {
@@ -926,7 +928,7 @@ export function highlight(text: string, rawOrQuery: string | Query): HighlightPa
       hitSpans.push({ start: token.start, end: token.end, kind: 'mention', token: token.raw })
     }
   }
-  for (const term of query.text) {
+  for (const term of terms) {
     if (!term) continue
     const pattern = new RegExp(escapeRegExp(term), 'giu')
     for (const match of text.matchAll(pattern)) {

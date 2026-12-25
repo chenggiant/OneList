@@ -1,5 +1,6 @@
 import {
   isWorkspace,
+  isWorkspaceDelta,
   type Attachment,
   type BacklinkEntry,
   type Command,
@@ -11,9 +12,70 @@ import {
   type Workspace,
 } from './domain'
 
+export function parseApiError(raw: string, fallback: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>
+      if (typeof record.detail === 'string' && record.detail.trim()) {
+        return record.detail.trim()
+      }
+      if (Array.isArray(record.detail) && record.detail.length > 0) {
+        const messages = record.detail
+          .map((item) => {
+            if (typeof item === 'string') return item.trim()
+            if (item && typeof item === 'object') {
+              const entry = item as Record<string, unknown>
+              const msg = typeof entry.msg === 'string' ? entry.msg.trim() : ''
+              if (msg) {
+                const loc = Array.isArray(entry.loc)
+                  ? entry.loc.filter((part) => part !== 'body').join('.')
+                  : ''
+                return loc ? `${loc}: ${msg}` : msg
+              }
+            }
+            return ''
+          })
+          .filter(Boolean)
+        if (messages.length > 0) return messages.join('; ')
+      }
+      if (typeof record.message === 'string' && record.message.trim()) {
+        return record.message.trim()
+      }
+      if (typeof record.error === 'string' && record.error.trim()) {
+        return record.error.trim()
+      }
+    }
+  } catch {
+    // Plain-text error body; return as-is.
+  }
+  return trimmed
+}
+
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    return parseApiError(await response.text(), fallback)
+  } catch {
+    return fallback
+  }
+}
+
+function isValidCommandResult(data: unknown): data is CommandResult {
+  if (!data || typeof data !== 'object') return false
+  const record = data as Record<string, unknown>
+  if ('refreshMeta' in record && record.refreshMeta !== undefined && typeof record.refreshMeta !== 'boolean') {
+    return false
+  }
+  if ('delta' in record && isWorkspaceDelta(record.delta)) return true
+  if ('snapshot' in record && isWorkspace(record.snapshot)) return true
+  return false
+}
+
 export async function loadWorkspace(): Promise<Workspace> {
   const response = await fetch('/api/workspace', { headers: { Accept: 'application/json' } })
-  if (!response.ok) throw Error('Unable to load local workspace')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load local workspace'))
   const data: unknown = await response.json()
   if (!isWorkspace(data)) throw Error('Invalid workspace response')
   return data
@@ -21,33 +83,43 @@ export async function loadWorkspace(): Promise<Workspace> {
 
 export async function runCommand(command: Command, cursor: Cursor): Promise<CommandResult> {
   const response = await fetch('/api/commands', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-LoomTree-Response': 'delta',
+    },
     body: JSON.stringify({ ...command, cursor }),
   })
-  if (!response.ok) throw Error(await response.text())
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Command failed'))
   const data: unknown = await response.json()
-  if (!data || typeof data !== 'object' || !('snapshot' in data) || !isWorkspace(data.snapshot)) throw Error('Invalid command response')
-  return data as CommandResult
+  if (!isValidCommandResult(data)) throw Error('Invalid command response')
+  return data
 }
 
 export async function history(kind: 'undo' | 'redo'): Promise<CommandResult> {
-  const response = await fetch('/api/history/' + kind, { method: 'POST', headers: { Accept: 'application/json' } })
-  if (!response.ok) throw Error('History command failed')
+  const response = await fetch('/api/history/' + kind, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'X-LoomTree-Response': 'delta',
+    },
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'History command failed'))
   const data: unknown = await response.json()
-  if (!data || typeof data !== 'object' || !('snapshot' in data) || !isWorkspace(data.snapshot)) throw Error('Invalid history response')
-  return data as CommandResult
+  if (!isValidCommandResult(data)) throw Error('Invalid history response')
+  return data
 }
 
 export async function loadAllBacklinks(): Promise<BacklinkEntry[]> {
   const response = await fetch('/api/backlinks', { headers: { Accept: 'application/json' } })
-  if (!response.ok) return []
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load backlinks'))
   const data: unknown = await response.json()
   return Array.isArray(data) ? (data as BacklinkEntry[]) : []
 }
 
 export async function loadAttachments(): Promise<Attachment[]> {
   const response = await fetch('/api/attachments', { headers: { Accept: 'application/json' } })
-  if (!response.ok) return []
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load attachments'))
   const data: unknown = await response.json()
   return Array.isArray(data) ? (data as Attachment[]) : []
 }
@@ -62,7 +134,7 @@ export async function uploadAttachment(nodeId: NodeId, file: File): Promise<Atta
     },
     body: file,
   })
-  if (!response.ok) throw Error(await response.text() || 'Upload failed')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Upload failed'))
   return (await response.json()) as Attachment
 }
 
@@ -72,18 +144,18 @@ export async function updateAttachmentWidth(attachmentId: string, displayWidth: 
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ displayWidth }),
   })
-  if (!response.ok) throw Error('Unable to resize attachment')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to resize attachment'))
   return (await response.json()) as Attachment
 }
 
 export async function deleteAttachment(attachmentId: string): Promise<void> {
   const response = await fetch('/api/attachments/' + encodeURIComponent(attachmentId), { method: 'DELETE' })
-  if (!response.ok) throw Error('Unable to delete attachment')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to delete attachment'))
 }
 
 export async function loadStarred(): Promise<StarredItem[]> {
   const response = await fetch('/api/starred', { headers: { Accept: 'application/json' } })
-  if (!response.ok) return []
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load starred items'))
   const data: unknown = await response.json()
   return Array.isArray(data) ? (data as StarredItem[]) : []
 }
@@ -99,7 +171,7 @@ export async function createStarred(input: {
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify(input),
   })
-  if (!response.ok) throw Error('Unable to star item')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to star item'))
   return (await response.json()) as StarredItem
 }
 
@@ -109,18 +181,18 @@ export async function renameStarred(starId: string, label: string): Promise<Star
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ label }),
   })
-  if (!response.ok) throw Error('Unable to rename starred item')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to rename starred item'))
   return (await response.json()) as StarredItem
 }
 
 export async function deleteStarred(starId: string): Promise<void> {
   const response = await fetch('/api/starred/' + encodeURIComponent(starId), { method: 'DELETE' })
-  if (!response.ok) throw Error('Unable to remove starred item')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to remove starred item'))
 }
 
 export async function loadTagColors(): Promise<Record<string, string>> {
   const response = await fetch('/api/tag-colors', { headers: { Accept: 'application/json' } })
-  if (!response.ok) return {}
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load tag colors'))
   const data: unknown = await response.json()
   return data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, string>) : {}
 }
@@ -131,6 +203,6 @@ export async function saveTagColor(tag: string, color: string | null): Promise<R
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ tag, color }),
   })
-  if (!response.ok) throw Error('Unable to update tag color')
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to update tag color'))
   return (await response.json()) as Record<string, string>
 }

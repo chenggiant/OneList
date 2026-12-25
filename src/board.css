@@ -16,6 +16,25 @@
   gap: 10px;
   overflow-x: auto;
   padding: 6px 2px 16px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--wf-gray-400) transparent;
+}
+
+.board::-webkit-scrollbar {
+  height: 8px;
+}
+
+.board::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.board::-webkit-scrollbar-thumb {
+  background: var(--wf-gray-300);
+  border-radius: 999px;
+}
+
+.board::-webkit-scrollbar-thumb:hover {
+  background: var(--wf-gray-400);
 }
 
 .inline-board {
@@ -151,6 +170,16 @@
   color: var(--wf-text-primary);
 }
 
+.board-add-column.board-add-column-empty {
+  flex: 0 0 auto;
+  width: auto;
+  height: 40px;
+  padding: 0 16px;
+  margin-left: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+
 /* Left-gutter hover controls: '•••' menu + drag handle */
 .mirror-controls {
   position: relative;
@@ -177,11 +206,13 @@
   position: absolute;
   top: calc(100% + 4px);
   left: 0;
-  z-index: 40;
+  z-index: 250;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  width: 184px;
+  width: 188px;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
   padding: 5px;
   border: 1px solid var(--wf-border-secondary);
   border-radius: 8px;
@@ -427,4 +458,13 @@
 .confirm-dialog footer button.danger:hover {
   background: #9b2c2c;
   color: #ffffff;
+}
+
+@media (max-width: 760px) {
+  .board-column {
+    flex: 0 0 280px;
+    width: 280px;
+    min-width: 280px;
+    padding: 6px 12px 12px 12px;
+  }
 }

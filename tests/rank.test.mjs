@@ -74,8 +74,22 @@ test('rankBetween accepts uppercase backend ranks in ASCII binary order', () => 
     assert.ok(ranks[index - 1] < rank && rank < ranks[index])
   }
   const after = rankBetween('a', undefined)
-  assert.equal(after, 'aa')
+  assert.equal(after, 'b')
+  assert.equal(rankBetween('9', undefined), 'A')
+  assert.equal(rankBetween('Z', undefined), 'a')
+  assert.equal(rankBetween('z', undefined), 'za')
   assert.equal(rankBetween('A', 'B'), 'Aa')
+})
+
+test('sequential appends increment base-62 digit before extending length', () => {
+  const ranks = [rankBetween(undefined, undefined)]
+  for (let index = 0; index < 500; index += 1) {
+    ranks.push(rankBetween(ranks[ranks.length - 1], undefined))
+  }
+  assertValid(ranks)
+  assert.ok(ranks[ranks.length - 1].length <= 25, `expected compact rank, got length ${ranks[ranks.length - 1].length}`)
+  const betweenZ = rankBetween('z', rankBetween('z', undefined))
+  assertValid(['z', betweenZ, 'za'])
 })
 
 test('rankBetween rejects reversed or invalid bounds', () => {
