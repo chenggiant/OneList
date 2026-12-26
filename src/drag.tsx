@@ -3,14 +3,16 @@ import type { NodeId, Placement, PlacementId, Workspace } from './domain'
 import { selectionOffset } from './caret'
 import { rankBetween } from './rank'
 
-export type DragKind = 'row' | 'card'
+export type DragKind = 'row' | 'card' | 'column' | 'table-row' | 'table-column'
 export type DropPosition = 'before' | 'after' | 'inside' | 'end'
 export type DropTarget = {
-  kind: 'row' | 'card' | 'column' | 'sidebar' | 'breadcrumb'
+  kind: 'row' | 'card' | 'column' | 'table-row' | 'table-column' | 'sidebar' | 'breadcrumb'
   placementId: PlacementId
   position: DropPosition
   indentDelta?: -1 | 0 | 1
   mirror?: boolean
+  colIndex?: number
+  tablePlacementId?: PlacementId
 }
 export type DragSelection = { start: number; end: number }
 export type ResolvedMove = {
@@ -112,13 +114,25 @@ function childMove(
 export function resolveDrop(workspace: Workspace, movingId: PlacementId, target: DropTarget): ResolvedMove | null {
   const mirror = Boolean(target.mirror)
   if (target.placementId === movingId) return null
-  if (!workspace.placements.some(placement => placement.id === movingId)) return null
-  if (target.kind === 'column' || target.kind === 'breadcrumb') {
+  const movingPlacement = workspace.placements.find(placement => placement.id === movingId)
+  if (!movingPlacement) return null
+  if (target.kind === 'breadcrumb') {
     if (!workspace.placements.some(placement => placement.id === target.placementId)) return null
     return childMove(workspace, movingId, target.placementId, mirror)
   }
   const targetPlacement = workspace.placements.find(placement => placement.id === target.placementId)
   if (!targetPlacement) return null
+  if (target.kind === 'column') {
+    if (target.position === 'before' || target.position === 'after') {
+      return siblingMove(workspace, movingId, targetPlacement, target.position, mirror)
+    }
+    return childMove(workspace, movingId, target.placementId, mirror)
+  }
+  if (target.kind === 'table-row') {
+    if (target.position !== 'before' && target.position !== 'after') return null
+    if (targetPlacement.parentPlacementId !== movingPlacement.parentPlacementId) return null
+    return siblingMove(workspace, movingId, targetPlacement, target.position, false)
+  }
   if (target.kind === 'sidebar') {
     if (target.position === 'inside' || target.position === 'end' || targetPlacement.kind === 'root') {
       return childMove(workspace, movingId, target.placementId, mirror)
@@ -152,7 +166,30 @@ export function captureSelectionFor(placementId: PlacementId): DragSelection {
 
 type Hit = { target: DropTarget; element: HTMLElement }
 
-function findDropTarget(kind: DragKind, x: number, y: number, startX: number, mirror: boolean): Hit | null {
+function findNearestBoardColumn(board: HTMLElement, x: number): { element: HTMLElement; position: 'before' | 'after' } | null {
+  const columns = [...board.querySelectorAll<HTMLElement>(':scope > [data-drag-kind="column"]')]
+  if (!columns.length) return null
+  let best: { element: HTMLElement; dist: number; position: 'before' | 'after' } | null = null
+  for (const col of columns) {
+    const rect = col.getBoundingClientRect()
+    const mid = rect.left + rect.width / 2
+    const dist = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0
+    const position: 'before' | 'after' = x < mid ? 'before' : 'after'
+    if (!best || dist < best.dist) {
+      best = { element: col, dist, position }
+    }
+  }
+  return best ? { element: best.element, position: best.position } : null
+}
+
+function findDropTarget(
+  kind: DragKind,
+  x: number,
+  y: number,
+  startX: number,
+  mirror: boolean,
+  sourceTablePlacementId?: PlacementId,
+): Hit | null {
   const hit = document.elementFromPoint(x, y)
   if (!(hit instanceof Element)) return null
   if (kind === 'row') {
@@ -211,6 +248,85 @@ function findDropTarget(kind: DragKind, x: number, y: number, startX: number, mi
       },
     }
   }
+  if (kind === 'column') {
+    const column = hit.closest<HTMLElement>('[data-drag-kind="column"]')
+    if (column && column.dataset.dragId) {
+      const rect = column.getBoundingClientRect()
+      const position: 'before' | 'after' = x < rect.left + rect.width / 2 ? 'before' : 'after'
+      return {
+        element: column,
+        target: {
+          kind: 'column',
+          placementId: column.dataset.dragId as PlacementId,
+          position,
+          ...(mirror ? { mirror: true } : {}),
+        },
+      }
+    }
+    const board = hit.closest<HTMLElement>('.board')
+    if (board) {
+      const nearest = findNearestBoardColumn(board, x)
+      const colId = nearest?.element.dataset.dragId as PlacementId | undefined
+      if (nearest && colId) {
+        return {
+          element: nearest.element,
+          target: {
+            kind: 'column',
+            placementId: colId,
+            position: nearest.position,
+            ...(mirror ? { mirror: true } : {}),
+          },
+        }
+      }
+    }
+    return null
+  }
+  if (kind === 'table-row') {
+    const rowEl = hit.closest<HTMLElement>('[data-drag-kind="table-row"]')
+    const rowId = rowEl?.dataset.dragId as PlacementId | undefined
+    const tableParentId = rowEl?.dataset.tableParentId as PlacementId | undefined
+    if (!rowEl || !rowId) return null
+    if (sourceTablePlacementId && tableParentId && tableParentId !== sourceTablePlacementId) return null
+    const rect = rowEl.getBoundingClientRect()
+    const position: 'before' | 'after' = y < rect.top + rect.height / 2 ? 'before' : 'after'
+    return {
+      element: rowEl,
+      target: {
+        kind: 'table-row',
+        placementId: rowId,
+        position,
+        tablePlacementId: tableParentId,
+      },
+    }
+  }
+  if (kind === 'table-column') {
+    let headerCell = hit.closest<HTMLElement>('[data-drag-kind="table-column"]')
+    if (!headerCell) {
+      const anyCell = hit.closest<HTMLElement>('[data-testid="table-cell"][data-col-index]')
+      const tableRoot = anyCell?.closest<HTMLElement>('[data-table-placement-id]')
+      const colIdx = anyCell?.dataset.colIndex
+      if (tableRoot && colIdx !== undefined) {
+        headerCell = tableRoot.querySelector<HTMLElement>(`[data-drag-kind="table-column"][data-col-index="${colIdx}"]`)
+      }
+    }
+    if (!headerCell) return null
+    const tableParentId = headerCell.dataset.tableParentId as PlacementId | undefined
+    if (sourceTablePlacementId && tableParentId && tableParentId !== sourceTablePlacementId) return null
+    const colIndex = Number(headerCell.dataset.colIndex)
+    if (!Number.isInteger(colIndex) || colIndex < 0) return null
+    const rect = headerCell.getBoundingClientRect()
+    const position: 'before' | 'after' = x < rect.left + rect.width / 2 ? 'before' : 'after'
+    return {
+      element: headerCell,
+      target: {
+        kind: 'table-column',
+        placementId: (headerCell.dataset.dragId ?? '') as PlacementId,
+        position,
+        colIndex,
+        tablePlacementId: tableParentId,
+      },
+    }
+  }
   const card = hit.closest<HTMLElement>('[data-drag-kind="card"]')
   const cardId = card?.dataset.dragId as PlacementId | undefined
   if (card && cardId) {
@@ -230,6 +346,81 @@ function findDropTarget(kind: DragKind, x: number, y: number, startX: number, mi
     }
   }
   return null
+}
+
+function performAutoScroll(source: HTMLElement, x: number, y: number): boolean {
+  let scrolled = false
+  const vEdge = 56
+  if (y < vEdge) {
+    const scroller = source.closest<HTMLElement>('main')
+    if (scroller && scroller.scrollTop > 0) {
+      scroller.scrollTop -= 12
+      scrolled = true
+    } else if (!scroller && window.scrollY > 0) {
+      window.scrollBy(0, -12)
+      scrolled = true
+    }
+  } else if (y > window.innerHeight - vEdge) {
+    const scroller = source.closest<HTMLElement>('main')
+    if (scroller && scroller.scrollTop < scroller.scrollHeight - scroller.clientHeight) {
+      scroller.scrollTop += 12
+      scrolled = true
+    } else if (!scroller) {
+      window.scrollBy(0, 12)
+      scrolled = true
+    }
+  }
+
+  const underPointer = document.elementFromPoint(x, y)
+  const hScroller = (underPointer instanceof Element
+    ? underPointer.closest<HTMLElement>('.board, .table-scroll-container')
+    : null) ?? source.closest<HTMLElement>('.board, .table-scroll-container')
+  if (hScroller && hScroller.scrollWidth > hScroller.clientWidth) {
+    const rect = hScroller.getBoundingClientRect()
+    const hEdge = Math.min(72, Math.max(44, rect.width * 0.14))
+    if (x >= rect.left - 32 && x < rect.left + hEdge && hScroller.scrollLeft > 0) {
+      const ratio = Math.min(1, Math.max(0.25, (rect.left + hEdge - x) / hEdge))
+      hScroller.scrollLeft -= Math.max(10, Math.round(ratio * 24))
+      scrolled = true
+    } else if (x <= rect.right + 32 && x > rect.right - hEdge && hScroller.scrollLeft < hScroller.scrollWidth - hScroller.clientWidth) {
+      const ratio = Math.min(1, Math.max(0.25, (x - (rect.right - hEdge)) / hEdge))
+      hScroller.scrollLeft += Math.max(10, Math.round(ratio * 24))
+      scrolled = true
+    }
+  }
+  return scrolled
+}
+
+function mountVerticalDropBar(element: HTMLElement, position: 'before' | 'after', kind: 'column' | 'table-column'): HTMLElement {
+  const bar = document.createElement('div')
+  bar.className = 'board-drop-bar'
+  bar.setAttribute('data-testid', 'board-drop-bar')
+  bar.setAttribute('data-drop-position', position)
+  bar.setAttribute('data-drop-kind', kind)
+  bar.setAttribute('aria-hidden', 'true')
+  positionVerticalDropBar(bar, element, position, kind)
+  document.body.appendChild(bar)
+  return bar
+}
+
+function positionVerticalDropBar(
+  bar: HTMLElement,
+  element: HTMLElement,
+  position: 'before' | 'after',
+  kind: 'column' | 'table-column',
+) {
+  const rect = element.getBoundingClientRect()
+  const tableEl = kind === 'table-column' ? element.closest<HTMLElement>('table') : null
+  const top = tableEl ? tableEl.getBoundingClientRect().top : rect.top
+  const height = tableEl ? tableEl.getBoundingClientRect().height : rect.height
+  const left = position === 'before' ? rect.left - 3 : rect.right - 1
+  bar.style.position = 'fixed'
+  bar.style.left = `${Math.round(left)}px`
+  bar.style.top = `${Math.round(top)}px`
+  bar.style.height = `${Math.max(24, Math.round(height))}px`
+  bar.style.width = '3px'
+  bar.style.pointerEvents = 'none'
+  bar.style.zIndex = '999'
 }
 
 export function beginPointerDrag(options: {
@@ -253,12 +444,17 @@ export function beginPointerDrag(options: {
   const rect = source.getBoundingClientRect()
   const offsetX = startX - rect.left
   const offsetY = startY - rect.top
+  const sourceTablePlacementId = source.dataset.tableParentId as PlacementId | undefined
 
   let activated = thresholdPx <= 0
   let preview: HTMLElement | null = null
+  let dropBar: HTMLElement | null = null
+  let dropBarKind: 'column' | 'table-column' | null = null
+  let dropBarPosition: 'before' | 'after' = 'before'
   let lastX = startX
   let lastY = startY
   let shiftHeld = event.shiftKey
+  let autoScrollFrame: number | null = null
 
   function mountPreview() {
     const clone = source.cloneNode(true) as HTMLElement
@@ -310,6 +506,28 @@ export function beginPointerDrag(options: {
   let hoverExpandId: PlacementId | null = null
   let hoverExpandTimer: number | null = null
 
+  function stopAutoScrollLoop() {
+    if (autoScrollFrame !== null) {
+      window.cancelAnimationFrame(autoScrollFrame)
+      autoScrollFrame = null
+    }
+  }
+
+  function scheduleAutoScrollLoop() {
+    if (autoScrollFrame !== null || finished || !activated) return
+    autoScrollFrame = window.requestAnimationFrame(() => {
+      autoScrollFrame = null
+      if (finished || !activated) return
+      if (performAutoScroll(source, lastX, lastY)) {
+        evaluateTargetAt(lastX, lastY, shiftHeld)
+        if (dropBar && currentElement && dropBarKind) {
+          positionVerticalDropBar(dropBar, currentElement, dropBarPosition, dropBarKind)
+        }
+        scheduleAutoScrollLoop()
+      }
+    })
+  }
+
   function clearHoverTimer() {
     if (hoverExpandTimer !== null) {
       window.clearTimeout(hoverExpandTimer)
@@ -325,6 +543,9 @@ export function beginPointerDrag(options: {
       currentElement.removeAttribute('data-drop-mirror')
     }
     currentElement = null
+    dropBar?.remove()
+    dropBar = null
+    dropBarKind = null
   }
 
   function clearTarget() {
@@ -359,14 +580,19 @@ export function beginPointerDrag(options: {
       if (mirror) preview.setAttribute('data-mirror', 'true')
       else preview.removeAttribute('data-mirror')
     }
-    const hit = findDropTarget(kind, x, y, startX, mirror)
+    const hit = findDropTarget(kind, x, y, startX, mirror, sourceTablePlacementId)
     updateHoverExpand(hit)
     if (!hit) {
       if (currentKey) clearTarget()
       return
     }
     const key = `${hit.target.kind}:${hit.target.placementId}:${hit.target.position}:${hit.target.indentDelta ?? 0}:${mirror ? 1 : 0}`
-    if (key === currentKey) return
+    if (key === currentKey) {
+      if (dropBar && currentElement && dropBarKind) {
+        positionVerticalDropBar(dropBar, currentElement, dropBarPosition, dropBarKind)
+      }
+      return
+    }
     const move = getMove(hit.target)
     if (!move) {
       clearTarget()
@@ -378,6 +604,14 @@ export function beginPointerDrag(options: {
     if (hit.target.indentDelta === 1) currentElement.setAttribute('data-drop-indent', 'in')
     else if (hit.target.indentDelta === -1) currentElement.setAttribute('data-drop-indent', 'out')
     if (mirror) currentElement.setAttribute('data-drop-mirror', 'true')
+    if (
+      (hit.target.kind === 'column' || hit.target.kind === 'table-column')
+      && (hit.target.position === 'before' || hit.target.position === 'after')
+    ) {
+      dropBarKind = hit.target.kind
+      dropBarPosition = hit.target.position
+      dropBar = mountVerticalDropBar(currentElement, hit.target.position, hit.target.kind)
+    }
     currentKey = key
     currentMove = mirror ? { ...move, mirror: true } : move
   }
@@ -389,6 +623,7 @@ export function beginPointerDrag(options: {
     window.removeEventListener('keydown', onKeyDown, true)
     window.removeEventListener('keyup', onKeyUp, true)
     window.removeEventListener('blur', onCancel)
+    stopAutoScrollLoop()
     clearHoverTimer()
     preview?.remove()
     preview = null
@@ -421,15 +656,8 @@ export function beginPointerDrag(options: {
     if (preview) {
       preview.style.transform = `translate3d(${moveEvent.clientX - offsetX}px, ${moveEvent.clientY - offsetY}px, 0)`
     }
-    const edgeThreshold = 56
-    if (moveEvent.clientY < edgeThreshold) {
-      const scroller = source.closest<HTMLElement>('main')
-      if (scroller) scroller.scrollTop -= 12
-      else window.scrollBy(0, -12)
-    } else if (moveEvent.clientY > window.innerHeight - edgeThreshold) {
-      const scroller = source.closest<HTMLElement>('main')
-      if (scroller) scroller.scrollTop += 12
-      else window.scrollBy(0, 12)
+    if (performAutoScroll(source, moveEvent.clientX, moveEvent.clientY)) {
+      scheduleAutoScrollLoop()
     }
     evaluateTargetAt(moveEvent.clientX, moveEvent.clientY, shiftHeld)
   }
@@ -476,6 +704,223 @@ export function beginPointerDrag(options: {
   window.addEventListener('pointercancel', onCancel, true)
   window.addEventListener('keydown', onKeyDown, true)
   window.addEventListener('keyup', onKeyUp, true)
+  window.addEventListener('blur', onCancel)
+}
+
+export function beginTableColumnDrag(options: {
+  tablePlacementId: PlacementId
+  fromIndex: number
+  columnCount: number
+  source: HTMLElement
+  event: ReactPointerEvent
+  thresholdPx?: number
+  resolveTargetIndex: (fromIndex: number, targetIndex: number, position: 'before' | 'after', columnCount: number) => number | null
+  onDragActivated?: () => void
+  onDropColumn: (fromIndex: number, toIndex: number) => void
+  onEnd?: (dropped: boolean) => void
+}): void {
+  const {
+    tablePlacementId,
+    fromIndex,
+    columnCount,
+    source,
+    event,
+    thresholdPx = 6,
+    resolveTargetIndex,
+    onDragActivated,
+    onDropColumn,
+    onEnd,
+  } = options
+  if (event.button !== 0) return
+  const pointerId = event.pointerId
+  const startX = event.clientX
+  const startY = event.clientY
+  const rect = source.getBoundingClientRect()
+  const offsetX = startX - rect.left
+  const offsetY = startY - rect.top
+
+  let activated = thresholdPx <= 0
+  let preview: HTMLElement | null = null
+  let dropBar: HTMLElement | null = null
+  let currentElement: HTMLElement | null = null
+  let currentPosition: 'before' | 'after' = 'before'
+  let currentToIndex: number | null = null
+  let currentKey = ''
+  let lastX = startX
+  let lastY = startY
+  let finished = false
+  let autoScrollFrame: number | null = null
+
+  function mountPreview() {
+    const clone = source.cloneNode(true) as HTMLElement
+    for (const element of [clone, ...clone.querySelectorAll<HTMLElement>('*')]) {
+      for (const attribute of [
+        'id',
+        'data-testid',
+        'data-placement-id',
+        'data-node-id',
+        'data-depth',
+        'data-collapsed',
+        'data-drag-kind',
+        'data-drag-id',
+        'data-drop',
+        'data-dragging',
+        'contenteditable',
+        'role',
+        'tabindex',
+      ]) element.removeAttribute(attribute)
+    }
+    clone.classList.add('drag-preview', 'table-column-drag-preview')
+    clone.setAttribute('aria-hidden', 'true')
+    clone.style.position = 'fixed'
+    clone.style.left = '0'
+    clone.style.top = '0'
+    clone.style.width = `${rect.width}px`
+    clone.style.margin = '0'
+    clone.style.pointerEvents = 'none'
+    clone.style.transition = 'none'
+    clone.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`
+    document.body.appendChild(clone)
+    source.setAttribute('data-dragging', 'true')
+    preview = clone
+  }
+
+  if (activated) {
+    event.preventDefault()
+    event.stopPropagation()
+    mountPreview()
+  }
+
+  function clearHighlight() {
+    if (currentElement) {
+      currentElement.removeAttribute('data-drop')
+    }
+    currentElement = null
+    dropBar?.remove()
+    dropBar = null
+  }
+
+  function clearTarget() {
+    currentKey = ''
+    currentToIndex = null
+    clearHighlight()
+  }
+
+  function stopAutoScrollLoop() {
+    if (autoScrollFrame !== null) {
+      window.cancelAnimationFrame(autoScrollFrame)
+      autoScrollFrame = null
+    }
+  }
+
+  function scheduleAutoScrollLoop() {
+    if (autoScrollFrame !== null || finished || !activated) return
+    autoScrollFrame = window.requestAnimationFrame(() => {
+      autoScrollFrame = null
+      if (finished || !activated) return
+      if (performAutoScroll(source, lastX, lastY)) {
+        evaluateAt(lastX, lastY)
+        if (dropBar && currentElement) {
+          positionVerticalDropBar(dropBar, currentElement, currentPosition, 'table-column')
+        }
+        scheduleAutoScrollLoop()
+      }
+    })
+  }
+
+  function evaluateAt(x: number, y: number) {
+    const hit = findDropTarget('table-column', x, y, startX, false, tablePlacementId)
+    if (!hit || hit.target.colIndex === undefined || (hit.target.position !== 'before' && hit.target.position !== 'after')) {
+      if (currentKey) clearTarget()
+      return
+    }
+    const key = `${hit.target.colIndex}:${hit.target.position}`
+    if (key === currentKey) {
+      if (dropBar && currentElement) {
+        positionVerticalDropBar(dropBar, currentElement, currentPosition, 'table-column')
+      }
+      return
+    }
+    const toIndex = resolveTargetIndex(fromIndex, hit.target.colIndex, hit.target.position, columnCount)
+    if (toIndex === null) {
+      clearTarget()
+      return
+    }
+    clearHighlight()
+    currentElement = hit.element
+    currentPosition = hit.target.position
+    currentElement.setAttribute('data-drop', hit.target.position)
+    dropBar = mountVerticalDropBar(currentElement, hit.target.position, 'table-column')
+    currentKey = key
+    currentToIndex = toIndex
+  }
+
+  function cleanup() {
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerup', onUp, true)
+    window.removeEventListener('pointercancel', onCancel, true)
+    window.removeEventListener('keydown', onKeyDown, true)
+    window.removeEventListener('blur', onCancel)
+    stopAutoScrollLoop()
+    preview?.remove()
+    preview = null
+    source.removeAttribute('data-dragging')
+    clearHighlight()
+  }
+
+  function finish(drop: boolean) {
+    if (finished) return
+    finished = true
+    cleanup()
+    const didDrop = Boolean(drop && activated && currentToIndex !== null && currentToIndex !== fromIndex)
+    if (didDrop && currentToIndex !== null) onDropColumn(fromIndex, currentToIndex)
+    onEnd?.(didDrop)
+  }
+
+  function onMove(moveEvent: PointerEvent) {
+    if (moveEvent.pointerId !== pointerId) return
+    lastX = moveEvent.clientX
+    lastY = moveEvent.clientY
+    if (!activated) {
+      const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY)
+      if (dist < thresholdPx) return
+      activated = true
+      onDragActivated?.()
+      mountPreview()
+    }
+    moveEvent.preventDefault()
+    if (preview) {
+      preview.style.transform = `translate3d(${moveEvent.clientX - offsetX}px, ${moveEvent.clientY - offsetY}px, 0)`
+    }
+    if (performAutoScroll(source, moveEvent.clientX, moveEvent.clientY)) {
+      scheduleAutoScrollLoop()
+    }
+    evaluateAt(moveEvent.clientX, moveEvent.clientY)
+  }
+
+  function onUp(upEvent: PointerEvent) {
+    if (upEvent.pointerId !== pointerId) return
+    if (activated) upEvent.preventDefault()
+    finish(true)
+  }
+
+  function onCancel(cancelEvent?: PointerEvent | Event) {
+    if (cancelEvent instanceof PointerEvent && cancelEvent.pointerId !== pointerId) return
+    finish(false)
+  }
+
+  function onKeyDown(keyEvent: KeyboardEvent) {
+    if (keyEvent.key === 'Escape') {
+      keyEvent.preventDefault()
+      keyEvent.stopPropagation()
+      finish(false)
+    }
+  }
+
+  window.addEventListener('pointermove', onMove, { capture: true, passive: false })
+  window.addEventListener('pointerup', onUp, true)
+  window.addEventListener('pointercancel', onCancel, true)
+  window.addEventListener('keydown', onKeyDown, true)
   window.addEventListener('blur', onCancel)
 }
 

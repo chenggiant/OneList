@@ -41,16 +41,21 @@ from backend.graph import (
     create_mirror,
     create_node_occurrence,
     delete_placement,
+    delete_table_column,
     detach_placement,
     duplicate_placement,
+    duplicate_table_column,
     ensure_node,
+    insert_table_column,
     instantiate_template,
     move_placement,
+    move_table_column,
     new_id,
     now,
     seed_tree,
     set_collapsed,
     sort_children,
+    validate_column_width,
 )
 from backend.history import (
     apply_history_payload,
@@ -284,6 +289,7 @@ def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
             "note": json.loads(row["note_json"]),
             "completedAt": row["completed_at"],
             "layoutMode": row["layout_mode"],
+            "columnWidth": row["column_width"],
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
@@ -455,6 +461,31 @@ def _validate_new_node_id(db: sqlite3.Connection, new_node_id: Any) -> str | Non
     return new_node_id
 
 
+def _resolve_column_width_target(db: sqlite3.Connection, command: dict[str, Any]) -> str:
+    if command.get("nodeId") is not None:
+        node_id = _require_str(command, "nodeId")
+        if load_node_dto(db, node_id) is None:
+            raise HTTPException(400, "Unknown node")
+        return node_id
+    if command.get("placementId") is not None:
+        pid = _require_str(command, "placementId")
+        row = db.execute("SELECT node_id FROM placements WHERE id = ?", (pid,)).fetchone()
+        if not row or not row["node_id"]:
+            raise HTTPException(400, "Unknown placement")
+        return row["node_id"]
+    raise HTTPException(400, "Invalid nodeId")
+
+
+def _extract_column_width(command: dict[str, Any]) -> int | None:
+    if "width" in command:
+        raw = command["width"]
+    elif "columnWidth" in command:
+        raw = command["columnWidth"]
+    else:
+        raise HTTPException(400, "Missing width")
+    return validate_column_width(raw)
+
+
 def _apply_merge_placement(
     db: sqlite3.Connection,
     source_placement_id: str,
@@ -557,6 +588,14 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         db.execute(
             "UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?",
             (layout_mode, now(), node_id),
+        )
+        return None
+    if op == "setColumnWidth":
+        node_id = _resolve_column_width_target(db, command)
+        width = _extract_column_width(command)
+        db.execute(
+            "UPDATE nodes SET column_width = ?, updated_at = ? WHERE id = ?",
+            (width, now(), node_id),
         )
         return None
     if op == "setCollapsed":
@@ -705,6 +744,50 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         sort_by = _require_str(command, "sortBy")
         sort_children(db, parent_pid, sort_by)
         return None
+    if op == "insertTableColumn":
+        table_pid = _require_str(command, "tablePlacementId")
+        header_text = command.get("headerText", "")
+        if header_text is None:
+            header_text = ""
+        changed_nodes = set()
+        created_pid = insert_table_column(
+            db,
+            table_pid,
+            command.get("index"),
+            header_text=header_text,
+            ensure_header_row=bool(command.get("ensureHeaderRow", False)),
+            changed_nodes=changed_nodes,
+        )
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "moveTableColumn":
+        table_pid = _require_str(command, "tablePlacementId")
+        if "fromIndex" not in command or "toIndex" not in command:
+            raise HTTPException(400, "Missing column index")
+        moved_pid = move_table_column(db, table_pid, command["fromIndex"], command["toIndex"])
+        return {"placementId": moved_pid, "start": 0, "end": 0}
+    if op == "duplicateTableColumn":
+        table_pid = _require_str(command, "tablePlacementId")
+        if "index" not in command:
+            raise HTTPException(400, "Missing index")
+        changed_nodes = set()
+        cloned_pid = duplicate_table_column(
+            db,
+            table_pid,
+            command["index"],
+            changed_nodes=changed_nodes,
+            uploads_dir=UPLOADS_DIR,
+        )
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return {"placementId": cloned_pid, "start": 0, "end": 0}
+    if op == "deleteTableColumn":
+        table_pid = _require_str(command, "tablePlacementId")
+        if "index" not in command:
+            raise HTTPException(400, "Missing index")
+        fallback_pid = delete_table_column(db, table_pid, command["index"])
+        return {"placementId": fallback_pid, "start": 0, "end": 0}
     raise HTTPException(400, "Unknown command")
 
 
@@ -877,6 +960,17 @@ def execute_command(
         after_node = load_node_dto(db, node_id)
         forward_delta = build_single_node_delta(after_node)
         inverse_delta = build_single_node_delta(before_node)
+    elif op == "setColumnWidth":
+        node_id = _resolve_column_width_target(db, command)
+        before_node = load_node_dto(db, node_id)
+        width = _extract_column_width(command)
+        db.execute(
+            "UPDATE nodes SET column_width = ?, updated_at = ? WHERE id = ?",
+            (width, now(), node_id),
+        )
+        after_node = load_node_dto(db, node_id)
+        forward_delta = build_single_node_delta(after_node)
+        inverse_delta = build_single_node_delta(before_node)
     elif op == "setCollapsed":
         pid = _require_str(command, "placementId")
         before_placement = load_placement_dto(db, pid)
@@ -909,6 +1003,10 @@ def execute_command(
         "duplicatePlacement",
         "instantiateTemplate",
         "sortChildren",
+        "insertTableColumn",
+        "moveTableColumn",
+        "duplicateTableColumn",
+        "deleteTableColumn",
         "batch",
     }:
         with capture_delta(db) as recorder:
@@ -1052,6 +1150,56 @@ def execute_command(
                 parent_pid = _require_str(command, "parentPlacementId")
                 sort_by = _require_str(command, "sortBy")
                 sort_children(db, parent_pid, sort_by)
+            elif op == "insertTableColumn":
+                table_pid = _require_str(command, "tablePlacementId")
+                header_text = command.get("headerText", "")
+                if header_text is None:
+                    header_text = ""
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": placement_id or table_pid, "start": 0, "end": 0}
+                changed_nodes = set()
+                placement_id = insert_table_column(
+                    db,
+                    table_pid,
+                    command.get("index"),
+                    header_text=header_text,
+                    ensure_header_row=bool(command.get("ensureHeaderRow", False)),
+                    changed_nodes=changed_nodes,
+                )
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
+            elif op == "moveTableColumn":
+                table_pid = _require_str(command, "tablePlacementId")
+                if "fromIndex" not in command or "toIndex" not in command:
+                    raise HTTPException(400, "Missing column index")
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": placement_id or table_pid, "start": 0, "end": 0}
+                placement_id = move_table_column(
+                    db, table_pid, command["fromIndex"], command["toIndex"]
+                )
+            elif op == "duplicateTableColumn":
+                table_pid = _require_str(command, "tablePlacementId")
+                if "index" not in command:
+                    raise HTTPException(400, "Missing index")
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": placement_id or table_pid, "start": 0, "end": 0}
+                changed_nodes = set()
+                placement_id = duplicate_table_column(
+                    db,
+                    table_pid,
+                    command["index"],
+                    changed_nodes=changed_nodes,
+                    uploads_dir=UPLOADS_DIR,
+                )
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
+            elif op == "deleteTableColumn":
+                table_pid = _require_str(command, "tablePlacementId")
+                if "index" not in command:
+                    raise HTTPException(400, "Missing index")
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": placement_id or table_pid, "start": 0, "end": 0}
+                placement_id = delete_table_column(db, table_pid, command["index"])
             elif op == "batch":
                 sub_commands = command.get("commands")
                 if not isinstance(sub_commands, list):
@@ -1071,6 +1219,10 @@ def execute_command(
 
     cursor = after_cursor
     if op in {"createPlacement", "splitPlacement", "createMirror", "duplicatePlacement", "instantiateTemplate"}:
+        cursor["placementId"] = placement_id
+        cursor["start"] = 0
+        cursor["end"] = 0
+    elif op in {"insertTableColumn", "moveTableColumn", "duplicateTableColumn", "deleteTableColumn"} and raw_cursor is None:
         cursor["placementId"] = placement_id
         cursor["start"] = 0
         cursor["end"] = 0
@@ -1786,6 +1938,7 @@ SETTING_ENUMS: dict[str, frozenset[str]] = {
     "weekStart": frozenset({"sunday", "monday"}),
     "imageThumbSize": frozenset({"big", "small"}),
     "timeFormat": frozenset({"12h", "24h"}),
+    "homeLayoutMode": frozenset({"list", "board", "table"}),
 }
 SETTING_STRINGS: frozenset[str] = frozenset({
     "dateFormat",

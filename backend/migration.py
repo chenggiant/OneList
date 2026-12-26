@@ -30,6 +30,7 @@ SCHEMA_STATEMENTS = [
   note_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
   completed_at TEXT NULL,
   layout_mode TEXT NOT NULL DEFAULT 'list',
+  column_width INTEGER NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )""",
@@ -202,6 +203,7 @@ def _nodes_has_layout_check(db: sqlite3.Connection) -> bool:
 
 
 def _rebuild_nodes_without_layout_check(db: sqlite3.Connection) -> None:
+    has_column_width = "column_width" in _columns(db, "nodes")
     db.execute(
         """CREATE TABLE nodes__migrated (
   id TEXT PRIMARY KEY,
@@ -209,13 +211,15 @@ def _rebuild_nodes_without_layout_check(db: sqlite3.Connection) -> None:
   note_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
   completed_at TEXT NULL,
   layout_mode TEXT NOT NULL DEFAULT 'list',
+  column_width INTEGER NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )"""
     )
+    cw_expr = "column_width" if has_column_width else "NULL"
     db.execute(
-        "INSERT INTO nodes__migrated(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-        "SELECT id, text_json, note_json, completed_at, layout_mode, created_at, updated_at FROM nodes"
+        "INSERT INTO nodes__migrated(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) "
+        f"SELECT id, text_json, note_json, completed_at, layout_mode, {cw_expr}, created_at, updated_at FROM nodes"
     )
     db.execute("DROP TABLE nodes")
     db.execute("ALTER TABLE nodes__migrated RENAME TO nodes")
@@ -232,6 +236,8 @@ def _is_current(db: sqlite3.Connection) -> bool:
     if _is_legacy_schema(db, tables):
         return False
     if _nodes_has_layout_check(db):
+        return False
+    if "column_width" not in _columns(db, "nodes"):
         return False
     if not db.execute("SELECT 1 FROM schema_versions WHERE version = ?", (VERSION,)).fetchone():
         return False
@@ -580,6 +586,8 @@ def _migrate(db: sqlite3.Connection) -> None:
         _migrate_legacy(db, tables)
     else:
         _create_schema(db)
+        if "column_width" not in _columns(db, "nodes"):
+            db.execute("ALTER TABLE nodes ADD COLUMN column_width INTEGER NULL")
         _ensure_root(db)
         rebuild_all_backlinks(db)
         _record_version(db)

@@ -52,7 +52,14 @@ from backend.documents import (
     validate_cursor,
     validate_href,
 )
-from backend.graph import LAYOUT_MODES as GRAPH_LAYOUT_MODES, materialize_children, resolve_rank, sequence_rank
+from backend.graph import (
+    LAYOUT_MODES as GRAPH_LAYOUT_MODES,
+    MAX_COLUMN_WIDTH,
+    MIN_COLUMN_WIDTH,
+    materialize_children,
+    resolve_rank,
+    sequence_rank,
+)
 from backend.history import capture_delta
 
 MAX_IMPORT_BYTES = 50 * 1024 * 1024
@@ -72,6 +79,7 @@ COMPLETED_ATTR = "_loomtree_completed_at"
 CREATED_ATTR = "_loomtree_created_at"
 UPDATED_ATTR = "_loomtree_updated_at"
 LAYOUT_ATTR = "_loomtree_layout_mode"
+COLUMN_WIDTH_ATTR = "_loomtree_column_width"
 TEXT_MARKS_ATTR = "_loomtree_text_marks"
 NOTE_ATTR = "_loomtree_note"
 NOTE_MARKS_ATTR = "_loomtree_note_marks"
@@ -276,6 +284,7 @@ def parse_plain(text: str, root_id: str = "home") -> ImportPlan:
                 "note": {"text": "", "marks": []},
                 "completedAt": None,
                 "layoutMode": "list",
+                "columnWidth": None,
             }
         )
         if parent_placement_id is None:
@@ -398,6 +407,28 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
             mapped = FOREIGN_LAYOUT_ALIASES.get(layout_raw, layout_raw)
             layout = mapped if mapped in LAYOUT_MODES else "list"
 
+        column_width: int | None = None
+        if COLUMN_WIDTH_ATTR in attrs:
+            raw_cw = attrs[COLUMN_WIDTH_ATTR].strip()
+            if raw_cw:
+                try:
+                    parsed_cw = int(raw_cw)
+                except ValueError as error:
+                    raise HTTPException(422, "Invalid column width") from error
+                if parsed_cw < MIN_COLUMN_WIDTH or parsed_cw > MAX_COLUMN_WIDTH:
+                    raise HTTPException(422, "Invalid column width")
+                column_width = parsed_cw
+        else:
+            for flag in ("columnWidth", "_column_width", "column_width"):
+                if flag in attrs and attrs[flag].strip():
+                    try:
+                        parsed_cw = int(round(float(attrs[flag].strip())))
+                    except ValueError:
+                        parsed_cw = -1
+                    if MIN_COLUMN_WIDTH <= parsed_cw <= MAX_COLUMN_WIDTH:
+                        column_width = parsed_cw
+                    break
+
         created_at = attrs.get(CREATED_ATTR) or None
         updated_at = attrs.get(UPDATED_ATTR) or None
 
@@ -416,6 +447,7 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
             "note": {"text": note_text, "marks": note_marks},
             "completedAt": completed_at,
             "layoutMode": layout,
+            "columnWidth": column_width,
         }
         if created_at is not None:
             node["createdAt"] = created_at
@@ -571,6 +603,14 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
         _validate_marks(node["note"]["marks"], note, "note marks")
         if node["layoutMode"] not in LAYOUT_MODES:
             raise HTTPException(422, "Invalid layout mode")
+        cw = node.get("columnWidth")
+        if cw is not None and (
+            isinstance(cw, bool)
+            or not isinstance(cw, int)
+            or cw < MIN_COLUMN_WIDTH
+            or cw > MAX_COLUMN_WIDTH
+        ):
+            raise HTTPException(422, "Invalid column width")
         if node["completedAt"] is not None and not isinstance(node["completedAt"], str):
             raise HTTPException(422, "Invalid completion state")
         try:
@@ -784,6 +824,7 @@ def _snapshot_from_source(source: dict[str, Any] | sqlite3.Connection) -> dict[s
                 "note": json.loads(row["note_json"]),
                 "completedAt": row["completed_at"],
                 "layoutMode": row["layout_mode"],
+                "columnWidth": row["column_width"],
                 "createdAt": row["created_at"],
                 "updatedAt": row["updated_at"],
             }
@@ -1016,6 +1057,8 @@ def export_opml(
             attrs += _xml_attr(UPDATED_ATTR, node["updatedAt"])
         if node.get("layoutMode", "list") != "list":
             attrs += _xml_attr(LAYOUT_ATTR, node["layoutMode"])
+        if node.get("columnWidth") is not None:
+            attrs += _xml_attr(COLUMN_WIDTH_ATTR, str(node["columnWidth"]))
         marks = node["text"].get("marks", [])
         if marks:
             attrs += _xml_attr(TEXT_MARKS_ATTR, json.dumps(marks, ensure_ascii=False, separators=(",", ":")))
@@ -1705,6 +1748,7 @@ def parse_markdown(markdown: str, root_id: str = "home") -> ImportPlan:
                 "note": {"text": "", "marks": []},
                 "completedAt": completed_at,
                 "layoutMode": layout_mode,
+                "columnWidth": None,
             }
         )
         if parent_placement_id is None:
@@ -1874,8 +1918,8 @@ def insert_clean_plan_in_db(
 ) -> None:
     ts = timestamp or _now()
     db.executemany(
-        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 node["id"],
@@ -1883,6 +1927,7 @@ def insert_clean_plan_in_db(
                 json.dumps(node["note"]),
                 node["completedAt"],
                 node["layoutMode"],
+                node.get("columnWidth"),
                 node.get("createdAt") or ts,
                 node.get("updatedAt") or ts,
             )
@@ -2049,8 +2094,8 @@ def _execute_import(
             with capture_delta(db) as recorder:
                 if remapped.nodes:
                     db.executemany(
-                        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         [
                             (
                                 node["id"],
@@ -2058,6 +2103,7 @@ def _execute_import(
                                 json.dumps(node["note"]),
                                 node["completedAt"],
                                 node["layoutMode"],
+                                node.get("columnWidth"),
                                 node.get("createdAt") or timestamp,
                                 node.get("updatedAt") or timestamp,
                             )

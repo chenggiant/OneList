@@ -4,7 +4,8 @@ function escapeAttribute(value: string) {
 
 export function contentFor(id: string) {
   const row = document.getElementById('item-' + id)
-  return row?.querySelector<HTMLElement>('[data-testid="node-content"]')
+    ?? document.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+  return row?.querySelector<HTMLElement>('[data-testid="node-content"]') ?? null
 }
 
 export function noteFor(id: string) {
@@ -72,8 +73,14 @@ export function restoreCaret(id: string, offset?: number, end?: number) {
   const selection = window.getSelection()
   selection?.removeAllRanges()
   selection?.addRange(range)
-  document.getElementById('item-' + id)?.scrollIntoView({ block: 'nearest' })
+  const rowEl = document.getElementById('item-' + id)
+    ?? document.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+  rowEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   return true
+}
+
+export function focusPlacementEdge(id: string, edge: 'start' | 'end' = 'start') {
+  return edge === 'start' ? restoreCaret(id, 0, 0) : restoreCaret(id)
 }
 
 export function restoreNoteCaret(id: string, start?: number, end?: number) {

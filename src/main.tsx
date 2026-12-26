@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { contentFor, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
+import { contentFor, focusPlacementEdge, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import {
   loadAllBacklinks,
@@ -52,7 +52,8 @@ import { renderInlineRichText } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
-import { Board, type BoardRowView } from './Board'
+import { Board, type BoardMode, type BoardRowView } from './Board'
+import { type TableCallbacks, type TableCellSlot, type TableResizeTarget } from './Table'
 import { beginPointerDrag, resolveDrop, type DragSelection, type ResolvedMove } from './drag'
 import { computeNumberedIndices, deriveWorkspace } from './derived'
 import { SearchControls } from './SearchControls'
@@ -118,6 +119,7 @@ const SLASH_LAYOUT_MODES: Partial<Record<SlashCommandId, LayoutMode>> = {
   paragraph: 'paragraph',
   quote: 'quote',
   divider: 'divider',
+  table: 'table',
 }
 
 function loadLastHighlightColor(): TextColorId {
@@ -268,7 +270,8 @@ function syncUrlQuery(next: string) {
 
 type PendingField = { version: number; doc: RichText }
 type PendingLayout = { version: number; value: LayoutMode }
-type PendingNode = { text?: PendingField; note?: PendingField; layoutMode?: PendingLayout }
+type PendingColumnWidth = { version: number; value: number | null }
+type PendingNode = { text?: PendingField; note?: PendingField; layoutMode?: PendingLayout; columnWidth?: PendingColumnWidth }
 type PendingMap = Record<string, PendingNode>
 type PendingFocus = { placementId: PlacementId; start?: number; end?: number; target: 'content' | 'note' }
 type PickerState = Omit<LinkQueryState, 'placementId' | 'nodeId'> & {
@@ -322,6 +325,7 @@ type QueueMeta = {
   splitPlacementId?: PlacementId
   refreshMeta?: boolean
   focusFirstCreated?: boolean
+  focusTableColumn?: { tablePlacementId: PlacementId; mode: 'last' | 'index'; colIndex?: number }
 }
 type OptimisticSplit = {
   newPlacementId: PlacementId
@@ -475,10 +479,25 @@ type AppActions = {
   suggestionHover: (placementId: PlacementId, index: number) => void
   dragStart: RowHandlers['onDragStart']
   addChild: (parentId: PlacementId) => void
+  resizeColumn: (columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) => void
+  startColumnDrag: (event: ReactPointerEvent<HTMLElement>, placementId: PlacementId, sourceKind?: 'handle' | 'bullet') => void
+  startCardBulletDrag: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
+  tableAddRow: (tablePlacementId: PlacementId, afterRowPlacementId?: PlacementId, columnCount?: number) => void
+  tableAddColumn: (tablePlacementId: PlacementId) => void
+  tableMaterializeCell: (tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number) => void
+  tableNavigateCell: (tablePlacementId: PlacementId, target: TableCellSlot, edge: 'start' | 'end') => void
+  tableEnterCell: (tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number, columnCount: number) => void
+  tableMoveRow: (rowPlacementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
+  tableMoveColumn: (tablePlacementId: PlacementId, fromIndex: number, toIndex: number) => void
+  tableResizeColumn: (target: TableResizeTarget, width: number | null) => void
+  tableDuplicateColumn: (tablePlacementId: PlacementId, colIndex: number) => void
+  tableDeleteColumn: (tablePlacementId: PlacementId, colIndex: number) => void
+  tableSelectCells: (placementIds: PlacementId[]) => void
   movePlacement: (placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
   dropResolvedMove: (placementId: PlacementId, move: ResolvedMove, selection: DragSelection) => void
   hoverExpandCollapsed: (placementId: PlacementId) => void
   batchCompleteSelected: () => void
+  batchToggleFormat: (kind: FormatKind) => void
   batchIndentSelected: () => void
   batchOutdentSelected: () => void
   batchReorderSelected: (direction: 'up' | 'down') => void
@@ -510,6 +529,7 @@ function mergeNode(node: Node, pending: PendingMap): Node {
     text: entry.text?.doc ?? node.text,
     note: entry.note?.doc ?? node.note,
     layoutMode: entry.layoutMode?.value ?? node.layoutMode,
+    columnWidth: entry.columnWidth ? entry.columnWidth.value : node.columnWidth,
   }
 }
 
@@ -569,7 +589,8 @@ function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, spli
       const text = entry.text && entry.text.version > baseVersion ? entry.text.doc : node.text
       const note = entry.note ? entry.note.doc : node.note
       const layoutMode = entry.layoutMode ? entry.layoutMode.value : node.layoutMode
-      patchedNodes.set(nodeId, { ...node, text, note, layoutMode })
+      const columnWidth = entry.columnWidth ? entry.columnWidth.value : node.columnWidth
+      patchedNodes.set(nodeId, { ...node, text, note, layoutMode, columnWidth })
     }
   }
   return applyWorkspaceDelta(workspace, {
@@ -1028,6 +1049,45 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }), [])
   const renderRowStable = useCallback((row: Row, chrome?: NodeRowChrome) => renderNodeRowRef.current(row, chrome), [])
   const addChildStable = useCallback((parentId: PlacementId) => actionsRef.current!.addChild(parentId), [])
+  const resizeColumnStable = useCallback(
+    (columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) =>
+      actionsRef.current!.resizeColumn(columnPlacementId, width, columnNodeId),
+    [],
+  )
+  const columnDragStartStable = useCallback(
+    (event: ReactPointerEvent<HTMLElement>, placementId: PlacementId, sourceKind?: 'handle' | 'bullet') =>
+      actionsRef.current!.startColumnDrag(event, placementId, sourceKind),
+    [],
+  )
+  const cardBulletDragStartStable = useCallback(
+    (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) =>
+      actionsRef.current!.startCardBulletDrag(event, placementId),
+    [],
+  )
+  const tableCallbacksStable = useMemo<TableCallbacks>(() => ({
+    onAddRow: (tablePlacementId, afterRowPlacementId, columnCount) =>
+      actionsRef.current!.tableAddRow(tablePlacementId, afterRowPlacementId, columnCount),
+    onAddColumn: tablePlacementId =>
+      actionsRef.current!.tableAddColumn(tablePlacementId),
+    onMaterializeCell: (tablePlacementId, rowPlacementId, colIndex) =>
+      actionsRef.current!.tableMaterializeCell(tablePlacementId, rowPlacementId, colIndex),
+    onNavigateCell: (tablePlacementId, target, edge) =>
+      actionsRef.current!.tableNavigateCell(tablePlacementId, target, edge),
+    onEnterCell: (tablePlacementId, rowPlacementId, colIndex, columnCount) =>
+      actionsRef.current!.tableEnterCell(tablePlacementId, rowPlacementId, colIndex, columnCount),
+    onMoveRow: (rowPlacementId, parentPlacementId, rank, selection) =>
+      actionsRef.current!.tableMoveRow(rowPlacementId, parentPlacementId, rank, selection),
+    onMoveColumn: (tablePlacementId, fromIndex, toIndex) =>
+      actionsRef.current!.tableMoveColumn(tablePlacementId, fromIndex, toIndex),
+    onResizeColumn: (target, width) =>
+      actionsRef.current!.tableResizeColumn(target, width),
+    onDuplicateColumn: (tablePlacementId, colIndex) =>
+      actionsRef.current!.tableDuplicateColumn(tablePlacementId, colIndex),
+    onDeleteColumn: (tablePlacementId, colIndex) =>
+      actionsRef.current!.tableDeleteColumn(tablePlacementId, colIndex),
+    onSelectCells: placementIds =>
+      actionsRef.current!.tableSelectCells(placementIds),
+  }), [])
 
   const effectiveWorkspace = useMemo<Workspace>(
     () => buildEffectiveWorkspace(workspace, pending, optimisticSplits),
@@ -1141,7 +1201,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [effectiveWorkspace.rootPlacementId, effectiveWorkspace.placements, derived.index.childrenByParent])
 
   const tagColors = useMemo(() => new Map<string, string>(Object.entries(tagColorMap)), [tagColorMap])
-  const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board')
+  const rootLayoutMode: LayoutMode = rootNode
+    ? rootNode.layoutMode
+    : (settings.homeLayoutMode ?? 'list')
+  const isBoardRoot = Boolean(rootPlacement && rootLayoutMode === 'board')
+  const isTableRoot = Boolean(rootPlacement && rootLayoutMode === 'table')
+  const boardViewMode: BoardMode = rootLayoutMode === 'board'
+    ? 'board'
+    : rootLayoutMode === 'table'
+      ? 'table'
+      : 'list'
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
   const pickerTotalItems = picker ? pickerItemCount(pickerCandidates.length, picker.query) : 0
   const activePickerIndex = picker && pickerTotalItems ? Math.min(picker.active, pickerTotalItems - 1) : 0
@@ -1275,6 +1344,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     publishPending({ ...previous, [nodeId]: { ...entry, layoutMode: { version, value } } })
   }
 
+  function setPendingColumnWidth(nodeId: NodeId, value: number | null, version: number) {
+    const previous = pendingRef.current
+    const entry = previous[nodeId] ?? {}
+    publishPending({ ...previous, [nodeId]: { ...entry, columnWidth: { version, value } } })
+  }
+
   function clearPendingUpTo(version: number) {
     let changed = false
     const next: PendingMap = {}
@@ -1286,7 +1361,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       else if (entry.note) changed = true
       if (entry.layoutMode && entry.layoutMode.version > version) kept.layoutMode = entry.layoutMode
       else if (entry.layoutMode) changed = true
-      if (kept.text || kept.note || kept.layoutMode) next[id] = kept
+      if (entry.columnWidth && entry.columnWidth.version > version) kept.columnWidth = entry.columnWidth
+      else if (entry.columnWidth) changed = true
+      if (kept.text || kept.note || kept.layoutMode || kept.columnWidth) next[id] = kept
     }
     if (changed) publishPending(next)
   }
@@ -1322,8 +1399,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             loadAttachments().then(setAttachments).catch(() => {})
             loadStarred().then(setStarred).catch(() => {})
           }
+          const activeEl = document.activeElement
+          const inNonOutlineInput = activeEl instanceof HTMLElement
+            && (activeEl.matches('input, textarea') || activeEl.closest('[data-testid="search-input"]'))
+            && !activeEl.closest('[data-testid="node-row"]')
           let handledCreatedFocus = false
-          if (job.meta.focusFirstCreated && prevPlacementIds) {
+          if (job.meta.focusTableColumn && !inNonOutlineInput) {
+            const spec = job.meta.focusTableColumn
+            const firstRow = children(nextWorkspace, spec.tablePlacementId)[0]
+            if (firstRow) {
+              const rowCells = children(nextWorkspace, firstRow.id)
+              const targetCell = spec.mode === 'last'
+                ? rowCells.at(-1)
+                : rowCells[Math.max(0, Math.min(spec.colIndex ?? 0, rowCells.length - 1))]
+              if (targetCell) {
+                const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
+                const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
+                if (upToOk && focusOk) {
+                  setPendingFocus({ placementId: targetCell.id, start: 0, end: 0, target: 'content' })
+                  handledCreatedFocus = true
+                }
+              }
+            }
+          }
+          if (!handledCreatedFocus && !inNonOutlineInput && job.meta.focusFirstCreated && prevPlacementIds) {
             const upserted = result.delta?.placements.upsert ?? nextWorkspace.placements
             const created = upserted.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
               ?? nextWorkspace.placements.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
@@ -1336,7 +1435,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               }
             }
           }
-          if (!handledCreatedFocus && job.meta.restore !== false && result.cursor.placementId) {
+          if (!handledCreatedFocus && !inNonOutlineInput && job.meta.restore !== false && result.cursor.placementId) {
             const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
             const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
             if (upToOk && focusOk) {
@@ -1447,6 +1546,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       splitPlacementId?: PlacementId
       refreshMeta?: boolean
       focusFirstCreated?: boolean
+      focusTableColumn?: { tablePlacementId: PlacementId; mode: 'last' | 'index'; colIndex?: number }
     } = {},
   ) {
     typing.current.boundary()
@@ -1467,6 +1567,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         splitPlacementId: options.splitPlacementId,
         refreshMeta: options.refreshMeta,
         focusFirstCreated: options.focusFirstCreated,
+        focusTableColumn: options.focusTableColumn,
       },
     })
   }
@@ -1532,7 +1633,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (event.button !== 0 || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey) return
       const target = event.target
       if (!(target instanceof Element)) return
-      if (target.closest('.dot, .drag-handle, .mirror-controls, .expand, .wf-selection-menu, .file-preview, button, a, input, textarea')) {
+      if (target.closest('.dot, .drag-handle, .mirror-controls, .expand, .wf-selection-menu, .file-preview, [data-testid="table-root"], .board-column-resizer, button, a, input, textarea')) {
         startRowId = null
         startRowRect = null
         crossRowActive = false
@@ -1699,7 +1800,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!selectedIds.size) return
     const onPointerDown = (event: globalThis.PointerEvent) => {
       const target = event.target
-      if (target instanceof Element && (target.closest('.wf-selection-menu') || target.closest('.dot'))) return
+      if (target instanceof Element) {
+        if (target.closest('.wf-selection-menu') || target.closest('.dot') || target.closest('[data-testid="mirror-menu"]')) return
+        if (target.closest('[data-testid="mirror-menu-button"]')) {
+          const pid = target.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId as PlacementId | undefined
+          if (pid && selectedIdsRef.current.has(pid)) return
+        }
+      }
       setSelectedIds(new Set())
       selectionAnchorRef.current = null
     }
@@ -1785,6 +1892,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [moreMenuOpen])
 
   function updateQuery(next: string | ((previous: string) => string)) {
+    focusVersionRef.current += 1
     setQuery(previous => {
       const resolved = typeof next === 'function' ? next(previous) : next
       syncUrlQuery(resolved)
@@ -1990,6 +2098,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         ) {
           event.preventDefault()
           actionsRef.current?.batchReorderSelected(event.key === 'ArrowUp' ? 'up' : 'down')
+          return
+        }
+        if (mod && !event.altKey && !event.shiftKey && (key === 'b' || key === 'i' || key === 'u')) {
+          event.preventDefault()
+          actionsRef.current?.batchToggleFormat(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline')
           return
         }
         if (mod && event.key === 'Enter') {
@@ -4104,8 +4217,33 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     })
   }
 
+  function selectedRowsForBatch(): Row[] {
+    const selected = selectedIdsRef.current
+    if (!selected.size) return []
+    const seen = new Set<PlacementId>()
+    const result: Row[] = []
+    for (const row of displayRows) {
+      if (selected.has(row.placement.id)) {
+        seen.add(row.placement.id)
+        result.push(row)
+      }
+    }
+    if (seen.size < selected.size) {
+      for (const id of selected) {
+        if (seen.has(id)) continue
+        const placement = derived.index.placements.get(id)
+        const node = placement?.nodeId ? (effectiveNodeById(placement.nodeId) ?? derived.index.nodes.get(placement.nodeId)) : undefined
+        if (placement && node) {
+          seen.add(id)
+          result.push({ placement, node, depth: 0 })
+        }
+      }
+    }
+    return result
+  }
+
   function batchCompleteSelected() {
-    const rows = displayRows.filter(row => selectedIdsRef.current.has(row.placement.id))
+    const rows = selectedRowsForBatch()
     if (!rows.length) return
     const uniqueNodes = new Map<NodeId, Node>()
     for (const row of rows) uniqueNodes.set(row.node.id, effectiveNodeById(row.node.id) ?? row.node)
@@ -4121,6 +4259,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       showToast(IS_MAC ? 'Completed item hidden (⌘O to show)' : 'Completed item hidden (Ctrl+O to show)')
     }
     const anchorId = rows[0].placement.id
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: anchorId, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function batchToggleFormat(kind: FormatKind) {
+    const rows = selectedRowsForBatch()
+    if (!rows.length) return
+    const uniqueNodes = new Map<NodeId, { node: Node; placementId: PlacementId }>()
+    for (const row of rows) {
+      if (!uniqueNodes.has(row.node.id)) {
+        uniqueNodes.set(row.node.id, {
+          node: effectiveNodeById(row.node.id) ?? row.node,
+          placementId: row.placement.id,
+        })
+      }
+    }
+    const nonEmpty = [...uniqueNodes.values()].filter(entry => entry.node.text.text.length > 0 && entry.node.layoutMode !== 'code')
+    if (!nonEmpty.length) return
+    const allFormatted = nonEmpty.every(entry =>
+      hasActiveFormat(entry.node.text, kind, 0, entry.node.text.text.length),
+    )
+    const shouldEnable = !allFormatted
+    const commands: Command[] = []
+    const version = ++localVersion.current
+    for (const { node, placementId } of nonEmpty) {
+      const nextDoc = setFormat(node.text, kind, 0, node.text.text.length, shouldEnable)
+      setPendingField(node.id, 'text', nextDoc, version)
+      commands.push({
+        op: 'editText',
+        nodeId: node.id,
+        text: nextDoc,
+        placementId,
+        beforeCursor: { placementId, start: 0, end: 0, target: 'content' },
+      })
+    }
+    if (!commands.length) return
+    const anchorId = nonEmpty[0].placementId
     commit(
       commands.length > 1
         ? { op: 'batch', commands, beforeCursor: { placementId: anchorId, start: 0, end: 0, target: 'content' } }
@@ -4427,6 +4607,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function setRowLayoutMode(row: Row, mode: LayoutMode) {
     setMirrorMenuFor(null)
+    if (selectedIdsRef.current.size > 1 && selectedIdsRef.current.has(row.placement.id)) {
+      batchSetLayoutMode(mode)
+      return
+    }
     const currentNode = effectiveNodeById(row.node.id) ?? row.node
     if (mode === currentNode.layoutMode) return
     if (mode === 'code' || (mode === 'list' && currentNode.layoutMode === 'code')) {
@@ -4537,7 +4721,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       batchConvertToQuoteBlock()
       return
     }
-    const rows = displayRows.filter(row => selectedIdsRef.current.has(row.placement.id))
+    const rows = selectedRowsForBatch()
     if (!rows.length) return
     const uniqueNodes = new Map<NodeId, Node>()
     for (const row of rows) uniqueNodes.set(row.node.id, effectiveNodeById(row.node.id) ?? row.node)
@@ -5206,11 +5390,279 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   function toggleBoard() {
-    if (!rootNode) return
+    if (!rootNode) {
+      const next: 'list' | 'board' = rootLayoutMode === 'board' ? 'list' : 'board'
+      void handleUpdateSettings({ homeLayoutMode: next })
+      return
+    }
+    const next: LayoutMode = rootNode.layoutMode === 'board' ? 'list' : 'board'
+    const version = ++localVersion.current
+    setPendingLayoutMode(rootNode.id, next, version)
     commit(
-      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: rootNode.layoutMode === 'board' ? 'list' : 'board' },
+      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: next },
       { placementId: root, start: 0, end: 0 },
     )
+  }
+
+  function toggleTable() {
+    if (!rootNode) {
+      const next: 'list' | 'table' = rootLayoutMode === 'table' ? 'list' : 'table'
+      void handleUpdateSettings({ homeLayoutMode: next })
+      return
+    }
+    const next: LayoutMode = rootNode.layoutMode === 'table' ? 'list' : 'table'
+    const version = ++localVersion.current
+    setPendingLayoutMode(rootNode.id, next, version)
+    commit(
+      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: next },
+      { placementId: root, start: 0, end: 0 },
+    )
+  }
+
+  function resizeColumn(columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) {
+    const version = ++localVersion.current
+    setPendingColumnWidth(columnNodeId, width, version)
+    commit(
+      { op: 'setColumnWidth', nodeId: columnNodeId, placementId: columnPlacementId, width },
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function startColumnDrag(
+    event: ReactPointerEvent<HTMLElement>,
+    placementId: PlacementId,
+    sourceKind: 'handle' | 'bullet' = 'handle',
+  ) {
+    const source = event.currentTarget.closest<HTMLElement>('.board-column')
+      ?? event.currentTarget.closest<HTMLElement>('[data-testid="node-row"]')
+    if (!source) return
+    beginPointerDrag({
+      kind: 'column',
+      placementId,
+      source,
+      event,
+      thresholdPx: sourceKind === 'bullet' ? 6 : 0,
+      onDragActivated: sourceKind === 'bullet'
+        ? () => { suppressBulletClickRef.current = placementId }
+        : undefined,
+      onHoverCollapsed: targetId => actionsRef.current?.hoverExpandCollapsed(targetId),
+      getMove: target => resolveDrop(current.current, placementId, target),
+      onDrop: (move, selection) => actionsRef.current?.dropResolvedMove(placementId, move, selection),
+      onEnd: sourceKind === 'bullet'
+        ? () => {
+            setTimeout(() => {
+              if (suppressBulletClickRef.current === placementId) suppressBulletClickRef.current = null
+            }, 0)
+          }
+        : undefined,
+    })
+  }
+
+  function startCardBulletDrag(event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) {
+    const source = event.currentTarget.closest<HTMLElement>('.board-card')
+      ?? event.currentTarget.closest<HTMLElement>('[data-testid="node-row"]')
+    if (!source) return
+    beginPointerDrag({
+      kind: 'card',
+      placementId,
+      source,
+      event,
+      thresholdPx: 6,
+      onDragActivated: () => {
+        suppressBulletClickRef.current = placementId
+      },
+      onHoverCollapsed: targetId => actionsRef.current?.hoverExpandCollapsed(targetId),
+      getMove: target => resolveDrop(current.current, placementId, target),
+      onDrop: (move, selection) => actionsRef.current?.dropResolvedMove(placementId, move, selection),
+      onEnd: () => {
+        setTimeout(() => {
+          if (suppressBulletClickRef.current === placementId) suppressBulletClickRef.current = null
+        }, 0)
+      },
+    })
+  }
+
+  function activeTableCellCursor(fallbackPlacementId: PlacementId): Cursor {
+    const active = document.activeElement
+    const rowEl = active instanceof Element ? active.closest<HTMLElement>('[data-testid="node-row"]') : null
+    const pid = (rowEl?.dataset.placementId as PlacementId | undefined) ?? fallbackPlacementId
+    const sel = rowEl ? selectionOffset() : { start: 0, end: 0 }
+    return { placementId: pid, start: sel.start, end: sel.end, target: 'content' }
+  }
+
+  function tableAddRow(tablePlacementId: PlacementId, afterRowPlacementId?: PlacementId, columnCount = 1) {
+    const latest = current.current
+    const existingRows = children(latest, tablePlacementId)
+    let rank: string
+    if (afterRowPlacementId) {
+      const idx = existingRows.findIndex(r => r.id === afterRowPlacementId)
+      const afterRow = idx >= 0 ? existingRows[idx] : existingRows.at(-1)
+      const nextRow = idx >= 0 ? existingRows[idx + 1] : undefined
+      rank = rankBetween(afterRow?.rank, nextRow?.rank)
+    } else {
+      rank = rankBetween(existingRows.at(-1)?.rank, undefined)
+    }
+    const cols = Math.max(1, columnCount)
+    const rowNodeId = `n-${shortId()}` as NodeId
+    const rowPlacementId = `p-${shortId()}` as PlacementId
+    const commands: Command[] = [
+      {
+        op: 'createPlacement',
+        parentPlacementId: tablePlacementId,
+        rank,
+        text: { text: '', marks: [] },
+        newNodeId: rowNodeId,
+        newPlacementId: rowPlacementId,
+      },
+    ]
+    let firstCellPlacementId: PlacementId = rowPlacementId
+    let prevCellRank: string | undefined
+    for (let i = 0; i < cols; i++) {
+      const cellNodeId = `n-${shortId()}` as NodeId
+      const cellPlacementId = `p-${shortId()}` as PlacementId
+      if (i === 0) firstCellPlacementId = cellPlacementId
+      const cellRank = rankBetween(prevCellRank, undefined)
+      prevCellRank = cellRank
+      commands.push({
+        op: 'createPlacement',
+        parentPlacementId: rowPlacementId,
+        rank: cellRank,
+        text: { text: '', marks: [] },
+        newNodeId: cellNodeId,
+        newPlacementId: cellPlacementId,
+      })
+    }
+    commit(
+      {
+        op: 'batch',
+        commands,
+        beforeCursor: activeTableCellCursor(afterRowPlacementId ?? tablePlacementId),
+      },
+      { placementId: firstCellPlacementId, start: 0, end: 0, target: 'content' },
+    )
+  }
+
+  function tableAddColumn(tablePlacementId: PlacementId) {
+    commit(
+      {
+        op: 'insertTableColumn',
+        tablePlacementId,
+        ensureHeaderRow: true,
+        beforeCursor: activeTableCellCursor(tablePlacementId),
+      },
+      { placementId: null, start: 0, end: 0, target: 'content' },
+      { focusTableColumn: { tablePlacementId, mode: 'last' } },
+    )
+  }
+
+  function tableMaterializeCell(tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number) {
+    const latest = current.current
+    const existing = children(latest, rowPlacementId)
+    if (existing[colIndex]) {
+      focusPlacementEdge(existing[colIndex].id, 'start')
+      return
+    }
+    const countToCreate = colIndex - existing.length + 1
+    if (countToCreate <= 0) return
+    const commands: Command[] = []
+    let prevRank = existing.at(-1)?.rank
+    let targetCellId: PlacementId = rowPlacementId
+    for (let i = 0; i < countToCreate; i++) {
+      const cellNodeId = `n-${shortId()}` as NodeId
+      const cellPlacementId = `p-${shortId()}` as PlacementId
+      const rank = rankBetween(prevRank, undefined)
+      prevRank = rank
+      targetCellId = cellPlacementId
+      commands.push({
+        op: 'createPlacement',
+        parentPlacementId: rowPlacementId,
+        rank,
+        text: { text: '', marks: [] },
+        newNodeId: cellNodeId,
+        newPlacementId: cellPlacementId,
+      })
+    }
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: activeTableCellCursor(tablePlacementId) }
+        : commands[0],
+      { placementId: targetCellId, start: 0, end: 0, target: 'content' },
+    )
+  }
+
+  function tableNavigateCell(tablePlacementId: PlacementId, target: TableCellSlot, edge: 'start' | 'end') {
+    if (selectedIdsRef.current.size > 0) clearSelection()
+    if (target.cell) {
+      focusPlacementEdge(target.cell.placement.id, edge)
+      return
+    }
+    tableMaterializeCell(tablePlacementId, target.rowPlacementId, target.colIndex)
+  }
+
+  function tableEnterCell(tablePlacementId: PlacementId, rowPlacementId: PlacementId, _colIndex: number, columnCount: number) {
+    tableAddRow(tablePlacementId, rowPlacementId, columnCount)
+  }
+
+  function tableMoveRow(rowPlacementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) {
+    movePlacement(rowPlacementId, parentPlacementId, rank, selection)
+  }
+
+  function tableMoveColumn(tablePlacementId: PlacementId, fromIndex: number, toIndex: number) {
+    commit(
+      {
+        op: 'moveTableColumn',
+        tablePlacementId,
+        fromIndex,
+        toIndex,
+        beforeCursor: activeTableCellCursor(tablePlacementId),
+      },
+      { placementId: null, start: 0, end: 0, target: 'content' },
+      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex: toIndex } },
+    )
+  }
+
+  function tableResizeColumn(target: TableResizeTarget, width: number | null) {
+    const version = ++localVersion.current
+    setPendingColumnWidth(target.nodeId, width, version)
+    commit(
+      { op: 'setColumnWidth', nodeId: target.nodeId, placementId: target.placementId, width },
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function tableDuplicateColumn(tablePlacementId: PlacementId, colIndex: number) {
+    setMirrorMenuFor(null)
+    commit(
+      {
+        op: 'duplicateTableColumn',
+        tablePlacementId,
+        index: colIndex,
+        beforeCursor: activeTableCellCursor(tablePlacementId),
+      },
+      { placementId: null, start: 0, end: 0, target: 'content' },
+      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex: colIndex + 1 }, refreshMeta: true },
+    )
+  }
+
+  function tableDeleteColumn(tablePlacementId: PlacementId, colIndex: number) {
+    setMirrorMenuFor(null)
+    commit(
+      {
+        op: 'deleteTableColumn',
+        tablePlacementId,
+        index: colIndex,
+        beforeCursor: activeTableCellCursor(tablePlacementId),
+      },
+      { placementId: null, start: 0, end: 0, target: 'content' },
+      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex }, refreshMeta: true },
+    )
+  }
+
+  function tableSelectCells(placementIds: PlacementId[]) {
+    selectionAnchorRef.current = placementIds[0] ?? null
+    setSelectedIds(new Set(placementIds))
   }
 
   function startDrag(event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') {
@@ -6199,6 +6651,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     openLinkPopover: (placementId, nodeId, mark, rect) => setLinkPopover({ placementId, nodeId, mark, rect }),
     toggleCompleteRow: row => {
       setMirrorMenuFor(null)
+      if (selectedIdsRef.current.size > 1 && selectedIdsRef.current.has(row.placement.id)) {
+        batchCompleteSelected()
+        return
+      }
       const currentNode = effectiveNodeById(row.node.id) ?? row.node
       if (!currentNode.completedAt && !showCompleted) {
         showToast(IS_MAC ? 'Completed item hidden (⌘O to show)' : 'Completed item hidden (Ctrl+O to show)')
@@ -6286,10 +6742,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     suggestionHover: (placementId, index) => setEditorSuggestions(previous => previous && previous.placementId === placementId ? { ...previous, index } : previous),
     dragStart: startDrag,
     addChild,
+    resizeColumn,
+    startColumnDrag,
+    startCardBulletDrag,
+    tableAddRow,
+    tableAddColumn,
+    tableMaterializeCell,
+    tableNavigateCell,
+    tableEnterCell,
+    tableMoveRow,
+    tableMoveColumn,
+    tableResizeColumn,
+    tableDuplicateColumn,
+    tableDeleteColumn,
+    tableSelectCells,
     movePlacement,
     dropResolvedMove,
     hoverExpandCollapsed,
     batchCompleteSelected,
+    batchToggleFormat,
     batchIndentSelected,
     batchOutdentSelected,
     batchReorderSelected,
@@ -6756,17 +7227,26 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           >
             <Icon name="star" size={17} filled={Boolean(currentPageStar)} />
           </button>
-          {rootNode && (
-            <button
-              type="button"
-              className={'wf-icon-btn' + (rootNode.layoutMode === 'board' ? ' active' : '')}
-              aria-label={rootNode.layoutMode === 'board' ? 'List' : 'Board'}
-              title={rootNode.layoutMode === 'board' ? 'Switch to List' : 'Switch to Board'}
-              onClick={toggleBoard}
-            >
-              <Icon name={rootNode.layoutMode === 'board' ? 'list' : 'board'} size={17} />
-            </button>
-          )}
+          <button
+            type="button"
+            className={'wf-icon-btn' + (isBoardRoot ? ' active' : '')}
+            data-testid="layout-toggle-board"
+            aria-label={isBoardRoot ? 'List' : 'Board'}
+            title={isBoardRoot ? 'Switch to List' : 'Switch to Board'}
+            onClick={toggleBoard}
+          >
+            <Icon name={isBoardRoot ? 'list' : 'board'} size={17} />
+          </button>
+          <button
+            type="button"
+            className={'wf-icon-btn' + (isTableRoot ? ' active' : '')}
+            data-testid="layout-toggle-table"
+            aria-label={isTableRoot ? 'List' : 'Table'}
+            title={isTableRoot ? 'Switch to List' : 'Switch to Table'}
+            onClick={toggleTable}
+          >
+            <Icon name={isTableRoot ? 'list' : 'layers'} size={17} />
+          </button>
           <button
             type="button"
             className={'wf-icon-btn' + (shortcutsOpen ? ' active' : '')}
@@ -6947,7 +7427,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           </button>
         </div>
       )}
-      <article className={isBoardRoot ? 'wf-page wf-page-board' : 'wf-page'}>
+      <article className={isBoardRoot ? 'wf-page wf-page-board' : isTableRoot ? 'wf-page wf-page-table' : 'wf-page'}>
         {rootNode ? (
           <EditablePageHeading
             node={rootNode}
@@ -6967,17 +7447,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         ) : (
           <h1 className="sr-only">Home</h1>
         )}
-        <div className={isBoardRoot ? 'outline board' : 'outline'}>
+        <div className={isBoardRoot ? 'outline board' : isTableRoot ? 'outline table' : 'outline'}>
           {rootPlacement && <Board
             derived={derived}
             boardPlacement={rootPlacement}
             baseDepth={0}
             showCompleted={showCompleted}
             includedIds={filteredIncludedIds}
-            mode={rootNode?.layoutMode === 'board' ? 'board' : 'list'}
+            mode={boardViewMode}
             renderRow={renderRowStable}
             view={boardView}
             onAddChild={addChildStable}
+            onResizeColumn={resizeColumnStable}
+            onColumnDragStart={columnDragStartStable}
+            onCardBulletDragStart={cardBulletDragStartStable}
+            tableCallbacks={tableCallbacksStable}
           />}
         </div>
         {filtered && filtered.rows.length === 0 && (
@@ -6987,12 +7471,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             <button type="button" onClick={() => updateQuery('')}>Clear search</button>
           </div>
         )}
-        {!filtered && !isBoardRoot && rootNode && displayRows.length === 0 && (
+        {!filtered && !isBoardRoot && !isTableRoot && rootNode && displayRows.length === 0 && (
           <div className="wf-empty-state" data-testid="empty-page-state">
             <p className="wf-empty-state-text">This page has no items yet.</p>
           </div>
         )}
-        {!isBoardRoot && !filtered && (
+        {!isBoardRoot && !isTableRoot && !filtered && (
           <button
             type="button"
             className="wf-add-child"
@@ -7136,6 +7620,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         count={selectedIds.size}
         shortcutsOpen={shortcutsOpen}
         onComplete={batchCompleteSelected}
+        onToggleBold={() => batchToggleFormat('bold')}
         onIndent={batchIndentSelected}
         onOutdent={batchOutdentSelected}
         onConvertToCodeBlock={batchConvertToCodeBlock}

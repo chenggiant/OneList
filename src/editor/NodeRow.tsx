@@ -30,12 +30,19 @@ export type NodeRowChrome = {
   className?: string
   indent?: number
   boardRole?: 'column' | 'card'
+  tableRole?: 'header-cell' | 'cell'
+  tableColIndex?: number
   dragKind?: string
   dragId?: string
-  handleKind?: 'row' | 'card'
+  handleKind?: 'row' | 'card' | 'column'
   handleLabel?: string
+  placeholder?: string
   style?: CSSProperties
   numberedIndex?: number
+  onDragHandlePointerDown?: (event: ReactPointerEvent<HTMLButtonElement>) => void
+  onBulletPointerDown?: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
+  onDuplicateTableColumn?: () => void
+  onDeleteTableColumn?: () => void
 }
 
 export type RowSuggestions = {
@@ -141,28 +148,24 @@ function sameStyle(a: CSSProperties | undefined, b: CSSProperties | undefined): 
 
 function sameChrome(a: NodeRowChrome | undefined, b: NodeRowChrome | undefined): boolean {
   if (a === b) return true
-  if (!a || !b) {
-    const left = a ?? {}
-    const right = b ?? {}
-    return left.className === right.className
-      && left.indent === right.indent
-      && left.boardRole === right.boardRole
-      && left.dragKind === right.dragKind
-      && left.dragId === right.dragId
-      && left.handleKind === right.handleKind
-      && left.handleLabel === right.handleLabel
-      && left.numberedIndex === right.numberedIndex
-      && sameStyle(left.style, right.style)
-  }
-  return a.className === b.className
-    && a.indent === b.indent
-    && a.boardRole === b.boardRole
-    && a.dragKind === b.dragKind
-    && a.dragId === b.dragId
-    && a.handleKind === b.handleKind
-    && a.handleLabel === b.handleLabel
-    && a.numberedIndex === b.numberedIndex
-    && sameStyle(a.style, b.style)
+  const left = a ?? {}
+  const right = b ?? {}
+  return left.className === right.className
+    && left.indent === right.indent
+    && left.boardRole === right.boardRole
+    && left.tableRole === right.tableRole
+    && left.tableColIndex === right.tableColIndex
+    && left.dragKind === right.dragKind
+    && left.dragId === right.dragId
+    && left.handleKind === right.handleKind
+    && left.handleLabel === right.handleLabel
+    && left.placeholder === right.placeholder
+    && left.numberedIndex === right.numberedIndex
+    && left.onDragHandlePointerDown === right.onDragHandlePointerDown
+    && left.onBulletPointerDown === right.onBulletPointerDown
+    && left.onDuplicateTableColumn === right.onDuplicateTableColumn
+    && left.onDeleteTableColumn === right.onDeleteTableColumn
+    && sameStyle(left.style, right.style)
 }
 
 function sameSuggestions(a: RowSuggestions | undefined, b: RowSuggestions | undefined): boolean {
@@ -410,6 +413,8 @@ export const NodeRow = memo(function NodeRow({
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
+  const isTableCell = Boolean(chrome.tableRole)
+  const isCompactLayoutItem = isBoardItem || isTableCell
   const isTemplate = !isCodeBlock && hasTemplateTag(node.text.text)
   const templateLabel = isTemplate ? cleanTemplateTitle(node.text.text) : ''
   const isFolded = placement.collapsed && hasChildren
@@ -417,6 +422,14 @@ export const NodeRow = memo(function NodeRow({
   function selectLayoutMode(mode: LayoutMode) {
     if (mode === 'board') {
       onToggleLayout(row)
+      return
+    }
+    if (mode === 'table') {
+      if (onSetLayoutMode) {
+        onSetLayoutMode(row, layoutMode === 'table' ? 'list' : 'table')
+      } else {
+        onToggleMirrorMenu(placement.id)
+      }
       return
     }
     if (mode === 'code') {
@@ -597,7 +610,7 @@ export const NodeRow = memo(function NodeRow({
         if (!(next instanceof Node) || !event.currentTarget.contains(next)) onRowBlur(placement.id)
       }}
     >
-      {!isBoardItem && indent > 0 && Array.from({ length: indent }, (_, level) => (
+      {!isCompactLayoutItem && indent > 0 && Array.from({ length: indent }, (_, level) => (
         <span
           key={level}
           className="guide"
@@ -605,12 +618,18 @@ export const NodeRow = memo(function NodeRow({
           style={{ left: `calc(var(--wf-indent, 36px) * ${level} + 10px)` }}
         />
       ))}
-      <div className="line" style={!isBoardItem && indent > 0 ? { marginLeft: `calc(var(--wf-indent, 36px) * ${indent})` } : undefined}>
+      <div className="line" style={!isCompactLayoutItem && indent > 0 ? { marginLeft: `calc(var(--wf-indent, 36px) * ${indent})` } : undefined}>
         <div className="row-gutter">
           {chrome.handleKind && (
             <DragHandle
-              label={chrome.handleLabel ?? (chrome.handleKind === 'card' ? 'Drag card' : 'Drag to move')}
-              onPointerDown={event => onDragStart(event, placement.id, chrome.handleKind!)}
+              label={chrome.handleLabel ?? (chrome.handleKind === 'card' ? 'Drag card' : chrome.handleKind === 'column' ? 'Drag column' : 'Drag to move')}
+              onPointerDown={event => {
+                if (chrome.onDragHandlePointerDown) {
+                  chrome.onDragHandlePointerDown(event)
+                } else if (chrome.handleKind === 'row' || chrome.handleKind === 'card') {
+                  onDragStart(event, placement.id, chrome.handleKind)
+                }
+              }}
             />
           )}
           <div className="mirror-controls">
@@ -656,8 +675,9 @@ export const NodeRow = memo(function NodeRow({
           aria-label="Zoom"
           draggable={false}
           onPointerDown={event => {
-            if (!isBoardItem && !event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
-              onBulletPointerDown(event, placement.id)
+            if (!event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+              if (chrome.onBulletPointerDown) chrome.onBulletPointerDown(event, placement.id)
+              else onBulletPointerDown(event, placement.id)
             }
           }}
           onClick={event => {
@@ -701,7 +721,10 @@ export const NodeRow = memo(function NodeRow({
         )}
         <div className="body">
           <div className={isDivider ? 'wf-divider-wrap' : undefined}>
-            <div className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '')}>
+            <div
+              className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '') + (node.text.text.length === 0 ? ' is-empty' : '')}
+              data-placeholder={chrome.placeholder}
+            >
               <PlainTextEditor
                 placementId={placement.id}
                 nodeId={node.id}
@@ -1017,6 +1040,16 @@ export const NodeRow = memo(function NodeRow({
           </button>
           <button
             type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'table' ? ' active' : '')}
+            data-testid="row-menu-table"
+            aria-pressed={layoutMode === 'table'}
+            title={layoutMode === 'table' ? 'Turn into List' : 'Turn into Table'}
+            onClick={() => selectLayoutMode('table')}
+          >
+            <span>Table</span>
+          </button>
+          <button
+            type="button"
             className={'wf-rm-seg-btn' + (isCodeBlock ? ' active' : '')}
             data-testid="row-menu-code-block"
             aria-pressed={isCodeBlock}
@@ -1027,8 +1060,45 @@ export const NodeRow = memo(function NodeRow({
           </button>
         </div>
         <hr className="wf-menu-divider" />
+        {(chrome.onDuplicateTableColumn || chrome.onDeleteTableColumn) && (
+          <>
+            <div className="wf-rm-list" data-testid="table-column-menu">
+              {chrome.onDuplicateTableColumn && (
+                <button
+                  type="button"
+                  className="wf-rm-item"
+                  data-testid="row-menu-duplicate-column"
+                  aria-label="Duplicate column"
+                  onClick={() => {
+                    onToggleMirrorMenu(placement.id)
+                    chrome.onDuplicateTableColumn?.()
+                  }}
+                >
+                  <Icon name="copy" size={14} />
+                  <span>Duplicate column</span>
+                </button>
+              )}
+              {chrome.onDeleteTableColumn && (
+                <button
+                  type="button"
+                  className="wf-rm-item danger"
+                  data-testid="row-menu-delete-column"
+                  aria-label="Delete column"
+                  onClick={() => {
+                    onToggleMirrorMenu(placement.id)
+                    chrome.onDeleteTableColumn?.()
+                  }}
+                >
+                  <Icon name="trash" size={14} />
+                  <span>Delete column</span>
+                </button>
+              )}
+            </div>
+            <hr className="wf-menu-divider" />
+          </>
+        )}
         <div className="wf-rm-list">
-          {isBoardItem && (
+          {isCompactLayoutItem && (
             <button
               type="button"
               className="wf-rm-item"
@@ -1172,7 +1242,7 @@ export const NodeRow = memo(function NodeRow({
           </button>
         </div>
       </div>}
-      {!isBoardItem && !placement.collapsed && backlinks.length > 0 && (
+      {!isCompactLayoutItem && !placement.collapsed && backlinks.length > 0 && (
         <InlineBacklinks
           entries={backlinks}
           workspace={workspace}

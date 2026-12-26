@@ -640,6 +640,7 @@ export type SlashCommandId =
   | 'quote'
   | 'divider'
   | 'board'
+  | 'table'
   | 'codeBlock'
   | 'date'
   | 'note'
@@ -659,6 +660,7 @@ export type SlashCommandItem = {
 export function slashCommandsFor(query: string, node: Node | undefined): SlashCommandItem[] {
   const isDone = Boolean(node?.completedAt)
   const isBoard = node?.layoutMode === 'board'
+  const isTable = node?.layoutMode === 'table'
   const isCode = node?.layoutMode === 'code'
   const all: SlashCommandItem[] = [
     {
@@ -772,6 +774,13 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['board', 'kanban', 'layout', 'turn', ...(isBoard ? ['list'] : [])],
       icon: isBoard ? 'list' : 'board',
       testId: 'slash-board',
+    },
+    {
+      id: 'table',
+      label: isTable ? 'Turn into List' : 'Turn into Table',
+      keywords: ['table', 'grid', 'spreadsheet', 'layout', 'turn', ...(isTable ? ['list'] : [])],
+      icon: isTable ? 'list' : 'layers',
+      testId: 'slash-table',
     },
     {
       id: 'codeBlock',
@@ -1110,6 +1119,7 @@ export function MultiSelectMenu({
   onOutdent,
   onConvertToCodeBlock,
   onSetLayoutMode,
+  onToggleBold,
   onMove,
   onDuplicate,
   onExpandAll,
@@ -1125,6 +1135,7 @@ export function MultiSelectMenu({
   onOutdent: () => void
   onConvertToCodeBlock: () => void
   onSetLayoutMode?: (mode: LayoutMode) => void
+  onToggleBold?: () => void
   onMove?: () => void
   onDuplicate?: () => void
   onExpandAll?: () => void
@@ -1157,6 +1168,11 @@ export function MultiSelectMenu({
       <button type="button" data-testid="multi-select-complete" onClick={onComplete}>
         <Icon name="check" size={14} /> Complete <kbd className="wf-keycap">{mac ? '⌘↵' : 'Ctrl+Enter'}</kbd>
       </button>
+      {onToggleBold && (
+        <button type="button" data-testid="multi-select-bold" onClick={onToggleBold}>
+          <Icon name="edit" size={14} /> Bold <kbd className="wf-keycap">{mac ? '⌘B' : 'Ctrl+B'}</kbd>
+        </button>
+      )}
       <button type="button" data-testid="multi-select-indent" onClick={onIndent}>
         <Icon name="right" size={14} /> Indent <kbd className="wf-keycap">Tab</kbd>
       </button>

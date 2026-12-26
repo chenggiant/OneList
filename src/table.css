@@ -1,0 +1,357 @@
+.wf-table-root {
+  position: relative;
+  margin: 6px 0 14px;
+  max-width: 100%;
+}
+
+.wf-table-root.inline-table {
+  margin: 6px 0 14px 20px;
+}
+
+.wf-table-root[data-selecting-cells='true'] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.table-scroll-container {
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--wf-gray-400) transparent;
+}
+
+.wf-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  background: var(--wf-bg-primary);
+}
+
+.wf-table th,
+.wf-table td {
+  vertical-align: top;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+.wf-table-gutter-cell {
+  width: 28px;
+  padding: 0 2px;
+  vertical-align: middle !important;
+  text-align: center;
+  border: 0;
+  background: transparent;
+}
+
+.table-row-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--wf-gray-400);
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: -2px;
+  cursor: grab;
+  opacity: 0;
+  touch-action: none;
+  user-select: none;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.wf-table-row:hover .table-row-handle,
+.wf-table-row:focus-within .table-row-handle,
+.table-row-handle:focus-visible,
+.wf-table-row[data-dragging='true'] .table-row-handle {
+  opacity: 1;
+}
+
+.table-row-handle:hover,
+.table-row-handle:focus-visible {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-secondary);
+}
+
+.table-row-handle:active {
+  cursor: grabbing;
+}
+
+.wf-table-cell {
+  position: relative;
+  min-height: 34px;
+  padding: 5px 8px;
+  border-right: 1px solid var(--wf-border-primary);
+  border-bottom: 1px solid var(--wf-border-primary);
+  background: var(--wf-bg-primary);
+  text-align: left;
+  font-weight: 400;
+  transition: background-color 0.1s ease;
+}
+
+.wf-table-cell:nth-child(2) {
+  border-left: 1px solid var(--wf-border-primary);
+}
+
+.wf-table-header-cell {
+  border-top: 1px solid var(--wf-border-primary);
+  background: var(--wf-gray-100);
+  font-weight: 600;
+}
+
+.wf-table-header-cell .plain-content,
+.wf-table-header-cell .rich-preview {
+  font-weight: 600;
+  color: var(--wf-text-primary);
+}
+
+.wf-table-synthetic-header-cell {
+  position: relative;
+  height: 10px;
+  border-bottom: 1px solid var(--wf-border-primary);
+  background: transparent;
+}
+
+/* Nested-children left accent border indicator (GAP-04-10) */
+.wf-table-cell.has-nested,
+.wf-table-cell[data-has-nested='true'] {
+  box-shadow: inset 3px 0 0 var(--wf-text-tint);
+}
+
+/* Multi-cell 2D / vertical selection highlight (GAP-04-14) */
+.wf-table-cell.is-selected,
+.wf-table-cell[data-selected='true'] {
+  background: rgba(0, 122, 184, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(0, 122, 184, 0.45);
+}
+
+.wf-table-cell.has-nested.is-selected {
+  box-shadow: inset 3px 0 0 var(--wf-text-tint), inset 0 0 0 1px rgba(0, 122, 184, 0.45);
+}
+
+/* Cell NodeRow layout overrides */
+.table-cell-row {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.table-cell-row.addedToSelection > .line {
+  background: transparent;
+}
+
+.table-cell-row > .line {
+  width: 100%;
+  min-height: 22px;
+  padding: 0;
+  align-items: flex-start;
+}
+
+.table-cell-row > .line > .row-gutter {
+  position: static;
+  order: 2;
+  margin-left: auto;
+  padding-right: 0;
+  height: 22px;
+  gap: 2px;
+}
+
+/* Never show expand triangle inside table grid cells */
+.table-cell-row > .line > .row-gutter > .expand {
+  display: none;
+}
+
+/* Right-side hover bullet on table cells & header cells (zoom + column drag) */
+.table-cell-row > .line > .dot {
+  order: 3;
+  margin-left: 2px;
+  width: 18px;
+  height: 22px;
+  flex: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.wf-table-cell:hover .table-cell-row > .line > .dot,
+.wf-table-cell:focus-within .table-cell-row > .line > .dot,
+.table-cell-row.menu-open > .line > .dot,
+.wf-table-header-cell[data-dragging='true'] .table-cell-row > .line > .dot {
+  opacity: 1;
+}
+
+.table-cell-row > .line > .wf-todo-checkbox,
+.table-cell-row > .line > .wf-numbered-marker {
+  margin-left: 0;
+}
+
+.table-cell-placeholder {
+  display: block;
+  width: 100%;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: text;
+}
+
+/* Column resize handle (GAP-04-12) */
+.table-col-resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 8px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.table-col-resizer::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background-color 0.12s ease;
+}
+
+.table-col-resizer:hover::after,
+.wf-table-header-cell.is-resizing .table-col-resizer::after,
+.wf-table-synthetic-header-cell.is-resizing .table-col-resizer::after {
+  background: var(--wf-text-tint);
+}
+
+/* Add column (+) & Add row (+) controls */
+.wf-table-add-col-cell {
+  width: 36px;
+  padding-left: 4px !important;
+  vertical-align: middle !important;
+  border: 0;
+  background: transparent;
+}
+
+.wf-table-trailing-cell {
+  border: 0;
+  background: transparent;
+}
+
+.table-add-column {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px dashed var(--wf-border-primary);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wf-text-tertiary);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.table-add-column:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+  border-color: var(--wf-gray-400);
+}
+
+.table-add-column-empty {
+  width: auto;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.wf-table-footer {
+  display: flex;
+  align-items: center;
+  padding: 4px 0 0 28px;
+}
+
+.table-add-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px dashed transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wf-text-tertiary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.table-add-row:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+  border-color: var(--wf-border-primary);
+}
+
+.wf-table-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0 6px 28px;
+}
+
+/* Row drag-and-drop drop indicators (GAP-04-11) */
+.wf-table-row[data-dragging='true'] {
+  opacity: 0.4;
+}
+
+.wf-table-row[data-drop='before'] > .wf-table-cell {
+  box-shadow: inset 0 2px 0 var(--wf-text-tint);
+}
+
+.wf-table-row[data-drop='after'] > .wf-table-cell {
+  box-shadow: inset 0 -2px 0 var(--wf-text-tint);
+}
+
+/* Column drag indicator fallback */
+.wf-table-header-cell[data-drop='before']::before,
+.wf-table-header-cell[data-drop='after']::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  z-index: 7;
+  background: var(--wf-text-tint);
+  pointer-events: none;
+}
+
+.wf-table-header-cell[data-drop='before']::before {
+  left: -2px;
+}
+
+.wf-table-header-cell[data-drop='after']::after {
+  right: -2px;
+}
+
+body.wf-col-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+@media (hover: none) {
+  .table-row-handle,
+  .table-cell-row > .line > .dot {
+    opacity: 1;
+  }
+}

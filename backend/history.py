@@ -27,6 +27,7 @@ def node_dto(row: sqlite3.Row) -> dict[str, Any]:
         "note": json.loads(row["note_json"]),
         "completedAt": row["completed_at"],
         "layoutMode": row["layout_mode"],
+        "columnWidth": row["column_width"],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -235,6 +236,7 @@ _CAPTURE_SETUP = [
       note_json TEXT,
       completed_at TEXT,
       layout_mode TEXT,
+      column_width INTEGER,
       created_at TEXT,
       updated_at TEXT
     )""",
@@ -288,12 +290,12 @@ _CAPTURE_SETUP = [
       INSERT OR IGNORE INTO _lt_delta_nodes(id, existed) VALUES (NEW.id, 0);
     END""",
     """CREATE TEMP TRIGGER _lt_trg_nodes_u BEFORE UPDATE ON main.nodes BEGIN
-      INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, created_at, updated_at)
-      VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.created_at, OLD.updated_at);
+      INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)
+      VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.created_at, OLD.updated_at);
     END""",
     """CREATE TEMP TRIGGER _lt_trg_nodes_d BEFORE DELETE ON main.nodes BEGIN
-      INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, created_at, updated_at)
-      VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.created_at, OLD.updated_at);
+      INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)
+      VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.created_at, OLD.updated_at);
     END""",
     """CREATE TEMP TRIGGER _lt_trg_edges_i AFTER INSERT ON main.child_edges BEGIN
       INSERT OR IGNORE INTO _lt_delta_edges(id, existed) VALUES (NEW.id, 0);
@@ -661,13 +663,14 @@ def apply_delta(db: sqlite3.Connection, delta: dict[str, Any]) -> None:
     node_upserts = delta.get("nodes", {}).get("upsert") or []
     if node_upserts:
         db.executemany(
-            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "text_json = excluded.text_json, "
             "note_json = excluded.note_json, "
             "completed_at = excluded.completed_at, "
             "layout_mode = excluded.layout_mode, "
+            "column_width = excluded.column_width, "
             "created_at = excluded.created_at, "
             "updated_at = excluded.updated_at",
             [
@@ -677,6 +680,7 @@ def apply_delta(db: sqlite3.Connection, delta: dict[str, Any]) -> None:
                     json.dumps(node["note"]),
                     node.get("completedAt"),
                     node.get("layoutMode", "list"),
+                    node.get("columnWidth"),
                     node.get("createdAt") or timestamp,
                     node.get("updatedAt") or timestamp,
                 )
@@ -862,14 +866,15 @@ def restore_snapshot(db: sqlite3.Connection, data: dict[str, Any]) -> None:
     timestamp = now()
     for node in data.get("nodes", []):
         db.execute(
-            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 node["id"],
                 json.dumps(node["text"]),
                 json.dumps(node["note"]),
                 node.get("completedAt"),
                 node.get("layoutMode", "list"),
+                node.get("columnWidth"),
                 node.get("createdAt") or timestamp,
                 node.get("updatedAt") or timestamp,
             ),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -43,8 +44,23 @@ RANK_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 RANK_INDEX = {char: idx for idx, char in enumerate(RANK_ALPHABET)}
 SEED_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 SORT_MODES = frozenset({"az", "za", "date", "incomplete", "created", "updated"})
+MIN_COLUMN_WIDTH = 40
+MAX_COLUMN_WIDTH = 2400
 TEMPLATE_TAG_RE = re.compile(r"(?i)(?:(?<=^)|(?<=\s))#template(?=$|[\s.,;:!?)\]}>])")
 TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
+
+
+def validate_column_width(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HTTPException(400, "Invalid column width")
+    if not math.isfinite(value):
+        raise HTTPException(400, "Invalid column width")
+    rounded = int(round(value))
+    if rounded < MIN_COLUMN_WIDTH or rounded > MAX_COLUMN_WIDTH:
+        raise HTTPException(400, "Invalid column width")
+    return rounded
 
 
 def now() -> str:
@@ -895,14 +911,15 @@ def clone_node_subtree(
             raise HTTPException(400, "Unknown node")
         cloned_id = new_id()
         db.execute(
-            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 cloned_id,
                 row["text_json"],
                 row["note_json"],
                 row["completed_at"],
                 row["layout_mode"],
+                row["column_width"],
                 timestamp,
                 timestamp,
             ),
@@ -1279,6 +1296,286 @@ def _rank_after_placement(
     after = refreshed[idx + 1]["rank"] if idx + 1 < len(refreshed) else None
     candidate = rank_between(before, after)
     return candidate if candidate is not None else _rank_above(before)
+
+
+def _rank_before_placement(
+    db: sqlite3.Connection,
+    parent_placement_id: str,
+    before_placement_id: str | None,
+    timestamp: str,
+) -> str:
+    parent = get_placement(db, parent_placement_id)
+    siblings = db.execute(
+        "SELECT id, child_edge_id, rank FROM placements WHERE parent_placement_id = ? "
+        "ORDER BY rank COLLATE BINARY, id",
+        (parent_placement_id,),
+    ).fetchall()
+    if not siblings:
+        return "a"
+    if before_placement_id is None:
+        idx = 0
+    else:
+        found = next((i for i, row in enumerate(siblings) if row["id"] == before_placement_id), None)
+        idx = 0 if found is None else found
+    before = siblings[idx - 1]["rank"] if idx > 0 else None
+    after = siblings[idx]["rank"]
+    candidate = rank_between(before, after)
+    if candidate is not None:
+        used_other: set[str] = set()
+        if parent["node_id"] is not None:
+            for row in db.execute(
+                "SELECT child.rank FROM placements child "
+                "JOIN placements p ON p.id = child.parent_placement_id "
+                "WHERE p.node_id = ?",
+                (parent["node_id"],),
+            ).fetchall():
+                used_other.add(row["rank"])
+        if candidate not in used_other:
+            return candidate
+    _assign_monotonic_ranks(db, parent_placement_id, parent["node_id"], siblings, timestamp)
+    refreshed = db.execute(
+        "SELECT id, rank FROM placements WHERE parent_placement_id = ? "
+        "ORDER BY rank COLLATE BINARY, id",
+        (parent_placement_id,),
+    ).fetchall()
+    target_id = siblings[idx]["id"]
+    r_idx = next(i for i, row in enumerate(refreshed) if row["id"] == target_id)
+    before = refreshed[r_idx - 1]["rank"] if r_idx > 0 else None
+    after = refreshed[r_idx]["rank"]
+    candidate = rank_between(before, after)
+    if candidate is not None:
+        return candidate
+    return _rank_below(after) or "0"
+
+
+def _ordered_child_placements(
+    db: sqlite3.Connection, parent_placement_id: str
+) -> list[sqlite3.Row]:
+    return db.execute(
+        "SELECT id, parent_placement_id, node_id, child_edge_id, kind, rank, is_collapsed "
+        "FROM placements WHERE parent_placement_id = ? "
+        "ORDER BY rank COLLATE BINARY, id",
+        (parent_placement_id,),
+    ).fetchall()
+
+
+def _validate_non_negative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise HTTPException(400, f"Invalid {label}")
+    return value
+
+
+def _pad_row_cells(
+    db: sqlite3.Connection,
+    row_placement_id: str,
+    target_count: int,
+    timestamp: str,
+) -> list[sqlite3.Row]:
+    cells = _ordered_child_placements(db, row_placement_id)
+    while len(cells) < target_count:
+        empty_node_id = ensure_node(db, text="")
+        rank = _rank_after_placement(db, row_placement_id, None, timestamp)
+        create_node_occurrence(db, empty_node_id, row_placement_id, rank)
+        cells = _ordered_child_placements(db, row_placement_id)
+    return cells
+
+
+def insert_table_column(
+    db: sqlite3.Connection,
+    table_placement_id: str,
+    index: int | None = None,
+    *,
+    header_text: str = "",
+    ensure_header_row: bool = False,
+    changed_nodes: set[str] | None = None,
+) -> str:
+    get_placement(db, table_placement_id)
+    if not isinstance(header_text, str):
+        raise HTTPException(400, "Invalid headerText")
+    timestamp = now()
+    rows = _ordered_child_placements(db, table_placement_id)
+
+    if not rows:
+        if index is not None:
+            idx = _validate_non_negative_int(index, "index")
+            if idx != 0:
+                raise HTTPException(400, "Column index out of range")
+        header_node_id = ensure_node(db, text="Header")
+        header_rank = _rank_after_placement(db, table_placement_id, None, timestamp)
+        header_row_pid = create_node_occurrence(db, header_node_id, table_placement_id, header_rank)
+        cell_node_id = ensure_node(db, text=header_text)
+        cell_pid = create_node_occurrence(db, cell_node_id, header_row_pid, "a")
+        if changed_nodes is not None:
+            changed_nodes.update({header_node_id, cell_node_id})
+        return cell_pid
+
+    if ensure_header_row:
+        first_row_node_id = rows[0]["node_id"]
+        first_row_text = ""
+        if first_row_node_id is not None:
+            row_doc = db.execute(
+                "SELECT text_json FROM nodes WHERE id = ?", (first_row_node_id,)
+            ).fetchone()
+            if row_doc:
+                first_row_text = json.loads(row_doc["text_json"]).get("text", "")
+        if first_row_text.strip().lower() != "header":
+            existing_col_count = max(
+                (len(_ordered_child_placements(db, r["id"])) for r in rows), default=0
+            )
+            header_node_id = ensure_node(db, text="Header")
+            header_rank = _rank_before_placement(db, table_placement_id, rows[0]["id"], timestamp)
+            header_row_pid = create_node_occurrence(
+                db, header_node_id, table_placement_id, header_rank
+            )
+            if changed_nodes is not None:
+                changed_nodes.add(header_node_id)
+            if existing_col_count > 0:
+                _pad_row_cells(db, header_row_pid, existing_col_count, timestamp)
+            rows = _ordered_child_placements(db, table_placement_id)
+
+    rows_cells = [_ordered_child_placements(db, r["id"]) for r in rows]
+    col_count = max((len(c) for c in rows_cells), default=0)
+    if index is None:
+        idx = col_count
+    else:
+        idx = _validate_non_negative_int(index, "index")
+        if idx > col_count:
+            raise HTTPException(400, "Column index out of range")
+
+    processed_row_nodes: set[str] = set()
+    first_created_pid: str | None = None
+    for row_idx, row in enumerate(rows):
+        row_pid = row["id"]
+        row_nid = row["node_id"]
+        if row_nid is not None and row_nid in processed_row_nodes:
+            continue
+        if row_nid is not None:
+            processed_row_nodes.add(row_nid)
+        cells = _pad_row_cells(db, row_pid, idx, timestamp)
+        if idx == 0:
+            rank = _rank_before_placement(db, row_pid, cells[0]["id"], timestamp) if cells else "a"
+        else:
+            rank = _rank_after_placement(db, row_pid, cells[idx - 1]["id"], timestamp)
+        cell_text = header_text if row_idx == 0 else ""
+        cell_nid = ensure_node(db, text=cell_text)
+        cell_pid = create_node_occurrence(db, cell_nid, row_pid, rank)
+        if changed_nodes is not None:
+            changed_nodes.add(cell_nid)
+        if first_created_pid is None:
+            first_created_pid = cell_pid
+
+    return first_created_pid or table_placement_id
+
+
+def move_table_column(
+    db: sqlite3.Connection,
+    table_placement_id: str,
+    from_index: int,
+    to_index: int,
+) -> str:
+    get_placement(db, table_placement_id)
+    src = _validate_non_negative_int(from_index, "fromIndex")
+    dst = _validate_non_negative_int(to_index, "toIndex")
+    rows = _ordered_child_placements(db, table_placement_id)
+    rows_cells = [_ordered_child_placements(db, r["id"]) for r in rows]
+    col_count = max((len(c) for c in rows_cells), default=0)
+    if col_count == 0 or src >= col_count or dst >= col_count:
+        raise HTTPException(400, "Column index out of range")
+    if src == dst:
+        if rows_cells and dst < len(rows_cells[0]):
+            return rows_cells[0][dst]["id"]
+        return table_placement_id
+
+    timestamp = now()
+    needed = max(src, dst) + 1
+    processed_row_nodes: set[str] = set()
+    moved_header_cell_pid: str | None = None
+    for row_idx, row in enumerate(rows):
+        row_pid = row["id"]
+        row_nid = row["node_id"]
+        if row_nid is not None and row_nid in processed_row_nodes:
+            continue
+        if row_nid is not None:
+            processed_row_nodes.add(row_nid)
+        cells = _pad_row_cells(db, row_pid, needed, timestamp)
+        reordered = list(cells)
+        moved = reordered.pop(src)
+        reordered.insert(dst, moved)
+        _assign_monotonic_ranks(db, row_pid, row_nid, reordered, timestamp)
+        if row_idx == 0:
+            moved_header_cell_pid = moved["id"]
+    return moved_header_cell_pid or table_placement_id
+
+
+def duplicate_table_column(
+    db: sqlite3.Connection,
+    table_placement_id: str,
+    index: int,
+    *,
+    changed_nodes: set[str] | None = None,
+    uploads_dir: Path | None = None,
+) -> str:
+    get_placement(db, table_placement_id)
+    idx = _validate_non_negative_int(index, "index")
+    rows = _ordered_child_placements(db, table_placement_id)
+    rows_cells = [_ordered_child_placements(db, r["id"]) for r in rows]
+    col_count = max((len(c) for c in rows_cells), default=0)
+    if col_count == 0 or idx >= col_count:
+        raise HTTPException(400, "Column index out of range")
+
+    processed_row_nodes: set[str] = set()
+    first_cloned_pid: str | None = None
+    for row in rows:
+        row_pid = row["id"]
+        row_nid = row["node_id"]
+        if row_nid is not None and row_nid in processed_row_nodes:
+            continue
+        if row_nid is not None:
+            processed_row_nodes.add(row_nid)
+        cells = _ordered_child_placements(db, row_pid)
+        if idx < len(cells):
+            cloned_pid = duplicate_placement(
+                db,
+                cells[idx]["id"],
+                changed_nodes=changed_nodes,
+                uploads_dir=uploads_dir,
+            )
+            if first_cloned_pid is None:
+                first_cloned_pid = cloned_pid
+    return first_cloned_pid or table_placement_id
+
+
+def delete_table_column(
+    db: sqlite3.Connection,
+    table_placement_id: str,
+    index: int,
+) -> str:
+    get_placement(db, table_placement_id)
+    idx = _validate_non_negative_int(index, "index")
+    rows = _ordered_child_placements(db, table_placement_id)
+    rows_cells = [_ordered_child_placements(db, r["id"]) for r in rows]
+    col_count = max((len(c) for c in rows_cells), default=0)
+    if col_count == 0 or idx >= col_count:
+        raise HTTPException(400, "Column index out of range")
+
+    fallback_pid = table_placement_id
+    if rows_cells:
+        first_cells = rows_cells[0]
+        if idx > 0 and idx - 1 < len(first_cells):
+            fallback_pid = first_cells[idx - 1]["id"]
+        elif idx + 1 < len(first_cells):
+            fallback_pid = first_cells[idx + 1]["id"]
+
+    cell_pids = [cells[idx]["id"] for cells in rows_cells if idx < len(cells)]
+    for cell_pid in cell_pids:
+        if db.execute("SELECT 1 FROM placements WHERE id = ?", (cell_pid,)).fetchone():
+            delete_placement(db, cell_pid, "location")
+
+    if fallback_pid != table_placement_id and not db.execute(
+        "SELECT 1 FROM placements WHERE id = ?", (fallback_pid,)
+    ).fetchone():
+        fallback_pid = table_placement_id
+    return fallback_pid
 
 
 def duplicate_placement(

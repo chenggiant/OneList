@@ -41,6 +41,7 @@ export type Node = {
   note: RichText
   completedAt: string | null
   layoutMode: LayoutMode
+  columnWidth?: number | null
   createdAt?: string
   updatedAt?: string
 }
@@ -55,6 +56,7 @@ export type AppSettings = {
   userEmail?: string
   userInitials?: string
   timeFormat?: '12h' | '24h'
+  homeLayoutMode?: 'list' | 'board' | 'table'
 }
 export type Placement = {
   id: PlacementId
@@ -87,6 +89,11 @@ export type Command =
   | { op: 'duplicatePlacement'; placementId: PlacementId; parentPlacementId?: PlacementId; rank?: string }
   | { op: 'instantiateTemplate'; templateNodeId: NodeId; parentPlacementId: PlacementId; rank: string; localDate?: string; localTime?: string }
   | { op: 'sortChildren'; parentPlacementId: PlacementId; sortBy: SortBy }
+  | { op: 'setColumnWidth'; nodeId?: NodeId; placementId?: PlacementId; width: number | null; beforeCursor?: Cursor }
+  | { op: 'insertTableColumn'; tablePlacementId: PlacementId; index?: number; headerText?: string; ensureHeaderRow?: boolean; beforeCursor?: Cursor }
+  | { op: 'moveTableColumn'; tablePlacementId: PlacementId; fromIndex: number; toIndex: number; beforeCursor?: Cursor }
+  | { op: 'duplicateTableColumn'; tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor }
+  | { op: 'deleteTableColumn'; tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor }
   | { op: 'batch'; commands: Command[]; beforeCursor?: Cursor }
 export type Attachment = {
   id: string
