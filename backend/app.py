@@ -42,12 +42,15 @@ from backend.graph import (
     create_node_occurrence,
     delete_placement,
     detach_placement,
+    duplicate_placement,
     ensure_node,
+    instantiate_template,
     move_placement,
     new_id,
     now,
     seed_tree,
     set_collapsed,
+    sort_children,
 )
 from backend.history import (
     apply_history_payload,
@@ -531,6 +534,7 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
             raise HTTPException(400, str(error)) from error
         payload = serialize_rich_text(new_note)
         db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
+        rebuild_backlinks(db, node_id)
         return command.get("cursor") if isinstance(command.get("cursor"), dict) else None
     if op == "toggleCompleted":
         node_id = _require_str(command, "nodeId")
@@ -657,6 +661,50 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         target_pid = _require_str(command, "targetPlacementId")
         join_offset = _apply_merge_placement(db, src_pid, target_pid)
         return {"placementId": target_pid, "start": join_offset, "end": join_offset}
+    if op == "duplicatePlacement":
+        src_pid = _require_str(command, "placementId")
+        parent_pid = command.get("parentPlacementId")
+        if parent_pid is not None and (not isinstance(parent_pid, str) or not parent_pid):
+            raise HTTPException(400, "Invalid parentPlacementId")
+        rank = command.get("rank")
+        if rank is not None and (not isinstance(rank, str) or not rank):
+            raise HTTPException(400, "Invalid rank")
+        changed_nodes: set[str] = set()
+        created_pid = duplicate_placement(
+            db,
+            src_pid,
+            parent_placement_id=parent_pid,
+            rank=rank,
+            changed_nodes=changed_nodes,
+            uploads_dir=UPLOADS_DIR,
+        )
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "instantiateTemplate":
+        template_node_id = _require_str(command, "templateNodeId")
+        parent_pid = _require_str(command, "parentPlacementId")
+        rank = _require_str(command, "rank")
+        changed_nodes = set()
+        created_pid = instantiate_template(
+            db,
+            template_node_id,
+            parent_pid,
+            rank,
+            local_date=command.get("localDate"),
+            local_time=command.get("localTime"),
+            settings=_load_settings(db),
+            changed_nodes=changed_nodes,
+            uploads_dir=UPLOADS_DIR,
+        )
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return {"placementId": created_pid, "start": 0, "end": 0}
+    if op == "sortChildren":
+        parent_pid = _require_str(command, "parentPlacementId")
+        sort_by = _require_str(command, "sortBy")
+        sort_children(db, parent_pid, sort_by)
+        return None
     raise HTTPException(400, "Unknown command")
 
 
@@ -790,11 +838,18 @@ def execute_command(
                 before_cursor["target"] = after_cursor.get("target", "note")
         elif (has_explicit_target or return_delta) and "target" not in before_cursor:
             before_cursor["target"] = "note"
+        before_links = load_source_backlinks(db, node_id)
         payload = serialize_rich_text(new_note)
         db.execute("UPDATE nodes SET note_json = ?, updated_at = ? WHERE id = ?", (payload, now(), node_id))
+        rebuild_backlinks(db, node_id)
         after_node = load_node_dto(db, node_id)
-        forward_delta = build_single_node_delta(after_node)
-        inverse_delta = build_single_node_delta(before_node)
+        after_links = load_source_backlinks(db, node_id)
+        forward_delta = build_single_node_delta(
+            after_node, backlinks_source_id=node_id, backlinks_insert=after_links
+        )
+        inverse_delta = build_single_node_delta(
+            before_node, backlinks_source_id=node_id, backlinks_insert=before_links
+        )
     elif op == "toggleCompleted":
         node_id = _require_str(command, "nodeId")
         before_node = load_node_dto(db, node_id)
@@ -851,6 +906,9 @@ def execute_command(
         "movePlacement",
         "deletePlacement",
         "mergePlacement",
+        "duplicatePlacement",
+        "instantiateTemplate",
+        "sortChildren",
         "batch",
     }:
         with capture_delta(db) as recorder:
@@ -951,6 +1009,49 @@ def execute_command(
                 merge_join_offset = _apply_merge_placement(db, src_pid, target_pid)
                 merge_target_pid = target_pid
                 placement_id = target_pid
+            elif op == "duplicatePlacement":
+                src_pid = _require_str(command, "placementId")
+                parent_pid = command.get("parentPlacementId")
+                if parent_pid is not None and (not isinstance(parent_pid, str) or not parent_pid):
+                    raise HTTPException(400, "Invalid parentPlacementId")
+                rank = command.get("rank")
+                if rank is not None and (not isinstance(rank, str) or not rank):
+                    raise HTTPException(400, "Invalid rank")
+                if raw_before_cursor is None:
+                    before_cursor = {"placementId": src_pid, "start": 0, "end": 0}
+                changed_nodes = set()
+                placement_id = duplicate_placement(
+                    db,
+                    src_pid,
+                    parent_placement_id=parent_pid,
+                    rank=rank,
+                    changed_nodes=changed_nodes,
+                    uploads_dir=UPLOADS_DIR,
+                )
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
+            elif op == "instantiateTemplate":
+                template_node_id = _require_str(command, "templateNodeId")
+                parent_pid = _require_str(command, "parentPlacementId")
+                rank = _require_str(command, "rank")
+                changed_nodes = set()
+                placement_id = instantiate_template(
+                    db,
+                    template_node_id,
+                    parent_pid,
+                    rank,
+                    local_date=command.get("localDate"),
+                    local_time=command.get("localTime"),
+                    settings=_load_settings(db),
+                    changed_nodes=changed_nodes,
+                    uploads_dir=UPLOADS_DIR,
+                )
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
+            elif op == "sortChildren":
+                parent_pid = _require_str(command, "parentPlacementId")
+                sort_by = _require_str(command, "sortBy")
+                sort_children(db, parent_pid, sort_by)
             elif op == "batch":
                 sub_commands = command.get("commands")
                 if not isinstance(sub_commands, list):
@@ -969,7 +1070,7 @@ def execute_command(
         raise HTTPException(400, "Unknown command")
 
     cursor = after_cursor
-    if op in {"createPlacement", "splitPlacement", "createMirror"}:
+    if op in {"createPlacement", "splitPlacement", "createMirror", "duplicatePlacement", "instantiateTemplate"}:
         cursor["placementId"] = placement_id
         cursor["start"] = 0
         cursor["end"] = 0
@@ -1283,17 +1384,101 @@ def import_opml(body: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+@app.post("/api/import/markdown")
+def import_markdown(body: dict[str, Any]) -> dict[str, Any]:
+    from backend import interchange
+
+    orphans: list[str] = []
+
+    def _on_written(db: sqlite3.Connection) -> None:
+        orphans.extend(_prune_history(db))
+
+    result = interchange.import_markdown(
+        body,
+        transaction=transaction,
+        snapshot=snapshot,
+        history_payload=history_payload,
+        rebuild_backlinks=rebuild_backlinks,
+        root_id=ROOT_ID,
+        on_history_written=_on_written,
+    )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return result
+
+
+@app.post("/api/export")
+def export_scoped(body: dict[str, Any]) -> dict[str, str]:
+    from backend import interchange
+
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid export payload")
+    fmt = body.get("format")
+    if fmt not in {"opml", "markdown", "plain", "html"}:
+        raise HTTPException(400, "Invalid export format")
+    placement_id = body.get("placementId")
+    if placement_id is not None and (not isinstance(placement_id, str) or not placement_id.strip()):
+        raise HTTPException(400, "Invalid placementId")
+    placement_ids = body.get("placementIds")
+    if placement_ids is not None:
+        if not isinstance(placement_ids, list) or not placement_ids:
+            raise HTTPException(400, "Invalid placementIds")
+        if not all(isinstance(pid, str) and pid.strip() for pid in placement_ids):
+            raise HTTPException(400, "Invalid placementIds")
+
+    with read_connection() as db:
+        data = snapshot(db)
+        links = None
+        if fmt == "opml":
+            links = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT source_node_id, target_node_id, start_offset, end_offset, display_text "
+                    "FROM backlinks ORDER BY source_node_id, target_node_id, start_offset"
+                ).fetchall()
+            ]
+        if fmt == "opml":
+            content = interchange.export_opml(
+                data, links, placement_id=placement_id, placement_ids=placement_ids
+            )
+        elif fmt == "markdown":
+            content = interchange.export_markdown(
+                data, placement_id=placement_id, placement_ids=placement_ids
+            )
+        elif fmt == "plain":
+            content = interchange.export_plain(
+                data, placement_id=placement_id, placement_ids=placement_ids
+            )
+        else:
+            content = interchange.export_formatted_html(
+                data, placement_id=placement_id, placement_ids=placement_ids
+            )
+
+    base = "onelist-export"
+    if placement_id and placement_id != ROOT_ID and not placement_ids:
+        placements_by_id = {p["id"]: p for p in data["placements"]}
+        nodes_by_id = {n["id"]: n for n in data["nodes"]}
+        p_row = placements_by_id.get(placement_id)
+        if p_row and p_row.get("nodeId") in nodes_by_id:
+            raw_title = nodes_by_id[p_row["nodeId"]]["text"]["text"]
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_title).strip("-").lower()[:48]
+            if slug:
+                base = slug
+    ext = {"opml": "opml", "markdown": "md", "plain": "txt", "html": "html"}[fmt]
+    return {"format": fmt, "content": content, "filename": f"{base}.{ext}"}
+
+
 @app.get("/api/export/plain", response_class=PlainTextResponse)
-def export_plain() -> str:
+def export_plain(rootPlacementId: str | None = None) -> str:
     from backend import interchange
 
     with read_connection() as db:
         data = snapshot(db)
-    return interchange.export_plain(data)
+    return interchange.export_plain(data, placement_id=rootPlacementId)
 
 
 @app.get("/api/export/opml", response_class=PlainTextResponse)
-def export_opml() -> str:
+def export_opml(rootPlacementId: str | None = None) -> str:
     from backend import interchange
 
     with read_connection() as db:
@@ -1305,7 +1490,7 @@ def export_opml() -> str:
                 "FROM backlinks ORDER BY source_node_id, target_node_id, start_offset"
             ).fetchall()
         ]
-    return interchange.export_opml(data, links)
+    return interchange.export_opml(data, links, placement_id=rootPlacementId)
 
 
 @app.post("/api/commands")

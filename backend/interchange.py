@@ -29,8 +29,10 @@ record one history operation, and roll back completely on any failure.
 
 from __future__ import annotations
 
+import html
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -45,7 +47,10 @@ from backend.documents import (
     SIMPLE_MARKS,
     VALID_TEXT_COLORS,
     parse_rich_text,
+    utf16_length,
+    utf16_to_index,
     validate_cursor,
+    validate_href,
 )
 from backend.graph import LAYOUT_MODES as GRAPH_LAYOUT_MODES, materialize_children, resolve_rank, sequence_rank
 from backend.history import capture_delta
@@ -695,6 +700,8 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
             if source_id not in nodes:
                 raise HTTPException(422, "Backlink references an unknown source node")
             source_text = nodes[source_id]["text"]["text"]
+            source_note = nodes[source_id]["note"]["text"]
+            combined_source = f"{source_text}\n{source_note}" if source_note else source_text
             for entry in entries:
                 if (
                     not isinstance(entry, dict)
@@ -721,7 +728,7 @@ def _validate_plan(plan: ImportPlan, root_id: str) -> None:
                 try:
                     validate_cursor(
                         {"placementId": None, "start": start, "end": end},
-                        source_text,
+                        combined_source,
                         "backlink range",
                     )
                 except DocumentError as error:
@@ -765,19 +772,137 @@ def _children_map(data: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]]
     return children, nodes
 
 
-def export_plain(data: dict[str, Any]) -> str:
-    """Export the placement hierarchy as two-space indented plain text."""
-    children, nodes = _children_map(data)
+def _snapshot_from_source(source: dict[str, Any] | sqlite3.Connection) -> dict[str, Any]:
+    if isinstance(source, sqlite3.Connection):
+        root = source.execute(
+            "SELECT root_placement_id FROM workspace WHERE singleton = 1"
+        ).fetchone()["root_placement_id"]
+        nodes = [
+            {
+                "id": row["id"],
+                "text": json.loads(row["text_json"]),
+                "note": json.loads(row["note_json"]),
+                "completedAt": row["completed_at"],
+                "layoutMode": row["layout_mode"],
+                "createdAt": row["created_at"],
+                "updatedAt": row["updated_at"],
+            }
+            for row in source.execute("SELECT * FROM nodes ORDER BY id")
+        ]
+        placements = [
+            {
+                "id": row["id"],
+                "parentPlacementId": row["parent_placement_id"],
+                "nodeId": row["node_id"],
+                "childEdgeId": row["child_edge_id"],
+                "kind": row["kind"],
+                "rank": row["rank"],
+                "collapsed": bool(row["is_collapsed"]),
+            }
+            for row in source.execute(
+                "SELECT * FROM placements ORDER BY parent_placement_id, rank, id"
+            )
+        ]
+        edges = [
+            {
+                "id": row["id"],
+                "parentNodeId": row["parent_node_id"],
+                "childNodeId": row["child_node_id"],
+                "rank": row["rank"],
+            }
+            for row in source.execute(
+                "SELECT * FROM child_edges ORDER BY parent_node_id, rank, id"
+            )
+        ]
+        return {
+            "version": 2,
+            "rootPlacementId": root,
+            "nodes": nodes,
+            "placements": placements,
+            "edges": edges,
+        }
+    return source
+
+
+def _resolve_export_roots(
+    data: dict[str, Any],
+    children: dict[str, list[dict[str, Any]]],
+    placement_id: str | None = None,
+    placement_ids: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(top_level_placements, is_scoped)`` for export."""
     root_id = data["rootPlacementId"]
+    placements_by_id = {p["id"]: p for p in data.get("placements", [])}
+
+    if placement_ids is not None:
+        if not isinstance(placement_ids, list) or not placement_ids:
+            raise HTTPException(400, "placementIds must be a non-empty list")
+        wanted: set[str] = set()
+        for pid in placement_ids:
+            if not isinstance(pid, str) or not pid or pid not in placements_by_id:
+                raise HTTPException(400, "Unknown placement")
+            if pid == root_id or placements_by_id[pid].get("kind") == "root":
+                raise HTTPException(400, "Cannot export root placement in placementIds")
+            wanted.add(pid)
+        # Drop any placement whose ancestor is already selected, and order in outline preorder.
+        filtered: set[str] = set()
+        for pid in wanted:
+            ancestor = placements_by_id[pid].get("parentPlacementId")
+            has_selected_ancestor = False
+            seen_anc: set[str] = set()
+            while ancestor and ancestor not in seen_anc:
+                seen_anc.add(ancestor)
+                if ancestor in wanted:
+                    has_selected_ancestor = True
+                    break
+                parent_row = placements_by_id.get(ancestor)
+                ancestor = parent_row.get("parentPlacementId") if parent_row else None
+            if not has_selected_ancestor:
+                filtered.add(pid)
+        ordered: list[dict[str, Any]] = []
+        seen_walk: set[str] = set()
+        stack = list(reversed(children.get(root_id, [])))
+        while stack:
+            item = stack.pop()
+            iid = item["id"]
+            if iid in seen_walk:
+                continue
+            seen_walk.add(iid)
+            if iid in filtered:
+                ordered.append(item)
+                continue
+            for child in reversed(children.get(iid, [])):
+                stack.append(child)
+        return ordered, True
+
+    if placement_id is not None and placement_id != root_id:
+        if not isinstance(placement_id, str) or placement_id not in placements_by_id:
+            raise HTTPException(400, "Unknown placement")
+        return [placements_by_id[placement_id]], True
+
+    return list(children.get(root_id, [])), False
+
+
+def export_plain(
+    source: dict[str, Any] | sqlite3.Connection,
+    placement_id: str | None = None,
+    placement_ids: list[str] | None = None,
+) -> str:
+    """Export the placement hierarchy (or scoped subtree) as two-space indented plain text."""
+    data = _snapshot_from_source(source)
+    children, nodes = _children_map(data)
+    roots, _is_scoped = _resolve_export_roots(
+        data, children, placement_id=placement_id, placement_ids=placement_ids
+    )
     lines: list[str] = []
     seen: set[str] = set()
-    stack = [(placement, 0) for placement in reversed(children.get(root_id, []))]
+    stack = [(placement, 0) for placement in reversed(roots)]
     while stack:
         placement, depth = stack.pop()
-        placement_id = placement.get("id")
-        if placement_id in seen:
+        placement_id_cur = placement.get("id")
+        if placement_id_cur in seen:
             continue
-        seen.add(placement_id)
+        seen.add(placement_id_cur)
         node = nodes.get(placement.get("nodeId"))
         if not node:
             continue
@@ -791,17 +916,47 @@ def export_plain(data: dict[str, Any]) -> str:
         else:
             text = raw_text.replace("\n", " ")
             lines.append(indent + text)
-        for child in reversed(children.get(placement_id, [])):
+        for child in reversed(children.get(placement_id_cur, [])):
             stack.append((child, depth + 1))
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = None) -> str:
+def export_opml(
+    source: dict[str, Any] | sqlite3.Connection,
+    backlinks: list[dict[str, Any]] | None = None,
+    placement_id: str | None = None,
+    placement_ids: list[str] | None = None,
+) -> str:
     """Export native LoomTree OPML with all metadata in outline attributes."""
+    data = _snapshot_from_source(source)
     children, nodes = _children_map(data)
+    roots, is_scoped = _resolve_export_roots(
+        data, children, placement_id=placement_id, placement_ids=placement_ids
+    )
     edges = {edge["id"]: edge for edge in data.get("edges", [])}
+
+    exported_node_ids: set[str] | None = None
+    if is_scoped:
+        exported_node_ids = set()
+        walk = list(roots)
+        seen_sub: set[str] = set()
+        while walk:
+            item = walk.pop()
+            iid = item["id"]
+            if iid in seen_sub:
+                continue
+            seen_sub.add(iid)
+            if item.get("nodeId"):
+                exported_node_ids.add(item["nodeId"])
+            walk.extend(children.get(iid, []))
+
     links_by_source: dict[str, list[dict[str, Any]]] = {}
     for row in backlinks or []:
+        if exported_node_ids is not None and (
+            row["source_node_id"] not in exported_node_ids
+            or row["target_node_id"] not in exported_node_ids
+        ):
+            continue
         links_by_source.setdefault(row["source_node_id"], []).append(
             {
                 "target_node_id": row["target_node_id"],
@@ -811,6 +966,7 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
             }
         )
     root_id = data["rootPlacementId"]
+    scoped_root_ids = {p["id"] for p in roots} if is_scoped else set()
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<opml version="2.0">',
@@ -819,7 +975,7 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
     ]
     seen: set[str] = set()
     events: list[tuple[str, dict[str, Any] | None]] = [
-        ("enter", placement) for placement in reversed(children.get(root_id, []))
+        ("enter", placement) for placement in reversed(roots)
     ]
     while events:
         event, placement = events.pop()
@@ -827,10 +983,10 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
             parts.append("</outline>")
             continue
         assert placement is not None
-        placement_id = placement.get("id")
-        if placement_id in seen:
+        placement_id_cur = placement.get("id")
+        if placement_id_cur in seen:
             continue
-        seen.add(placement_id)
+        seen.add(placement_id_cur)
         node = nodes.get(placement.get("nodeId"))
         if not node:
             continue
@@ -840,14 +996,15 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
             + _xml_attr(PLACEMENT_ATTR, placement["id"])
             + _xml_attr(RANK_ATTR, placement["rank"])
         )
+        is_top_level = placement["parentPlacementId"] == root_id or placement_id_cur in scoped_root_ids
         edge_id = placement.get("childEdgeId")
-        if edge_id:
-            attrs += _xml_attr(EDGE_ATTR, edge_id)
-            edge = edges.get(edge_id)
-            if edge and edge["rank"] != placement["rank"]:
-                attrs += _xml_attr(EDGE_RANK_ATTR, edge["rank"])
-        else:
-            if placement["parentPlacementId"] != root_id:
+        if not is_top_level:
+            if edge_id:
+                attrs += _xml_attr(EDGE_ATTR, edge_id)
+                edge = edges.get(edge_id)
+                if edge and edge["rank"] != placement["rank"]:
+                    attrs += _xml_attr(EDGE_RANK_ATTR, edge["rank"])
+            else:
                 attrs += _xml_attr(KIND_ATTR, "mirror")
         if placement.get("collapsed"):
             attrs += _xml_attr(COLLAPSED_ATTR, "true")
@@ -875,7 +1032,7 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
                 json.dumps(source_backlinks, ensure_ascii=False, separators=(",", ":")),
             )
 
-        kids = children.get(placement_id, [])
+        kids = children.get(placement_id_cur, [])
         if kids:
             parts.append("<outline" + attrs + ">")
             events.append(("exit", None))
@@ -885,6 +1042,704 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
             parts.append("<outline" + attrs + "/>")
     parts.extend(["</body>", "</opml>"])
     return "".join(parts)
+
+
+_MD_MARK_PRIORITY = {
+    "link": 0,
+    "bold": 1,
+    "italic": 2,
+    "strike": 3,
+    "code": 4,
+}
+_HTML_MARK_PRIORITY = {
+    "link": 0,
+    "highlight": 1,
+    "color": 2,
+    "bold": 3,
+    "italic": 4,
+    "underline": 5,
+    "strike": 6,
+    "code": 7,
+    "date": 8,
+}
+
+
+def _convert_marks_to_char_spans(
+    text: str, marks: list[dict[str, Any]], allowed_kinds: dict[str, int]
+) -> list[tuple[int, int, dict[str, Any]]]:
+    spans: list[tuple[int, int, dict[str, Any]]] = []
+    for mark in marks or []:
+        kind = mark.get("kind")
+        if kind not in allowed_kinds:
+            continue
+        try:
+            start = utf16_to_index(text, mark["start"])
+            end = utf16_to_index(text, mark["end"])
+        except (DocumentError, KeyError, TypeError):
+            continue
+        if 0 <= start < end <= len(text):
+            spans.append((start, end, mark))
+    return spans
+
+
+def _render_markdown_inline(doc: dict[str, Any]) -> str:
+    text = (doc or {}).get("text", "")
+    if not text:
+        return ""
+    spans = _convert_marks_to_char_spans(text, (doc or {}).get("marks") or [], _MD_MARK_PRIORITY)
+    if not spans:
+        return text
+
+    boundaries = sorted({0, len(text), *(s for s, _, _ in spans), *(e for _, e, _ in spans)})
+    active: list[tuple[int, int, dict[str, Any]]] = []
+    out: list[str] = []
+
+    def _open_token(mark: dict[str, Any], s: int, e: int) -> str:
+        kind = mark["kind"]
+        if kind == "bold":
+            return "**"
+        if kind == "italic":
+            return "*"
+        if kind == "strike":
+            return "~~"
+        if kind == "code":
+            inner = text[s:e]
+            return "`` " if "`" in inner else "`"
+        if kind == "link":
+            return "["
+        return ""
+
+    def _close_token(mark: dict[str, Any], s: int, e: int) -> str:
+        kind = mark["kind"]
+        if kind == "bold":
+            return "**"
+        if kind == "italic":
+            return "*"
+        if kind == "strike":
+            return "~~"
+        if kind == "code":
+            inner = text[s:e]
+            return " ``" if "`" in inner else "`"
+        if kind == "link":
+            return f"]({mark.get('href', '')})"
+        return ""
+
+    for idx in range(len(boundaries) - 1):
+        pos = boundaries[idx]
+        nxt = boundaries[idx + 1]
+        # Close marks ending at pos (popping & re-opening inner marks cleanly).
+        ending_indices = [i for i, (_, e, _) in enumerate(active) if e == pos]
+        if ending_indices:
+            deepest = ending_indices[0]
+            reopen: list[tuple[int, int, dict[str, Any]]] = []
+            while len(active) > deepest:
+                item = active.pop()
+                out.append(_close_token(item[2], item[0], item[1]))
+                if item[1] != pos:
+                    reopen.append(item)
+            for item in reversed(reopen):
+                active.append(item)
+                out.append(_open_token(item[2], item[0], item[1]))
+
+        in_code = any(m["kind"] == "code" for _, _, m in active)
+        starting = [
+            item for item in spans
+            if item[0] == pos and (not in_code or item[2]["kind"] == "code")
+        ]
+        starting.sort(key=lambda item: (-(item[1] - item[0]), _MD_MARK_PRIORITY[item[2]["kind"]]))
+        for item in starting:
+            if any(m["kind"] == "code" for _, _, m in active):
+                continue
+            active.append(item)
+            out.append(_open_token(item[2], item[0], item[1]))
+
+        out.append(text[pos:nxt])
+
+    while active:
+        item = active.pop()
+        out.append(_close_token(item[2], item[0], item[1]))
+    return "".join(out)
+
+
+def export_markdown(
+    source: dict[str, Any] | sqlite3.Connection,
+    placement_id: str | None = None,
+    placement_ids: list[str] | None = None,
+) -> str:
+    """Export the outline (or scoped subtree) as clean Markdown."""
+    data = _snapshot_from_source(source)
+    children, nodes = _children_map(data)
+    roots, _is_scoped = _resolve_export_roots(
+        data, children, placement_id=placement_id, placement_ids=placement_ids
+    )
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    def _emit_siblings(siblings: list[dict[str, Any]], depth: int) -> None:
+        numbered_index = 0
+        for placement in siblings:
+            pid = placement.get("id")
+            if pid in seen:
+                continue
+            seen.add(pid)
+            node = nodes.get(placement.get("nodeId"))
+            if not node:
+                continue
+            mode = node.get("layoutMode", "list")
+            if mode == "numbered":
+                numbered_index += 1
+            else:
+                numbered_index = 0
+
+            indent = "  " * depth
+            raw_text = node["text"]["text"].replace("\r\n", "\n").replace("\r", "\n")
+            if mode == "code":
+                lines.append(f"{indent}```")
+                for code_line in raw_text.split("\n"):
+                    lines.append(f"{indent}{code_line}")
+                lines.append(f"{indent}```")
+            elif mode == "divider":
+                lines.append(f"{indent}---")
+            else:
+                rendered = _render_markdown_inline(node["text"]).replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
+                if mode == "h1":
+                    lines.append(f"{indent}# {rendered}".rstrip())
+                elif mode == "h2":
+                    lines.append(f"{indent}## {rendered}".rstrip())
+                elif mode == "h3":
+                    lines.append(f"{indent}### {rendered}".rstrip())
+                elif mode == "todo":
+                    checked = "x" if node.get("completedAt") is not None else " "
+                    lines.append(f"{indent}- [{checked}] {rendered}".rstrip())
+                elif mode == "numbered":
+                    lines.append(f"{indent}{numbered_index}. {rendered}".rstrip())
+                elif mode == "quote":
+                    lines.append(f"{indent}> {rendered}".rstrip())
+                elif mode == "paragraph":
+                    lines.append(f"{indent}{rendered}".rstrip())
+                else:
+                    lines.append(f"{indent}- {rendered}".rstrip())
+
+            note = node.get("note") or {"text": "", "marks": []}
+            if note.get("text"):
+                rendered_note = _render_markdown_inline(note).replace("\r\n", "\n").replace("\r", "\n")
+                for note_line in rendered_note.split("\n"):
+                    lines.append(f"{indent}  {note_line}".rstrip())
+
+            kids = children.get(pid, [])
+            if kids:
+                _emit_siblings(kids, depth + 1)
+
+    _emit_siblings(roots, 0)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _render_html_inline(doc: dict[str, Any]) -> str:
+    text = (doc or {}).get("text", "")
+    if not text:
+        return ""
+    spans = _convert_marks_to_char_spans(text, (doc or {}).get("marks") or [], _HTML_MARK_PRIORITY)
+    if not spans:
+        return html.escape(text, quote=False)
+
+    boundaries = sorted({0, len(text), *(s for s, _, _ in spans), *(e for _, e, _ in spans)})
+    active: list[tuple[int, int, dict[str, Any]]] = []
+    out: list[str] = []
+
+    def _open_tag(mark: dict[str, Any]) -> str:
+        kind = mark["kind"]
+        if kind == "bold":
+            return "<strong>"
+        if kind == "italic":
+            return "<em>"
+        if kind == "underline":
+            return "<u>"
+        if kind == "strike":
+            return "<s>"
+        if kind == "code":
+            return "<code>"
+        if kind == "link":
+            href = html.escape(str(mark.get("href") or ""), quote=True)
+            return f'<a href="{href}">'
+        if kind == "color":
+            color = html.escape(str(mark.get("color") or ""), quote=True)
+            return f'<span data-color="{color}">'
+        if kind == "highlight":
+            color = html.escape(str(mark.get("color") or ""), quote=True)
+            return f'<mark data-highlight="{color}">'
+        if kind == "date":
+            dt = html.escape(str(mark.get("date") or ""), quote=True)
+            return f'<time datetime="{dt}">'
+        return ""
+
+    def _close_tag(mark: dict[str, Any]) -> str:
+        kind = mark["kind"]
+        return {
+            "bold": "</strong>",
+            "italic": "</em>",
+            "underline": "</u>",
+            "strike": "</s>",
+            "code": "</code>",
+            "link": "</a>",
+            "color": "</span>",
+            "highlight": "</mark>",
+            "date": "</time>",
+        }.get(kind, "")
+
+    for idx in range(len(boundaries) - 1):
+        pos = boundaries[idx]
+        nxt = boundaries[idx + 1]
+        ending_indices = [i for i, (_, e, _) in enumerate(active) if e == pos]
+        if ending_indices:
+            deepest = ending_indices[0]
+            reopen: list[tuple[int, int, dict[str, Any]]] = []
+            while len(active) > deepest:
+                item = active.pop()
+                out.append(_close_tag(item[2]))
+                if item[1] != pos:
+                    reopen.append(item)
+            for item in reversed(reopen):
+                active.append(item)
+                out.append(_open_tag(item[2]))
+
+        starting = [item for item in spans if item[0] == pos]
+        starting.sort(key=lambda item: (-(item[1] - item[0]), _HTML_MARK_PRIORITY[item[2]["kind"]]))
+        for item in starting:
+            active.append(item)
+            out.append(_open_tag(item[2]))
+
+        out.append(html.escape(text[pos:nxt], quote=False))
+
+    while active:
+        item = active.pop()
+        out.append(_close_tag(item[2]))
+    return "".join(out)
+
+
+def export_formatted_html(
+    source: dict[str, Any] | sqlite3.Connection,
+    placement_id: str | None = None,
+    placement_ids: list[str] | None = None,
+) -> str:
+    """Export the outline (or scoped subtree) as clean semantic HTML."""
+    data = _snapshot_from_source(source)
+    children, nodes = _children_map(data)
+    roots, _is_scoped = _resolve_export_roots(
+        data, children, placement_id=placement_id, placement_ids=placement_ids
+    )
+    seen: set[str] = set()
+
+    def _render_note(node: dict[str, Any]) -> str:
+        note = node.get("note") or {"text": "", "marks": []}
+        if not note.get("text"):
+            return ""
+        rendered = _render_html_inline(note).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br />")
+        return f'<div class="note">{rendered}</div>'
+
+    def _list_group(mode: str) -> str | None:
+        if mode == "numbered":
+            return "ol"
+        if mode == "todo":
+            return "todo"
+        if mode in {"list", "board", "table"}:
+            return "ul"
+        return None
+
+    def _render_siblings(siblings: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        current_group: str | None = None
+
+        def _close_group() -> None:
+            nonlocal current_group
+            if current_group == "ol":
+                parts.append("</ol>")
+            elif current_group in {"ul", "todo"}:
+                parts.append("</ul>")
+            current_group = None
+
+        for placement in siblings:
+            pid = placement.get("id")
+            if pid in seen:
+                continue
+            seen.add(pid)
+            node = nodes.get(placement.get("nodeId"))
+            if not node:
+                continue
+            mode = node.get("layoutMode", "list")
+            group = _list_group(mode)
+            if group != current_group:
+                _close_group()
+                if group == "ol":
+                    parts.append("<ol>")
+                elif group == "todo":
+                    parts.append('<ul class="todo-list">')
+                elif group == "ul":
+                    parts.append("<ul>")
+                current_group = group
+
+            note_html = _render_note(node)
+            kids = children.get(pid, [])
+            kids_html = _render_siblings(kids) if kids else ""
+
+            if group is not None:
+                inline = _render_html_inline(node["text"])
+                if mode == "todo":
+                    completed = node.get("completedAt") is not None
+                    checked = " checked" if completed else ""
+                    state = "true" if completed else "false"
+                    parts.append(
+                        f'<li data-completed="{state}"><input type="checkbox" disabled{checked} /> {inline}{note_html}{kids_html}</li>'
+                    )
+                else:
+                    parts.append(f"<li>{inline}{note_html}{kids_html}</li>")
+            else:
+                if mode in {"h1", "h2", "h3"}:
+                    inline = _render_html_inline(node["text"])
+                    parts.append(f"<{mode}>{inline}</{mode}>{note_html}{kids_html}")
+                elif mode == "quote":
+                    inline = _render_html_inline(node["text"])
+                    parts.append(f"<blockquote>{inline}{note_html}{kids_html}</blockquote>")
+                elif mode == "divider":
+                    parts.append(f"<hr />{note_html}{kids_html}")
+                elif mode == "code":
+                    escaped_code = html.escape(node["text"]["text"], quote=False)
+                    parts.append(f"<pre><code>{escaped_code}</code></pre>{note_html}{kids_html}")
+                else:
+                    inline = _render_html_inline(node["text"])
+                    parts.append(f"<p>{inline}</p>{note_html}{kids_html}")
+
+        _close_group()
+        return "".join(parts)
+
+    body = _render_siblings(roots)
+    return (
+        "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">"
+        "<title>OneList</title></head><body>"
+        f"{body}"
+        "</body></html>"
+    )
+
+
+_MD_FENCE_RE = re.compile(r"^([ \t]*)```(.*)$")
+_MD_DIVIDER_RE = re.compile(r"^([ \t]*)(?:---+|\*\*\*+|___+)\s*$")
+_MD_HEADING_RE = re.compile(r"^([ \t]*)(#{1,6})\s+(.*)$")
+_MD_TODO_RE = re.compile(r"^([ \t]*)[-*+]\s+\[([ xX])\]\s*(.*)$")
+_MD_UL_RE = re.compile(r"^([ \t]*)[-*+]\s+(.*)$")
+_MD_OL_RE = re.compile(r"^([ \t]*)\d+[.)]\s+(.*)$")
+_MD_QUOTE_RE = re.compile(r"^([ \t]*)>\s?(.*)$")
+
+
+def _indent_width(prefix: str) -> int:
+    width = 0
+    for ch in prefix:
+        width += 2 if ch == "\t" else 1
+    return width
+
+
+def _parse_markdown_inline(raw: str) -> dict[str, Any]:
+    """Parse Markdown inline syntax into a validated RichText document with UTF-16 marks."""
+    chars: list[str] = []
+    marks: list[dict[str, Any]] = []
+    u_len = 0
+
+    def _emit_plain(segment: str) -> tuple[int, int]:
+        nonlocal u_len
+        start = u_len
+        chars.append(segment)
+        u_len += utf16_length(segment)
+        return start, u_len
+
+    def _parse_segment(src: str) -> None:
+        nonlocal u_len
+        i = 0
+        n = len(src)
+        while i < n:
+            ch = src[i]
+            # Escaped punctuation
+            if ch == "\\" and i + 1 < n and src[i + 1] in r"\`*_{}[]()#+-.!~":
+                _emit_plain(src[i + 1])
+                i += 2
+                continue
+            # Inline code span (`...` or ``...``)
+            if ch == "`":
+                ticks = 1
+                while i + ticks < n and src[i + ticks] == "`":
+                    ticks += 1
+                delim = "`" * ticks
+                close = src.find(delim, i + ticks)
+                if close != -1:
+                    inner = src[i + ticks : close]
+                    if ticks > 1 and len(inner) >= 2 and inner[0] == " " and inner[-1] == " ":
+                        inner = inner[1:-1]
+                    if inner:
+                        s, e = _emit_plain(inner)
+                        marks.append({"kind": "code", "start": s, "end": e})
+                    i = close + ticks
+                    continue
+            # Link [label](url)
+            if ch == "[":
+                close_bracket = src.find("]", i + 1)
+                if close_bracket != -1 and close_bracket + 1 < n and src[close_bracket + 1] == "(":
+                    close_paren = src.find(")", close_bracket + 2)
+                    if close_paren != -1:
+                        label = src[i + 1 : close_bracket]
+                        href = src[close_bracket + 2 : close_paren].strip()
+                        try:
+                            valid_href = validate_href(href)
+                        except DocumentError:
+                            valid_href = None
+                        if valid_href is not None and label:
+                            start = u_len
+                            _parse_segment(label)
+                            end = u_len
+                            if end > start:
+                                marks.append({"kind": "link", "start": start, "end": end, "href": valid_href})
+                            i = close_paren + 1
+                            continue
+            # Bold + italic ***...***
+            if src.startswith("***", i):
+                close = src.find("***", i + 3)
+                if close != -1 and close > i + 3:
+                    start = u_len
+                    _parse_segment(src[i + 3 : close])
+                    end = u_len
+                    if end > start:
+                        marks.append({"kind": "bold", "start": start, "end": end})
+                        marks.append({"kind": "italic", "start": start, "end": end})
+                    i = close + 3
+                    continue
+            # Bold **...** or __...__
+            if src.startswith("**", i) or src.startswith("__", i):
+                delim = src[i : i + 2]
+                close = src.find(delim, i + 2)
+                if close != -1 and close > i + 2:
+                    start = u_len
+                    _parse_segment(src[i + 2 : close])
+                    end = u_len
+                    if end > start:
+                        marks.append({"kind": "bold", "start": start, "end": end})
+                    i = close + 2
+                    continue
+            # Strikethrough ~~...~~
+            if src.startswith("~~", i):
+                close = src.find("~~", i + 2)
+                if close != -1 and close > i + 2:
+                    start = u_len
+                    _parse_segment(src[i + 2 : close])
+                    end = u_len
+                    if end > start:
+                        marks.append({"kind": "strike", "start": start, "end": end})
+                    i = close + 2
+                    continue
+            # Italic *...* or word-bounded _..._
+            if ch in {"*", "_"} and not src.startswith(ch * 2, i):
+                prev_alnum = i > 0 and src[i - 1].isalnum()
+                if not (ch == "_" and prev_alnum):
+                    search_from = i + 1
+                    close = -1
+                    while True:
+                        pos = src.find(ch, search_from)
+                        if pos == -1:
+                            break
+                        if pos > i + 1 and not src[pos - 1].isspace():
+                            next_alnum = pos + 1 < n and src[pos + 1].isalnum()
+                            if not (ch == "_" and next_alnum):
+                                close = pos
+                                break
+                        search_from = pos + 1
+                    if close != -1:
+                        start = u_len
+                        _parse_segment(src[i + 1 : close])
+                        end = u_len
+                        if end > start:
+                            marks.append({"kind": "italic", "start": start, "end": end})
+                        i = close + 1
+                        continue
+            _emit_plain(ch)
+            i += 1
+
+    _parse_segment(raw)
+    return parse_rich_text({"text": "".join(chars), "marks": marks})
+
+
+def parse_markdown(markdown: str, root_id: str = "home") -> ImportPlan:
+    """Parse Markdown into a validated import plan preserving blocks, inline marks, and hierarchy."""
+    if not isinstance(markdown, str):
+        raise HTTPException(422, "Markdown is required")
+    if len(markdown) > MAX_IMPORT_BYTES or len(markdown.encode("utf-8")) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Import payload exceeds 50 MB limit")
+    cleaned = ILLEGAL_XML_CHARS_RE.sub("", markdown)
+    normalized = cleaned.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = normalized.split("\n")
+
+    parsed_items: list[tuple[int, dict[str, Any], str, str | None]] = []
+    timestamp = _now()
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        line = raw_lines[idx]
+        fence = _MD_FENCE_RE.match(line)
+        if fence:
+            indent_prefix = fence.group(1)
+            width = _indent_width(indent_prefix)
+            code_lines: list[str] = []
+            idx += 1
+            while idx < total:
+                cur = raw_lines[idx]
+                close_m = _MD_FENCE_RE.match(cur)
+                if close_m and close_m.group(2).strip() == "":
+                    idx += 1
+                    break
+                if indent_prefix and cur.startswith(indent_prefix):
+                    code_lines.append(cur[len(indent_prefix) :])
+                else:
+                    code_lines.append(cur)
+                idx += 1
+            parsed_items.append(
+                (width, {"text": "\n".join(code_lines), "marks": []}, "code", None)
+            )
+            continue
+
+        if not line.strip():
+            idx += 1
+            continue
+
+        divider = _MD_DIVIDER_RE.match(line)
+        if divider:
+            width = _indent_width(divider.group(1))
+            parsed_items.append((width, {"text": "", "marks": []}, "divider", None))
+            idx += 1
+            continue
+
+        heading = _MD_HEADING_RE.match(line)
+        if heading:
+            width = _indent_width(heading.group(1))
+            level = min(3, len(heading.group(2)))
+            doc = _parse_markdown_inline(heading.group(3).rstrip(" \t"))
+            parsed_items.append((width, doc, f"h{level}", None))
+            idx += 1
+            continue
+
+        todo = _MD_TODO_RE.match(line)
+        if todo:
+            width = _indent_width(todo.group(1))
+            done = todo.group(2).lower() == "x"
+            doc = _parse_markdown_inline(todo.group(3).rstrip(" \t"))
+            parsed_items.append((width, doc, "todo", timestamp if done else None))
+            idx += 1
+            continue
+
+        ul = _MD_UL_RE.match(line)
+        if ul:
+            width = _indent_width(ul.group(1))
+            doc = _parse_markdown_inline(ul.group(2).rstrip(" \t"))
+            parsed_items.append((width, doc, "list", None))
+            idx += 1
+            continue
+
+        ol = _MD_OL_RE.match(line)
+        if ol:
+            width = _indent_width(ol.group(1))
+            doc = _parse_markdown_inline(ol.group(2).rstrip(" \t"))
+            parsed_items.append((width, doc, "numbered", None))
+            idx += 1
+            continue
+
+        quote = _MD_QUOTE_RE.match(line)
+        if quote:
+            width = _indent_width(quote.group(1))
+            doc = _parse_markdown_inline(quote.group(2).rstrip(" \t"))
+            parsed_items.append((width, doc, "quote", None))
+            idx += 1
+            continue
+
+        # Plain text line (paragraph)
+        lead_len = 0
+        while lead_len < len(line) and line[lead_len] in " \t":
+            lead_len += 1
+        width = _indent_width(line[:lead_len])
+        doc = _parse_markdown_inline(line[lead_len:].rstrip(" \t"))
+        parsed_items.append((width, doc, "paragraph", None))
+        idx += 1
+
+    if not parsed_items:
+        return ImportPlan([], [], [])
+
+    minimum = min(width for width, _, _, _ in parsed_items)
+    stack: list[int] = []
+    path: list[tuple[str, str]] = []
+    child_counts: dict[str | None, int] = {}
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    placements: list[dict[str, Any]] = []
+
+    for width, doc, layout_mode, completed_at in parsed_items:
+        width -= minimum
+        while stack and width < stack[-1]:
+            stack.pop()
+        if not stack:
+            stack.append(width)
+            depth = 0
+        elif width == stack[-1]:
+            depth = len(stack) - 1
+        else:
+            stack.append(width)
+            depth = len(stack) - 1
+
+        if depth == 0:
+            parent_placement_id: str | None = None
+            parent_node_id: str | None = None
+        else:
+            parent_placement_id, parent_node_id = path[depth - 1]
+
+        sibling_index = child_counts.get(parent_placement_id, 0)
+        child_counts[parent_placement_id] = sibling_index + 1
+        rank = f"{sibling_index:08d}"
+
+        node_id = _new_id()
+        placement_id = _new_id()
+        nodes.append(
+            {
+                "id": node_id,
+                "text": doc,
+                "note": {"text": "", "marks": []},
+                "completedAt": completed_at,
+                "layoutMode": layout_mode,
+            }
+        )
+        if parent_placement_id is None:
+            child_edge_id = None
+            kind = "mirror"
+        else:
+            assert parent_node_id is not None
+            edge_id = _new_id()
+            child_edge_id = edge_id
+            kind = "edge"
+            edges.append(
+                {
+                    "id": edge_id,
+                    "parentNodeId": parent_node_id,
+                    "childNodeId": node_id,
+                    "rank": rank,
+                }
+            )
+        placements.append(
+            {
+                "id": placement_id,
+                "parentPlacementId": parent_placement_id,
+                "nodeId": node_id,
+                "childEdgeId": child_edge_id,
+                "kind": kind,
+                "rank": rank,
+                "collapsed": False,
+            }
+        )
+        del path[depth:]
+        path.append((placement_id, node_id))
+
+    plan = ImportPlan(nodes, edges, placements)
+    _validate_plan(plan, root_id)
+    return plan
 
 
 def _append_ranks(existing_ranks: set[str], count: int) -> list[str]:
@@ -1087,8 +1942,12 @@ def insert_clean_plan_in_db(
             )
         else:
             text = node["text"]["text"]
-            if "[[" in text or any(
-                mark.get("kind") == "reference" for mark in node["text"]["marks"]
+            note_text = node["note"]["text"]
+            if (
+                "[[" in text
+                or "[[" in note_text
+                or any(mark.get("kind") == "reference" for mark in node["text"]["marks"])
+                or any(mark.get("kind") == "reference" for mark in node["note"]["marks"])
             ):
                 rebuild_backlinks(db, node_id)
 
@@ -1383,6 +2242,35 @@ def import_plain(
     return _execute_import(
         plan,
         command_name="importPlain",
+        transaction=transaction,
+        snapshot=snapshot,
+        history_payload=history_payload,
+        rebuild_backlinks=rebuild_backlinks,
+        root_id=root_id,
+        mode=mode,
+        parent_placement_id=parent_placement_id,
+        on_history_written=on_history_written,
+    )
+
+
+def import_markdown(
+    body: dict[str, Any],
+    *,
+    transaction: Callable[[], Any],
+    snapshot: Callable[[Any], dict[str, Any]],
+    history_payload: Callable[[Any, dict[str, Any]], str],
+    rebuild_backlinks: Callable[[Any, str], None],
+    root_id: str = "home",
+    on_history_written: Callable[[Any], None] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(body, dict) or not isinstance(body.get("markdown"), str):
+        raise HTTPException(422, "Markdown is required")
+    mode = body.get("mode", "clean")
+    parent_placement_id = body.get("parentPlacementId")
+    plan = parse_markdown(body["markdown"], root_id)
+    return _execute_import(
+        plan,
+        command_name="importMarkdown",
         transaction=transaction,
         snapshot=snapshot,
         history_payload=history_payload,

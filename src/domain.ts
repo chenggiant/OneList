@@ -68,6 +68,8 @@ export type Placement = {
 export type ChildEdge = { id: string; parentNodeId: NodeId; childNodeId: NodeId; rank: string }
 export type Workspace = { version: 2; rootPlacementId: PlacementId; nodes: Node[]; placements: Placement[]; edges: ChildEdge[] }
 export type Cursor = { placementId: PlacementId | null; start: number; end: number; target?: 'content' | 'note' }
+export type SortBy = 'az' | 'za' | 'date' | 'incomplete' | 'created' | 'updated'
+export type ExportFormat = 'opml' | 'markdown' | 'plain' | 'html'
 export type Command =
   | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId; newLayoutMode?: LayoutMode }
   | { op: 'mergePlacement'; placementId: PlacementId; targetPlacementId: PlacementId; beforeCursor?: Cursor }
@@ -82,6 +84,9 @@ export type Command =
   | { op: 'setCollapsed'; placementId: PlacementId; value: boolean }
   | { op: 'movePlacement'; placementId: PlacementId; parentPlacementId: PlacementId; rank: string }
   | { op: 'deletePlacement'; placementId: PlacementId; mode?: 'location' | 'allMirrors'; beforeCursor?: Cursor }
+  | { op: 'duplicatePlacement'; placementId: PlacementId; parentPlacementId?: PlacementId; rank?: string }
+  | { op: 'instantiateTemplate'; templateNodeId: NodeId; parentPlacementId: PlacementId; rank: string; localDate?: string; localTime?: string }
+  | { op: 'sortChildren'; parentPlacementId: PlacementId; sortBy: SortBy }
   | { op: 'batch'; commands: Command[]; beforeCursor?: Cursor }
 export type Attachment = {
   id: string

@@ -1,6 +1,14 @@
 import { useLayoutEffect, useRef, type KeyboardEvent } from 'react'
 import { restoreCaret, selectionOffset, selectionRect } from '../caret'
 import { dateQuery, type InlineDateMatch } from '../dates'
+import {
+  hasStructuredMarkdown,
+  parseHtmlPaste,
+  parseMarkdownPaste,
+  type ParsedPasteItem,
+} from './pasteParser'
+
+export type { ParsedPasteItem }
 
 export type LinkQueryState = {
   placementId: string
@@ -57,6 +65,8 @@ type Props = {
   onSlashQuery?: (state: SlashQueryState | null) => void
   onDateQuery?: (state: DateQueryState | null) => void
   onPasteFiles?: (files: File[]) => void
+  onPasteClipboard?: (clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
+  onPasteStructured?: (items: ParsedPasteItem[]) => void
   onPasteLines?: (lines: PastedLine[]) => void
   onPasteText?: (text: string, selection: { start: number; end: number }) => boolean
   onSuggest?: (text: string, caret: number) => void
@@ -168,6 +178,8 @@ export function PlainTextEditor({
   onSlashQuery,
   onDateQuery,
   onPasteFiles,
+  onPasteClipboard,
+  onPasteStructured,
   onPasteLines,
   onPasteText,
   onSuggest,
@@ -340,7 +352,39 @@ export function PlainTextEditor({
           before.current = after
           return
         }
+        const sel = selectionOffset()
+        if (onPasteClipboard?.(event.clipboardData, sel)) {
+          event.preventDefault()
+          return
+        }
         const raw = event.clipboardData.getData('text/plain') ?? ''
+        const html = event.clipboardData.getData('text/html') ?? ''
+        const single = raw.replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '').replace(/\n+/g, ' ')
+        const isSingleLine = !raw.replace(/\r\n?/g, '\n').trim().includes('\n')
+        if (isSingleLine && onPasteText && single && onPasteText(single, sel)) {
+          event.preventDefault()
+          return
+        }
+        if (onPasteStructured) {
+          if (html.trim()) {
+            const htmlItems = parseHtmlPaste(html)
+            const htmlIsRich = htmlItems.length >= 2
+              || htmlItems.some(item => item.layoutMode !== 'list' || item.text.marks.length > 0 || item.completed)
+            if (htmlIsRich) {
+              event.preventDefault()
+              onPasteStructured(htmlItems)
+              return
+            }
+          }
+          if (hasStructuredMarkdown(raw)) {
+            const mdItems = parseMarkdownPaste(raw)
+            if (mdItems.length > 0) {
+              event.preventDefault()
+              onPasteStructured(mdItems)
+              return
+            }
+          }
+        }
         if (onPasteLines && raw.includes('\n')) {
           const parsed = parsePastedLines(raw)
           if (parsed.length >= 2) {
@@ -350,11 +394,9 @@ export function PlainTextEditor({
           }
         }
         event.preventDefault()
-        const single = raw.replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '').replace(/\n+/g, ' ')
         const element = event.currentTarget
         const currentValue = element.textContent ?? ''
-        const sel = selectionOffset()
-        if (onPasteText?.(single, sel)) {
+        if (!isSingleLine && onPasteText?.(single, sel)) {
           return
         }
         const nextValue = currentValue.slice(0, sel.start) + single + currentValue.slice(sel.end)

@@ -7,6 +7,7 @@ import {
   type Command,
   type CommandResult,
   type Cursor,
+  type ExportFormat,
   type NodeId,
   type PlacementId,
   type StarredItem,
@@ -246,4 +247,85 @@ export async function fetchLinkTitle(url: string): Promise<string | null> {
   } finally {
     window.clearTimeout(timer)
   }
+}
+
+function normalizeImportResult(data: unknown): CommandResult {
+  if (isValidCommandResult(data)) return data
+  if (isWorkspace(data)) {
+    return {
+      snapshot: data,
+      cursor: { placementId: null, start: 0, end: 0 },
+    }
+  }
+  throw Error('Invalid import response')
+}
+
+export async function exportNodes(input: {
+  format: ExportFormat
+  placementId?: PlacementId
+  placementIds?: PlacementId[]
+}): Promise<{ format: string; content: string; filename: string }> {
+  const response = await fetch('/api/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Export failed'))
+  const data: unknown = await response.json()
+  if (
+    !data
+    || typeof data !== 'object'
+    || typeof (data as Record<string, unknown>).format !== 'string'
+    || typeof (data as Record<string, unknown>).content !== 'string'
+    || typeof (data as Record<string, unknown>).filename !== 'string'
+  ) {
+    throw Error('Invalid export response')
+  }
+  const record = data as { format: string; content: string; filename: string }
+  return { format: record.format, content: record.content, filename: record.filename }
+}
+
+export async function importMarkdown(input: {
+  markdown: string
+  mode?: 'clean' | 'append'
+  parentPlacementId?: PlacementId
+}): Promise<CommandResult> {
+  const response = await fetch('/api/import/markdown', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Markdown import failed'))
+  const data: unknown = await response.json()
+  return normalizeImportResult(data)
+}
+
+export async function importOpml(input: {
+  opml: string
+  mode?: 'clean' | 'append'
+  parentPlacementId?: PlacementId
+}): Promise<CommandResult> {
+  const response = await fetch('/api/import/opml', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'OPML import failed'))
+  const data: unknown = await response.json()
+  return normalizeImportResult(data)
+}
+
+export async function importPlain(input: {
+  text: string
+  mode?: 'clean' | 'append'
+  parentPlacementId?: PlacementId
+}): Promise<CommandResult> {
+  const response = await fetch('/api/import/plain', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Plain text import failed'))
+  const data: unknown = await response.json()
+  return normalizeImportResult(data)
 }

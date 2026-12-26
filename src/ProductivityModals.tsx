@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react'
 import type { LayoutMode, Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
+import { safeHref } from './editor/richText'
 import { CrumbChevron, Icon, type Glyph } from './icons'
 import { trapTabKey } from './Modal'
 import { path } from './workspace'
@@ -413,6 +414,8 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'Toggle collapse', keys: 'Ctrl+Space' },
         { label: 'Add / exit note', keys: `${shift}${sep}${enter}` },
         { label: 'Complete / uncomplete', keys: `${mod}${sep}${enter}` },
+        { label: 'Duplicate bullet', keys: mac ? `${shift}${sep}${mod}${sep}D` : `${alt}${shift}D` },
+        { label: 'Move to destination', keys: mac ? `⌃${sep}${mod}${sep}M` : `${alt}Ctrl+M` },
         { label: 'Show / hide completed', keys: `${mod}${sep}O` },
         { label: 'Undo / Redo', keys: `${mod}${sep}Z / ${shift}${sep}${mod}${sep}Z` },
       ],
@@ -624,6 +627,9 @@ export type SlashCommandId =
   | 'complete'
   | 'link'
   | 'move'
+  | 'duplicate'
+  | 'template'
+  | 'sort'
   | 'bullet'
   | 'numbered'
   | 'todo'
@@ -740,6 +746,27 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       testId: 'slash-move',
     },
     {
+      id: 'duplicate',
+      label: 'Duplicate',
+      keywords: ['duplicate', 'clone', 'copy'],
+      icon: 'copy',
+      testId: 'slash-duplicate',
+    },
+    {
+      id: 'template',
+      label: 'Add from template',
+      keywords: ['template', 'add from template', 'templates', 'insert template'],
+      icon: 'layers',
+      testId: 'slash-template',
+    },
+    {
+      id: 'sort',
+      label: 'Sort children A→Z',
+      keywords: ['sort', 'order', 'alphabetical', 'az', 'za'],
+      icon: 'sliders',
+      testId: 'slash-sort',
+    },
+    {
       id: 'board',
       label: isBoard ? 'Turn into List' : 'Turn into Board',
       keywords: ['board', 'kanban', 'layout', 'turn', ...(isBoard ? ['list'] : [])],
@@ -777,7 +804,7 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
     {
       id: 'mirror',
       label: 'Create mirror',
-      keywords: ['mirror', 'duplicate', 'sync'],
+      keywords: ['mirror', 'sync'],
       icon: 'copy',
       testId: 'slash-mirror',
     },
@@ -874,6 +901,7 @@ export function MovePickerModal({
   placeholder,
   ariaLabel,
   onChoose,
+  onChooseWithPosition,
   onClose,
 }: {
   sourceTitle: string
@@ -881,10 +909,12 @@ export function MovePickerModal({
   placeholder?: string
   ariaLabel?: string
   onChoose: (destinationId: PlacementId) => void
+  onChooseWithPosition?: (destId: PlacementId, position: 'top' | 'bottom') => void
   onClose: () => void
 }) {
   const [term, setTerm] = useState('')
   const [active, setActive] = useState(0)
+  const [position, setPosition] = useState<'top' | 'bottom'>('bottom')
   const modalRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
@@ -903,8 +933,21 @@ export function MovePickerModal({
 
   const filtered = useMemo(() => {
     const q = term.trim().toLowerCase()
-    if (!q) return destinations.slice(0, 30)
-    return destinations.filter(d => d.label.toLowerCase().includes(q)).slice(0, 30)
+    if (!q) return destinations.slice(0, 50)
+    const tokens = q.split(/\s+/).filter(Boolean)
+    const scored: Array<{ dest: { id: PlacementId; label: string }; score: number }> = []
+    for (const dest of destinations) {
+      const lower = dest.label.toLowerCase()
+      if (!tokens.every(tok => lower.includes(tok))) continue
+      const leaf = (lower.split('/').at(-1) ?? lower).trim()
+      let score = 3
+      if (leaf === q) score = 0
+      else if (leaf.startsWith(q) || tokens.every(tok => leaf.includes(tok))) score = 1
+      else if (lower.startsWith(q)) score = 2
+      scored.push({ dest, score })
+    }
+    scored.sort((a, b) => a.score - b.score)
+    return scored.slice(0, 50).map(entry => entry.dest)
   }, [term, destinations])
 
   const clampedActive = filtered.length ? Math.min(active, filtered.length - 1) : 0
@@ -915,6 +958,12 @@ export function MovePickerModal({
     )
     activeOption?.scrollIntoView({ block: 'nearest' })
   }, [clampedActive, filtered.length])
+
+  function pickDestination(destId: PlacementId, overridePos?: 'top' | 'bottom') {
+    const effectivePos = overridePos ?? position
+    if (onChooseWithPosition) onChooseWithPosition(destId, effectivePos)
+    else onChoose(destId)
+  }
 
   const activeDescendantId = filtered.length > 0 ? `wf-move-picker-opt-${clampedActive}` : undefined
 
@@ -975,10 +1024,37 @@ export function MovePickerModal({
               } else if (event.key === 'Enter') {
                 event.preventDefault()
                 const pick = filtered[clampedActive]
-                if (pick) onChoose(pick.id)
+                if (pick) {
+                  const pos = event.shiftKey ? (position === 'bottom' ? 'top' : 'bottom') : position
+                  pickDestination(pick.id, pos)
+                }
               }
             }}
           />
+          {onChooseWithPosition && (
+            <div className="wf-move-position-toggle" role="group" aria-label="Insert position">
+              <button
+                type="button"
+                className={'wf-move-pos-btn' + (position === 'top' ? ' active' : '')}
+                data-testid="move-position-top"
+                aria-pressed={position === 'top'}
+                title="Insert at top of destination"
+                onClick={() => setPosition('top')}
+              >
+                Top
+              </button>
+              <button
+                type="button"
+                className={'wf-move-pos-btn' + (position === 'bottom' ? ' active' : '')}
+                data-testid="move-position-bottom"
+                aria-pressed={position === 'bottom'}
+                title="Insert at bottom of destination"
+                onClick={() => setPosition('bottom')}
+              >
+                Bottom
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="wf-icon-btn"
@@ -1010,7 +1086,7 @@ export function MovePickerModal({
                 data-testid="move-destination"
                 data-placement-id={dest.id}
                 onMouseEnter={() => setActive(index)}
-                onClick={() => onChoose(dest.id)}
+                onClick={() => pickDestination(dest.id)}
               >
                 <span className="wf-jump-icon">
                   <Icon name="move" size={14} />
@@ -1035,6 +1111,10 @@ export function MultiSelectMenu({
   onConvertToCodeBlock,
   onSetLayoutMode,
   onMove,
+  onDuplicate,
+  onExpandAll,
+  onCollapseAll,
+  onExport,
   onDelete,
   onClear,
   shortcutsOpen = false,
@@ -1046,6 +1126,10 @@ export function MultiSelectMenu({
   onConvertToCodeBlock: () => void
   onSetLayoutMode?: (mode: LayoutMode) => void
   onMove?: () => void
+  onDuplicate?: () => void
+  onExpandAll?: () => void
+  onCollapseAll?: () => void
+  onExport?: () => void
   onDelete: () => void
   onClear: () => void
   shortcutsOpen?: boolean
@@ -1084,6 +1168,26 @@ export function MultiSelectMenu({
           <Icon name="move" size={14} /> Move to…
         </button>
       )}
+      {onDuplicate && (
+        <button type="button" data-testid="multi-select-duplicate" onClick={onDuplicate}>
+          <Icon name="copy" size={14} /> Duplicate <kbd className="wf-keycap">{mac ? '⇧⌘D' : 'Alt+Shift+D'}</kbd>
+        </button>
+      )}
+      {onExpandAll && (
+        <button type="button" data-testid="multi-select-expand-all" onClick={onExpandAll}>
+          <Icon name="expandFull" size={14} /> Expand all
+        </button>
+      )}
+      {onCollapseAll && (
+        <button type="button" data-testid="multi-select-collapse-all" onClick={onCollapseAll}>
+          <Icon name="layers" size={14} /> Collapse all
+        </button>
+      )}
+      {onExport && (
+        <button type="button" data-testid="multi-select-export" onClick={onExport}>
+          <Icon name="download" size={14} /> Export
+        </button>
+      )}
       <button type="button" data-testid="multi-select-code-block" onClick={onConvertToCodeBlock}>
         <Icon name="code" size={14} /> Code block <kbd className="wf-keycap">{mac ? '⌥⌘6' : 'Alt+Ctrl+6'}</kbd>
       </button>
@@ -1118,6 +1222,484 @@ export function MultiSelectMenu({
         <span data-testid="multi-select-count">{count} {count === 1 ? 'item' : 'items'}</span>
         <button type="button" className="wf-selection-clear" onClick={onClear}>Clear</button>
       </div>
+    </div>
+  )
+}
+
+export type TemplateOption = {
+  nodeId: NodeId
+  title: string
+  rawTitle?: string
+  breadcrumbs?: string[]
+}
+
+export function TemplatePickerModal({
+  templates,
+  onChoose,
+  onClose,
+}: {
+  templates: ReadonlyArray<TemplateOption>
+  onChoose: (templateNodeId: NodeId) => void
+  onClose: () => void
+}) {
+  const [term, setTerm] = useState('')
+  const [active, setActive] = useState(0)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const resultsRef = useRef<HTMLDivElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    inputRef.current?.focus()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
+  }, [])
+
+  const filtered = useMemo(() => {
+    const q = term.trim().toLowerCase()
+    if (!q) return templates
+    const tokens = q.split(/\s+/).filter(Boolean)
+    return templates.filter((tpl) => {
+      const haystack = `${tpl.title} ${tpl.rawTitle ?? ''} ${(tpl.breadcrumbs ?? []).join(' ')}`.toLowerCase()
+      return tokens.every(tok => haystack.includes(tok))
+    })
+  }, [term, templates])
+
+  const clampedActive = filtered.length ? Math.min(active, filtered.length - 1) : 0
+
+  useEffect(() => {
+    const activeOption = resultsRef.current?.querySelector<HTMLElement>(
+      `[data-option-index="${clampedActive}"]`,
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [clampedActive, filtered.length])
+
+  return (
+    <div
+      className="wf-jump-backdrop"
+      data-testid="template-picker-backdrop"
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={modalRef}
+        className="wf-jump-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search for templates"
+        data-testid="template-picker"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
+      >
+        <div className="wf-flyout-header wf-modal-kicker">SEARCH FOR TEMPLATES</div>
+        <div className="wf-jump-input-wrap">
+          <input
+            ref={inputRef}
+            type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls="wf-template-picker-listbox"
+            aria-autocomplete="list"
+            className="wf-jump-input"
+            data-testid="template-picker-input"
+            placeholder="Find template..."
+            aria-label="Find template"
+            value={term}
+            onChange={event => {
+              setTerm(event.target.value)
+              setActive(0)
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                onClose()
+              } else if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                if (filtered.length) setActive((clampedActive + 1) % filtered.length)
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                if (filtered.length) setActive((clampedActive - 1 + filtered.length) % filtered.length)
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                const pick = filtered[clampedActive]
+                if (pick) onChoose(pick.nodeId)
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="wf-icon-btn"
+            aria-label="Close template picker"
+            onClick={onClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        <div
+          ref={resultsRef}
+          id="wf-template-picker-listbox"
+          className="wf-jump-results"
+          role="listbox"
+          aria-label="Templates"
+        >
+          {filtered.length === 0 ? (
+            <div className="wf-jump-empty">
+              {templates.length === 0
+                ? 'No templates found — add #template to any bullet.'
+                : 'No matching templates.'}
+            </div>
+          ) : (
+            filtered.map((tpl, index) => (
+              <button
+                key={tpl.nodeId}
+                data-option-index={index}
+                type="button"
+                role="option"
+                aria-selected={index === clampedActive}
+                className={'wf-jump-option' + (index === clampedActive ? ' active' : '')}
+                data-testid="template-picker-option"
+                data-node-id={tpl.nodeId}
+                onMouseEnter={() => setActive(index)}
+                onClick={() => onChoose(tpl.nodeId)}
+              >
+                <span className="wf-jump-icon">
+                  <Icon name="layers" size={14} />
+                </span>
+                <span className="wf-jump-body">
+                  <span className="wf-jump-title">
+                    {highlightMatch(tpl.title || 'Untitled', term)}
+                    <span className="wf-template-tag-pill">#template</span>
+                  </span>
+                  {tpl.breadcrumbs && tpl.breadcrumbs.length > 0 && (
+                    <span className="wf-jump-crumbs">
+                      {tpl.breadcrumbs.map((crumb, crumbIndex) => (
+                        <Fragment key={crumbIndex}>
+                          {crumbIndex > 0 && <CrumbChevron />}
+                          <span>{crumb}</span>
+                        </Fragment>
+                      ))}
+                    </span>
+                  )}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export type MirrorLocationItem = {
+  placementId: PlacementId
+  breadcrumbs: string[]
+  isCurrent?: boolean
+  isSource?: boolean
+}
+
+export function MirrorLocationsModal({
+  title,
+  locations,
+  onJump,
+  onDeleteAll,
+  onClose,
+}: {
+  title: string
+  locations: ReadonlyArray<MirrorLocationItem>
+  onJump: (placementId: PlacementId) => void
+  onDeleteAll: () => void
+  onClose: () => void
+}) {
+  const [active, setActive] = useState(0)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    const firstOption = modalRef.current?.querySelector<HTMLButtonElement>('[data-testid="mirror-location-item"]')
+    ;(firstOption ?? closeRef.current)?.focus()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
+  }, [])
+
+  const displayTitle = title.trim() || 'Untitled'
+  const truncatedTitle = displayTitle.length > 48 ? `${displayTitle.slice(0, 47)}…` : displayTitle
+  const clampedActive = locations.length ? Math.min(active, locations.length - 1) : 0
+
+  return (
+    <div
+      className="wf-jump-backdrop"
+      data-testid="mirror-locations-backdrop"
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={modalRef}
+        className="wf-jump-modal wf-mirror-locations-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Mirror locations"
+        data-testid="mirror-locations-modal"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          if (event.key === 'ArrowDown' && locations.length) {
+            event.preventDefault()
+            setActive((clampedActive + 1) % locations.length)
+            return
+          }
+          if (event.key === 'ArrowUp' && locations.length) {
+            event.preventDefault()
+            setActive((clampedActive - 1 + locations.length) % locations.length)
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
+      >
+        <div className="wf-mirror-locations-header">
+          <div className="wf-mirror-locations-title">
+            <Icon name="mirror" size={15} />
+            <span>
+              &ldquo;{truncatedTitle}&rdquo; has {locations.length} {locations.length === 1 ? 'mirror' : 'mirrors'}.
+            </span>
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            className="wf-icon-btn"
+            data-testid="mirror-locations-close"
+            aria-label="Close mirror locations"
+            onClick={onClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        <div className="wf-jump-results" role="list" aria-label="Mirror occurrences">
+          {locations.map((loc, index) => {
+            const crumbs = loc.breadcrumbs.length ? loc.breadcrumbs : ['Home']
+            const isSource = loc.isSource ?? index === 0
+            return (
+              <button
+                key={loc.placementId}
+                type="button"
+                role="listitem"
+                className={'wf-jump-option wf-mirror-loc-row' + (index === clampedActive ? ' active' : '')}
+                data-testid="mirror-location-item"
+                data-placement-id={loc.placementId}
+                onMouseEnter={() => setActive(index)}
+                onClick={() => onJump(loc.placementId)}
+              >
+                <span className="wf-mirror-loc-num">{index + 1}.</span>
+                <span className="wf-mirror-loc-crumbs">
+                  {crumbs.map((crumb, crumbIndex) => (
+                    <Fragment key={crumbIndex}>
+                      {crumbIndex > 0 && <CrumbChevron />}
+                      <span>{crumb}</span>
+                    </Fragment>
+                  ))}
+                </span>
+                {isSource && (
+                  <span className="wf-mirror-source-badge" data-testid="mirror-source-badge">
+                    source
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+        <div className="wf-mirror-locations-footer">
+          <button
+            type="button"
+            className="wf-mirror-delete-all-btn"
+            data-testid="mirror-locations-delete-all"
+            onClick={onDeleteAll}
+          >
+            <Icon name="trash" size={14} />
+            <span>Delete all</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function LinkPopover({
+  text,
+  href,
+  rect,
+  onApply,
+  onUnlink,
+  onClose,
+}: {
+  text: string
+  href: string
+  rect: { left: number; bottom: number; top?: number }
+  onApply: (nextText: string, nextHref: string) => void
+  onUnlink: () => void
+  onClose: () => void
+}) {
+  const [labelValue, setLabelValue] = useState(text)
+  const [hrefValue, setHrefValue] = useState(href)
+  const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const popoverRef = useRef<HTMLDivElement>(null)
+  const textInputRef = useRef<HTMLInputElement>(null)
+  const { left, top } = useClampedPopoverPosition(popoverRef, rect, 320, 210, 1)
+
+  useLayoutEffect(() => {
+    textInputRef.current?.focus()
+    textInputRef.current?.select()
+  }, [])
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof Element && popoverRef.current?.contains(target)) return
+      onClose()
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [onClose])
+
+  const openHref = safeHref(hrefValue) ?? safeHref(href) ?? undefined
+
+  function handleCopyUrl() {
+    const urlToCopy = hrefValue.trim() || href
+    if (!urlToCopy) return
+    const mark = () => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1200)
+    }
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(urlToCopy).then(mark).catch(() => {})
+    }
+  }
+
+  return (
+    <div
+      ref={popoverRef}
+      className="wf-link-popover"
+      data-testid="link-popover"
+      role="dialog"
+      aria-label="Edit link"
+      style={{ left: `${left}px`, top: `${top}px` }}
+    >
+      <form
+        className="wf-link-popover-form"
+        onSubmit={event => {
+          event.preventDefault()
+          const validated = safeHref(hrefValue)
+          if (!validated) {
+            setError('Enter a valid http(s) or mailto URL.')
+            return
+          }
+          setError('')
+          onApply(labelValue.trim() || validated, validated)
+        }}
+      >
+        <label className="wf-link-popover-field">
+          <span>Text</span>
+          <input
+            ref={textInputRef}
+            type="text"
+            className="wf-link-popover-input"
+            data-testid="link-popover-text"
+            aria-label="Link text"
+            value={labelValue}
+            onChange={event => setLabelValue(event.target.value)}
+          />
+        </label>
+        <label className="wf-link-popover-field">
+          <span>Link</span>
+          <input
+            type="text"
+            className="wf-link-popover-input"
+            data-testid="link-popover-href"
+            aria-label="Link URL"
+            value={hrefValue}
+            onChange={event => {
+              setHrefValue(event.target.value)
+              if (error) setError('')
+            }}
+          />
+        </label>
+        {error && <div className="wf-link-popover-error" role="alert">{error}</div>}
+        <div className="wf-link-popover-actions">
+          <div className="wf-link-popover-utils">
+            {openHref && (
+              <a
+                href={openHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="wf-link-popover-util-btn"
+                data-testid="link-popover-open"
+              >
+                <Icon name="external" size={13} /> Open
+              </a>
+            )}
+            <button
+              type="button"
+              className="wf-link-popover-util-btn"
+              data-testid="link-popover-copy"
+              onClick={handleCopyUrl}
+            >
+              <Icon name="copy" size={13} /> {copied ? 'Copied' : 'Copy URL'}
+            </button>
+          </div>
+          <div className="wf-link-popover-submit">
+            <button
+              type="button"
+              className="wf-link-popover-unlink"
+              data-testid="link-popover-unlink"
+              onClick={onUnlink}
+            >
+              Unlink
+            </button>
+            <button
+              type="submit"
+              className="wf-link-popover-apply"
+              data-testid="link-popover-apply"
+            >
+              Apply
+            </button>
+          </div>
+        </div>
+      </form>
     </div>
   )
 }

@@ -680,6 +680,11 @@ main {
   align-items: center;
 }
 
+.wf-toast.wf-toast-success {
+  background: #15803d;
+  color: #ffffff;
+}
+
 .wf-more-menu {
   position: absolute;
   top: calc(100% + 4px);

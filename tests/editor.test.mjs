@@ -29,6 +29,12 @@ import {
 } from '../src/editor/richText.ts'
 import { computeNumberedIndices } from '../src/derived.ts'
 import { TYPING_IDLE_MS, TypingGroupTracker } from '../src/editor/typing.ts'
+import {
+  hasStructuredMarkdown,
+  parseHtmlPaste,
+  parseInlineMarkdown,
+  parseMarkdownPaste,
+} from '../src/editor/pasteParser.ts'
 
 const node = (id, text) => ({
   id,
@@ -507,4 +513,189 @@ test('computeNumberedIndices handles contiguous runs, breaks, nesting, and indep
   assert.equal(indices.get('d'), 2)
   assert.equal(indices.has('t'), false)
   assert.equal(indices.get('e'), 1)
+})
+
+test('parseMarkdownPaste handles headings, todos, numbered, quotes, dividers, fenced code blocks, nested indents, and inline marks', () => {
+  const md = [
+    '# Heading 1',
+    '## Heading 2',
+    '### Heading 3',
+    '- [ ] Unchecked task with **bold** and *italic*',
+    '- [x] Checked task with ~~old~~ and `code`',
+    '  - Nested child with ***bold italic*** and [Docs](https://example.com/docs)',
+    '    - Deep child',
+    '1. First ordered item',
+    '2. Second ordered item',
+    '> Wise quote with [bad](javascript:alert(1)) link',
+    '---',
+    '```ts',
+    'const x = 1',
+    'console.log(x)',
+    '```',
+  ].join('\n')
+
+  const items = parseMarkdownPaste(md)
+  assert.equal(items.length, 12)
+
+  assert.equal(items[0].layoutMode, 'h1')
+  assert.equal(items[0].text.text, 'Heading 1')
+  assert.equal(items[0].indent, 0)
+
+  assert.equal(items[1].layoutMode, 'h2')
+  assert.equal(items[1].text.text, 'Heading 2')
+
+  assert.equal(items[2].layoutMode, 'h3')
+  assert.equal(items[2].text.text, 'Heading 3')
+
+  assert.equal(items[3].layoutMode, 'todo')
+  assert.equal(items[3].completed, false)
+  assert.equal(items[3].text.text, 'Unchecked task with bold and italic')
+  assert.deepEqual(items[3].text.marks, [
+    { kind: 'bold', start: 20, end: 24 },
+    { kind: 'italic', start: 29, end: 35 },
+  ])
+
+  assert.equal(items[4].layoutMode, 'todo')
+  assert.equal(items[4].completed, true)
+  assert.equal(items[4].text.text, 'Checked task with old and code')
+  assert.deepEqual(items[4].text.marks, [
+    { kind: 'strike', start: 18, end: 21 },
+    { kind: 'code', start: 26, end: 30 },
+  ])
+
+  assert.equal(items[5].layoutMode, 'list')
+  assert.equal(items[5].indent, 1)
+  assert.equal(items[5].text.text, 'Nested child with bold italic and Docs')
+  assert.deepEqual(items[5].text.marks, [
+    { kind: 'bold', start: 18, end: 29 },
+    { kind: 'italic', start: 18, end: 29 },
+    { kind: 'link', start: 34, end: 38, href: 'https://example.com/docs' },
+  ])
+
+  assert.equal(items[6].layoutMode, 'list')
+  assert.equal(items[6].indent, 2)
+  assert.equal(items[6].text.text, 'Deep child')
+
+  assert.equal(items[7].layoutMode, 'numbered')
+  assert.equal(items[7].indent, 0)
+  assert.equal(items[7].text.text, 'First ordered item')
+
+  assert.equal(items[8].layoutMode, 'numbered')
+  assert.equal(items[8].text.text, 'Second ordered item')
+
+  // Unsafe javascript: href is stripped while label text remains
+  assert.equal(items[9].layoutMode, 'quote')
+  assert.equal(items[9].text.text, 'Wise quote with bad link')
+  assert.deepEqual(items[9].text.marks, [])
+
+  assert.equal(items[10].layoutMode, 'divider')
+  assert.equal(items[10].text.text, '')
+
+  assert.equal(items[11].layoutMode, 'code')
+  assert.equal(items[11].text.text, 'const x = 1\nconsole.log(x)')
+  assert.deepEqual(items[11].text.marks, [])
+})
+
+test('parseInlineMarkdown preserves snake_case identifiers and escaped punctuation', () => {
+  const snake = parseInlineMarkdown('Keep user_name and user_email intact, _italic_ works')
+  assert.equal(snake.text, 'Keep user_name and user_email intact, italic works')
+  assert.deepEqual(snake.marks, [{ kind: 'italic', start: 38, end: 44 }])
+
+  const escaped = parseInlineMarkdown('Literal \\*stars\\* and `code *raw*`')
+  assert.equal(escaped.text, 'Literal *stars* and code *raw*')
+  assert.deepEqual(escaped.marks, [{ kind: 'code', start: 20, end: 30 }])
+
+  assert.equal(hasStructuredMarkdown('plain text without formatting'), false)
+  assert.equal(hasStructuredMarkdown('keep user_name literal'), false)
+  assert.equal(hasStructuredMarkdown('**bold** text'), true)
+  assert.equal(hasStructuredMarkdown('# Heading'), true)
+  assert.equal(hasStructuredMarkdown('Line 1\nLine 2'), true)
+})
+
+test('parseHtmlPaste converts headings, lists, inline styles, links, code blocks, quotes, dividers, checkboxes, and strips scripts', () => {
+  const html = `
+    <script>alert('xss')</script>
+    <style>.bad { color: red; }</style>
+    <h1>Project Title</h1>
+    <p><b>Hello</b> <em>world</em> <u>under</u> <del>gone</del> <code>fn()</code> <a href="https://example.com">Site</a> <a href="javascript:evil()">Nope</a></p>
+    <blockquote><p>Quoted line</p></blockquote>
+    <hr />
+    <pre><code>line 1\nline 2</code></pre>
+    <ul>
+      <li>Parent item
+        <ul>
+          <li>Nested child</li>
+        </ul>
+      </li>
+      <li><input type="checkbox" checked />Done task</li>
+      <li><input type="checkbox" />Open task</li>
+    </ul>
+    <ol>
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+  `
+  const items = parseHtmlPaste(html)
+  assert.equal(items.length, 11)
+
+  assert.equal(items[0].layoutMode, 'h1')
+  assert.equal(items[0].text.text, 'Project Title')
+
+  assert.equal(items[1].layoutMode, 'list')
+  assert.equal(items[1].text.text, 'Hello world under gone fn() Site Nope')
+  assert.deepEqual(items[1].text.marks, [
+    { kind: 'bold', start: 0, end: 5 },
+    { kind: 'italic', start: 6, end: 11 },
+    { kind: 'underline', start: 12, end: 17 },
+    { kind: 'strike', start: 18, end: 22 },
+    { kind: 'code', start: 23, end: 27 },
+    { kind: 'link', start: 28, end: 32, href: 'https://example.com' },
+  ])
+
+  assert.equal(items[2].layoutMode, 'quote')
+  assert.equal(items[2].text.text, 'Quoted line')
+
+  assert.equal(items[3].layoutMode, 'divider')
+  assert.equal(items[3].text.text, '')
+
+  assert.equal(items[4].layoutMode, 'code')
+  assert.equal(items[4].text.text, 'line 1\nline 2')
+
+  assert.equal(items[5].layoutMode, 'list')
+  assert.equal(items[5].indent, 0)
+  assert.equal(items[5].text.text, 'Parent item')
+
+  assert.equal(items[6].layoutMode, 'list')
+  assert.equal(items[6].indent, 1)
+  assert.equal(items[6].text.text, 'Nested child')
+
+  assert.equal(items[7].layoutMode, 'todo')
+  assert.equal(items[7].completed, true)
+  assert.equal(items[7].text.text, 'Done task')
+
+  assert.equal(items[8].layoutMode, 'todo')
+  assert.equal(items[8].completed, false)
+  assert.equal(items[8].text.text, 'Open task')
+
+  assert.equal(items[9].layoutMode, 'numbered')
+  assert.equal(items[9].text.text, 'Step one')
+
+  assert.equal(items[10].layoutMode, 'numbered')
+  assert.equal(items[10].text.text, 'Step two')
+})
+
+test('parseHtmlPaste handles inline style attributes and <br> line splits', () => {
+  const html = '<p><span style="font-weight: 700; font-style: italic">Styled</span><br><span style="text-decoration: underline line-through">Both</span></p>'
+  const items = parseHtmlPaste(html)
+  assert.equal(items.length, 2)
+  assert.equal(items[0].text.text, 'Styled')
+  assert.deepEqual(items[0].text.marks, [
+    { kind: 'bold', start: 0, end: 6 },
+    { kind: 'italic', start: 0, end: 6 },
+  ])
+  assert.equal(items[1].text.text, 'Both')
+  assert.deepEqual(items[1].text.marks, [
+    { kind: 'strike', start: 0, end: 4 },
+    { kind: 'underline', start: 0, end: 4 },
+  ])
 })

@@ -14,6 +14,15 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from backend.dates import parse_iso_date
+from backend.documents import (
+    ATOMIC_MARK_KINDS,
+    DocumentError,
+    parse_rich_text,
+    serialize_rich_text,
+    utf16_length,
+)
+
 ROOT_ID = "home"
 VERSION = 2
 LAYOUT_MODES = frozenset({
@@ -31,7 +40,11 @@ LAYOUT_MODES = frozenset({
     "table",
 })
 RANK_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+RANK_INDEX = {char: idx for idx, char in enumerate(RANK_ALPHABET)}
 SEED_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+SORT_MODES = frozenset({"az", "za", "date", "incomplete", "created", "updated"})
+TEMPLATE_TAG_RE = re.compile(r"(?i)(?:(?<=^)|(?<=\s))#template(?=$|[\s.,;:!?)\]}>])")
+TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
 
 
 def now() -> str:
@@ -80,6 +93,61 @@ def _base_encode(value: int, width: int, alphabet: str) -> str:
 def sequence_rank(index: int, count: int) -> str:
     width = max(1, len(_base_encode(max(0, count - 1), 1, SEED_ALPHABET)))
     return "a" + _base_encode(index, width, SEED_ALPHABET)
+
+
+def _rank_below(upper: str) -> str | None:
+    if not upper or any(ch not in RANK_INDEX for ch in upper):
+        return None
+    first = RANK_INDEX[upper[0]]
+    if first > 1:
+        return RANK_ALPHABET[first // 2]
+    if first == 1:
+        return RANK_ALPHABET[0] + RANK_ALPHABET[-1]
+    if len(upper) == 1:
+        return None
+    tail = _rank_below(upper[1:])
+    return (RANK_ALPHABET[0] + tail) if tail is not None else None
+
+
+def _rank_above(lower: str) -> str:
+    if not lower or any(ch not in RANK_INDEX for ch in lower):
+        return (lower or "a") + "a"
+    last = RANK_INDEX[lower[-1]]
+    if last < len(RANK_ALPHABET) - 1:
+        return lower[:-1] + RANK_ALPHABET[last + 1]
+    return lower + "a"
+
+
+def rank_between(before: str | None, after: str | None) -> str | None:
+    """Compute a RANK_ALPHABET string strictly between ``before`` and ``after`` (or None if impossible)."""
+    if before is None and after is None:
+        return "a"
+    if before is None:
+        assert after is not None
+        return _rank_below(after)
+    if after is None:
+        return _rank_above(before)
+    if not (before < after):
+        return None
+    if any(ch not in RANK_INDEX for ch in before) or any(ch not in RANK_INDEX for ch in after):
+        return None
+    common = 0
+    while common < len(before) and common < len(after) and before[common] == after[common]:
+        common += 1
+    prefix = before[:common]
+    lower_tail = before[common:]
+    upper_tail = after[common:]
+    if not lower_tail:
+        below_tail = _rank_below(upper_tail)
+        return (before + below_tail) if below_tail is not None else None
+    left = RANK_INDEX[lower_tail[0]]
+    right = RANK_INDEX[upper_tail[0]]
+    if right - left > 1:
+        return prefix + RANK_ALPHABET[(left + right) // 2]
+    candidate = before + "a"
+    if before < candidate < after:
+        return candidate
+    return None
 
 
 def ensure_node(
@@ -1042,6 +1110,498 @@ def detach_placement(
     if changed_nodes is not None:
         changed_nodes.update(node_map.values())
     return placement_id
+
+
+def _copy_descendant_collapsed_states(
+    db: sqlite3.Connection,
+    source_root_placement_id: str,
+    cloned_root_placement_id: str,
+    edge_map: dict[str, str],
+    timestamp: str,
+) -> None:
+    if not edge_map:
+        return
+    collapsed_new_edges: set[str] = set()
+    stack = [source_root_placement_id]
+    seen: set[str] = set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for child in db.execute(
+            "SELECT id, child_edge_id, is_collapsed FROM placements WHERE parent_placement_id = ?",
+            (pid,),
+        ).fetchall():
+            if child["is_collapsed"] and child["child_edge_id"] in edge_map:
+                collapsed_new_edges.add(edge_map[child["child_edge_id"]])
+            stack.append(child["id"])
+    if not collapsed_new_edges:
+        return
+    stack = [cloned_root_placement_id]
+    seen.clear()
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for child in db.execute(
+            "SELECT id, child_edge_id FROM placements WHERE parent_placement_id = ?",
+            (pid,),
+        ).fetchall():
+            if child["child_edge_id"] in collapsed_new_edges:
+                db.execute(
+                    "UPDATE placements SET is_collapsed = 1, updated_at = ? WHERE id = ?",
+                    (timestamp, child["id"]),
+                )
+            stack.append(child["id"])
+
+
+def _assign_monotonic_ranks(
+    db: sqlite3.Connection,
+    parent_placement_id: str,
+    parent_node_id: str | None,
+    ordered_children: list[sqlite3.Row],
+    timestamp: str,
+) -> None:
+    """Assign clean monotonic ranks to ``ordered_children``, keeping child_edges & mirror parents in sync."""
+    count = len(ordered_children)
+    if count == 0:
+        return
+
+    reserved_ranks: set[str] = set()
+    if parent_node_id is not None:
+        for row in db.execute(
+            "SELECT child.rank FROM placements child "
+            "JOIN placements parent ON parent.id = child.parent_placement_id "
+            "WHERE parent.node_id = ? AND parent.id <> ? AND child.child_edge_id IS NULL",
+            (parent_node_id, parent_placement_id),
+        ).fetchall():
+            reserved_ranks.add(row["rank"])
+
+    prefix = ""
+    candidate_ranks = [sequence_rank(i, count) for i in range(count)]
+    if reserved_ranks and any(r in reserved_ranks for r in candidate_ranks):
+        prefix = max(reserved_ranks) + "z"
+        candidate_ranks = [prefix + sequence_rank(i, count) for i in range(count)]
+
+    edge_ids = [row["child_edge_id"] for row in ordered_children if row["child_edge_id"]]
+    placement_ids: list[str] = [row["id"] for row in ordered_children]
+    if edge_ids:
+        for chunk in _chunks(edge_ids):
+            placeholders = ",".join("?" * len(chunk))
+            for p_row in db.execute(
+                f"SELECT id FROM placements WHERE child_edge_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall():
+                placement_ids.append(p_row["id"])
+    unique_pids = list(dict.fromkeys(placement_ids))
+
+    # Phase 1: park ranks to avoid UNIQUE collisions while reordering.
+    for eid in edge_ids:
+        db.execute(
+            "UPDATE child_edges SET rank = ? WHERE id = ?",
+            (f"__tmp_s_{eid}", eid),
+        )
+    for pid in unique_pids:
+        db.execute(
+            "UPDATE placements SET rank = ? WHERE id = ?",
+            (f"__tmp_s_{pid}", pid),
+        )
+
+    # Phase 2: assign clean monotonic ranks.
+    for row, new_rank in zip(ordered_children, candidate_ranks):
+        if row["child_edge_id"]:
+            db.execute(
+                "UPDATE child_edges SET rank = ?, updated_at = ? WHERE id = ?",
+                (new_rank, timestamp, row["child_edge_id"]),
+            )
+            db.execute(
+                "UPDATE placements SET rank = ?, updated_at = ? WHERE child_edge_id = ?",
+                (new_rank, timestamp, row["child_edge_id"]),
+            )
+        else:
+            db.execute(
+                "UPDATE placements SET rank = ?, updated_at = ? WHERE id = ?",
+                (new_rank, timestamp, row["id"]),
+            )
+
+
+def _rank_after_placement(
+    db: sqlite3.Connection,
+    parent_placement_id: str,
+    after_placement_id: str | None,
+    timestamp: str,
+) -> str:
+    parent = get_placement(db, parent_placement_id)
+    siblings = db.execute(
+        "SELECT id, child_edge_id, rank FROM placements WHERE parent_placement_id = ? "
+        "ORDER BY rank COLLATE BINARY, id",
+        (parent_placement_id,),
+    ).fetchall()
+    if after_placement_id is None:
+        before = siblings[-1]["rank"] if siblings else None
+        candidate = rank_between(before, None)
+        return candidate if candidate is not None else "a"
+
+    idx = next((i for i, row in enumerate(siblings) if row["id"] == after_placement_id), None)
+    if idx is None:
+        before = siblings[-1]["rank"] if siblings else None
+        candidate = rank_between(before, None)
+        return candidate if candidate is not None else "a"
+
+    before = siblings[idx]["rank"]
+    after = siblings[idx + 1]["rank"] if idx + 1 < len(siblings) else None
+    candidate = rank_between(before, after)
+    if candidate is not None:
+        # Ensure no edge-rank collision across mirrored parent occurrences.
+        used_other: set[str] = set()
+        if parent["node_id"] is not None:
+            for row in db.execute(
+                "SELECT child.rank FROM placements child "
+                "JOIN placements p ON p.id = child.parent_placement_id "
+                "WHERE p.node_id = ?",
+                (parent["node_id"],),
+            ).fetchall():
+                used_other.add(row["rank"])
+        if candidate not in used_other:
+            return candidate
+
+    # Dense ranks (e.g. "a" and "a0"): re-rank siblings cleanly, then take midpoint.
+    _assign_monotonic_ranks(db, parent_placement_id, parent["node_id"], siblings, timestamp)
+    refreshed = db.execute(
+        "SELECT id, rank FROM placements WHERE parent_placement_id = ? "
+        "ORDER BY rank COLLATE BINARY, id",
+        (parent_placement_id,),
+    ).fetchall()
+    idx = next(i for i, row in enumerate(refreshed) if row["id"] == after_placement_id)
+    before = refreshed[idx]["rank"]
+    after = refreshed[idx + 1]["rank"] if idx + 1 < len(refreshed) else None
+    candidate = rank_between(before, after)
+    return candidate if candidate is not None else _rank_above(before)
+
+
+def duplicate_placement(
+    db: sqlite3.Connection,
+    placement_id: str,
+    *,
+    parent_placement_id: str | None = None,
+    rank: str | None = None,
+    changed_nodes: set[str] | None = None,
+    uploads_dir: Path | None = None,
+) -> str:
+    source = get_placement(db, placement_id)
+    if placement_id == ROOT_ID or source["kind"] == "root" or not source["node_id"]:
+        raise HTTPException(400, "Cannot duplicate root placement")
+    target_parent_id = (
+        parent_placement_id if parent_placement_id is not None else source["parent_placement_id"]
+    )
+    if not target_parent_id:
+        raise HTTPException(400, "Invalid parent placement")
+    get_placement(db, target_parent_id)
+    timestamp = now()
+    if rank is not None:
+        requested_rank = validate_rank(rank)
+    elif target_parent_id == source["parent_placement_id"]:
+        requested_rank = _rank_after_placement(db, target_parent_id, placement_id, timestamp)
+    else:
+        requested_rank = _rank_after_placement(db, target_parent_id, None, timestamp)
+
+    clone_root, node_map, edge_map = clone_node_subtree(
+        db, source["node_id"], uploads_dir=uploads_dir
+    )
+    _remap_node_references(db, node_map, timestamp)
+    new_placement_id = create_node_occurrence(
+        db,
+        clone_root,
+        target_parent_id,
+        requested_rank,
+        collapsed=bool(source["is_collapsed"]),
+    )
+    _copy_descendant_collapsed_states(db, placement_id, new_placement_id, edge_map, timestamp)
+    if changed_nodes is not None:
+        changed_nodes.update(node_map.values())
+    return new_placement_id
+
+
+def _apply_text_splice(
+    document: dict[str, Any],
+    char_start: int,
+    char_end: int,
+    replacement: str,
+    extra_marks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    text = document["text"]
+    u_start = utf16_length(text[:char_start])
+    u_end = utf16_length(text[:char_end])
+    rep_u_len = utf16_length(replacement)
+    delta = rep_u_len - (u_end - u_start)
+    new_text = text[:char_start] + replacement + text[char_end:]
+
+    new_marks: list[dict[str, Any]] = []
+    for mark in document.get("marks", []):
+        ms = mark["start"]
+        me = mark["end"]
+        is_atomic = mark.get("kind") in ATOMIC_MARK_KINDS
+        if me <= u_start:
+            new_marks.append(dict(mark))
+        elif ms >= u_end:
+            new_marks.append({**mark, "start": ms + delta, "end": me + delta})
+        elif ms >= u_start and me <= u_end:
+            if not is_atomic and rep_u_len > 0:
+                new_marks.append({**mark, "start": u_start, "end": u_start + rep_u_len})
+        elif ms <= u_start and me >= u_end:
+            if not is_atomic:
+                new_end = me + delta
+                if new_end > ms:
+                    new_marks.append({**mark, "start": ms, "end": new_end})
+        elif ms < u_start < me < u_end:
+            if not is_atomic and u_start > ms:
+                new_marks.append({**mark, "start": ms, "end": u_start})
+        elif u_start < ms < u_end < me:
+            if not is_atomic:
+                new_start = u_start + rep_u_len
+                new_end = me + delta
+                if new_end > new_start:
+                    new_marks.append({**mark, "start": new_start, "end": new_end})
+
+    if extra_marks:
+        new_marks.extend(extra_marks)
+    return {"text": new_text, "marks": new_marks}
+
+
+def _strip_template_tag(document: dict[str, Any]) -> dict[str, Any]:
+    doc = {"text": document["text"], "marks": [dict(m) for m in document.get("marks", [])]}
+    matches = list(TEMPLATE_TAG_RE.finditer(doc["text"]))
+    for match in reversed(matches):
+        text = doc["text"]
+        s, e = match.start(), match.end()
+        if s > 0 and text[s - 1] == " " and e < len(text) and text[e] == " ":
+            s -= 1
+        elif s > 0 and text[s - 1] == " ":
+            while s > 0 and text[s - 1] == " ":
+                s -= 1
+        elif e < len(text) and text[e] == " ":
+            while e < len(text) and text[e] == " ":
+                e += 1
+        doc = _apply_text_splice(doc, s, e, "")
+    # Clean any leftover leading/trailing spaces without breaking mark offsets.
+    text = doc["text"]
+    lead = len(text) - len(text.lstrip(" "))
+    if lead:
+        doc = _apply_text_splice(doc, 0, lead, "")
+    text = doc["text"]
+    trail = len(text) - len(text.rstrip(" "))
+    if trail:
+        doc = _apply_text_splice(doc, len(text) - trail, len(text), "")
+    return doc
+
+
+def _sanitize_mention(user_name: str) -> str:
+    cleaned = user_name.strip().lstrip("@")
+    if not cleaned:
+        return ""
+    parts: list[str] = []
+    prev_sep = False
+    for ch in cleaned:
+        if ch.isalnum() or ch in {"_", "-"}:
+            parts.append(ch)
+            prev_sep = False
+        elif ch.isspace() and not prev_sep and parts:
+            parts.append("_")
+            prev_sep = True
+    handle = "".join(parts).strip("_-")
+    return f"@{handle}" if handle else ""
+
+
+def _derive_initials(user_name: str) -> str:
+    words = [w for w in user_name.strip().split() if w]
+    if not words:
+        return ""
+    letters = []
+    for word in words:
+        first = next((ch for ch in word if ch.isalnum()), "")
+        if first:
+            letters.append(first.upper())
+    return "".join(letters)
+
+
+def _expand_template_variables(
+    document: dict[str, Any],
+    variables: dict[str, str],
+    iso_date: str,
+) -> dict[str, Any]:
+    doc = {"text": document["text"], "marks": [dict(m) for m in document.get("marks", [])]}
+    matches = list(TEMPLATE_VAR_RE.finditer(doc["text"]))
+    for match in reversed(matches):
+        key = match.group(1).lower()
+        if key not in variables:
+            continue
+        replacement = variables[key]
+        extra_marks: list[dict[str, Any]] | None = None
+        if key == "today" and replacement:
+            u_start = utf16_length(doc["text"][: match.start()])
+            u_end = u_start + utf16_length(replacement)
+            extra_marks = [{"kind": "date", "start": u_start, "end": u_end, "date": iso_date}]
+        doc = _apply_text_splice(doc, match.start(), match.end(), replacement, extra_marks)
+    return doc
+
+
+def instantiate_template(
+    db: sqlite3.Connection,
+    template_node_id: str,
+    parent_placement_id: str,
+    rank: str,
+    *,
+    local_date: str | None = None,
+    local_time: str | None = None,
+    settings: dict[str, Any] | None = None,
+    changed_nodes: set[str] | None = None,
+    uploads_dir: Path | None = None,
+) -> str:
+    validate_rank(rank)
+    get_placement(db, parent_placement_id)
+    utc_now = datetime.now(timezone.utc)
+    if local_date is not None and local_date != "":
+        if not isinstance(local_date, str) or parse_iso_date(local_date.strip()) is None:
+            raise HTTPException(400, "Invalid localDate; expected YYYY-MM-DD")
+        iso_date = local_date.strip()
+    else:
+        iso_date = utc_now.date().isoformat()
+    if local_time is not None and local_time != "":
+        if not isinstance(local_time, str):
+            raise HTTPException(400, "Invalid localTime")
+        time_str = local_time.strip()
+    else:
+        time_str = utc_now.strftime("%H:%M")
+
+    cfg = settings or {}
+    user_name = str(cfg.get("userName") or "").strip()
+    user_email = str(cfg.get("userEmail") or "").strip()
+    user_mention = _sanitize_mention(user_name)
+    raw_initials = str(cfg.get("userInitials") or "").strip()
+    user_initials = raw_initials or _derive_initials(user_name)
+
+    variables = {
+        "today": iso_date,
+        "now": time_str,
+        "user_name": user_name,
+        "user_email": user_email,
+        "user_mention": user_mention,
+        "user_initials": user_initials,
+    }
+
+    clone_root, node_map, _edge_map = clone_node_subtree(
+        db, template_node_id, uploads_dir=uploads_dir
+    )
+    timestamp = now()
+    _remap_node_references(db, node_map, timestamp)
+
+    for cloned_id in node_map.values():
+        row = db.execute(
+            "SELECT text_json, note_json FROM nodes WHERE id = ?", (cloned_id,)
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            text_doc = parse_rich_text(json.loads(row["text_json"]))
+            note_doc = parse_rich_text(json.loads(row["note_json"]))
+        except (DocumentError, TypeError, ValueError):
+            continue
+        updated_text = text_doc
+        if cloned_id == clone_root:
+            updated_text = _strip_template_tag(updated_text)
+        updated_text = _expand_template_variables(updated_text, variables, iso_date)
+        updated_note = _expand_template_variables(note_doc, variables, iso_date)
+        if updated_text != text_doc or updated_note != note_doc:
+            db.execute(
+                "UPDATE nodes SET text_json = ?, note_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    serialize_rich_text(updated_text),
+                    serialize_rich_text(updated_note),
+                    timestamp,
+                    cloned_id,
+                ),
+            )
+
+    new_placement_id = create_node_occurrence(
+        db,
+        clone_root,
+        parent_placement_id,
+        rank,
+        collapsed=False,
+    )
+    if changed_nodes is not None:
+        changed_nodes.update(node_map.values())
+    return new_placement_id
+
+
+def _node_title_key(row: sqlite3.Row) -> str:
+    try:
+        raw = json.loads(row["text_json"])
+        text = raw.get("text", "") if isinstance(raw, dict) else ""
+    except (TypeError, ValueError):
+        text = ""
+    return text.casefold()
+
+
+def _node_earliest_date(row: sqlite3.Row) -> str | None:
+    dates: list[str] = []
+    for col in ("text_json", "note_json"):
+        try:
+            raw = json.loads(row[col])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for mark in raw.get("marks") or []:
+            if isinstance(mark, dict) and mark.get("kind") == "date":
+                d = mark.get("date")
+                if isinstance(d, str) and d:
+                    dates.append(d)
+    return min(dates) if dates else None
+
+
+def sort_children(
+    db: sqlite3.Connection,
+    parent_placement_id: str,
+    sort_by: str,
+) -> None:
+    if not isinstance(sort_by, str) or sort_by not in SORT_MODES:
+        raise HTTPException(400, "Invalid sortBy")
+    parent = get_placement(db, parent_placement_id)
+    children = db.execute(
+        "SELECT p.id, p.node_id, p.child_edge_id, p.kind, p.rank, "
+        "n.text_json, n.note_json, n.completed_at, n.created_at, n.updated_at "
+        "FROM placements p JOIN nodes n ON n.id = p.node_id "
+        "WHERE p.parent_placement_id = ? "
+        "ORDER BY p.rank COLLATE BINARY, p.id",
+        (parent_placement_id,),
+    ).fetchall()
+    if len(children) < 2:
+        return
+
+    ordered = list(children)
+    if sort_by == "az":
+        ordered.sort(key=_node_title_key)
+    elif sort_by == "za":
+        ordered.sort(key=_node_title_key, reverse=True)
+    elif sort_by == "date":
+        def _date_key(row: sqlite3.Row) -> tuple[int, str]:
+            earliest = _node_earliest_date(row)
+            return (0, earliest) if earliest is not None else (1, "")
+        ordered.sort(key=_date_key)
+    elif sort_by == "incomplete":
+        ordered.sort(key=lambda row: 0 if row["completed_at"] is None else 1)
+    elif sort_by == "created":
+        ordered.sort(key=lambda row: row["created_at"] or "", reverse=True)
+    elif sort_by == "updated":
+        ordered.sort(key=lambda row: row["updated_at"] or "", reverse=True)
+
+    if [row["id"] for row in ordered] == [row["id"] for row in children]:
+        return
+
+    _assign_monotonic_ranks(db, parent_placement_id, parent["node_id"], ordered, now())
 
 
 def _chunks(values: list[str], size: int = 500) -> Iterable[list[str]]:

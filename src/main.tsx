@@ -32,6 +32,7 @@ import {
   type Placement,
   type PlacementId,
   type RichText,
+  type SortBy,
   type StarredItem,
   type TextColorId,
   type Workspace,
@@ -40,7 +41,7 @@ import { applyCommandResult, applyWorkspaceDelta, children, loadShowCompleted, p
 import { rankBetween } from './rank'
 import { parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken } from './search'
 import { CrumbChevron, ExpandTriangle, Icon } from './icons'
-import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
+import { cleanTemplateTitle, hasTemplateTag, NodeRow, type NodeRowChrome } from './editor/NodeRow'
 import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
 import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
@@ -49,13 +50,13 @@ import { formatIsoDate } from './dates'
 import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
-import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
+import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
 import { Board, type BoardRowView } from './Board'
-import { beginPointerDrag, resolveDrop, type DragSelection } from './drag'
+import { beginPointerDrag, resolveDrop, type DragSelection, type ResolvedMove } from './drag'
 import { computeNumberedIndices, deriveWorkspace } from './derived'
 import { SearchControls } from './SearchControls'
-import { Interchange } from './Interchange'
+import { Interchange, type ExportScope } from './Interchange'
 import { SettingsModal } from './SettingsModal'
 import { ModalFrame } from './Modal'
 import {
@@ -66,10 +67,15 @@ import {
   MovePickerModal,
   MultiSelectMenu,
   TagColorMenu,
+  TemplatePickerModal,
+  MirrorLocationsModal,
+  LinkPopover,
   buildBreadcrumbs,
   slashCommandsFor,
   type InlineMirrorCandidate,
+  type MirrorLocationItem,
   type SlashCommandId,
+  type TemplateOption,
 } from './ProductivityModals'
 import './board.css'
 import './editor/editor.css'
@@ -80,6 +86,18 @@ const EMPTY_BACKLINKS: readonly BacklinkEntry[] = []
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 const LAST_LINK_PARENT_KEY = 'onelist:lastLinkParent'
 const LAST_HIGHLIGHT_COLOR_KEY = 'onelist:lastHighlightColor'
+const MIRROR_CLIPBOARD_PREFIX = 'onelist-mirror://'
+const MIRROR_SESSION_KEY = 'onelist:copiedMirror'
+
+function currentLocalDateTime(): { localDate: string; localTime: string } {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  const hh = String(now.getHours()).padStart(2, '0')
+  const mm = String(now.getMinutes()).padStart(2, '0')
+  return { localDate: `${y}-${m}-${d}`, localTime: `${hh}:${mm}` }
+}
 const VALID_TEXT_COLORS: ReadonlySet<string> = new Set([
   'red', 'orange', 'yellow', 'green', 'teal', 'sky', 'blue', 'purple', 'pink', 'gray',
 ])
@@ -303,6 +321,7 @@ type QueueMeta = {
   preserveSelection?: boolean
   splitPlacementId?: PlacementId
   refreshMeta?: boolean
+  focusFirstCreated?: boolean
 }
 type OptimisticSplit = {
   newPlacementId: PlacementId
@@ -346,6 +365,8 @@ type RowHandlers = {
   onUploadFileRequest: (nodeId: NodeId) => void
   onDropFiles: (nodeId: NodeId, files: File[]) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
+  onPasteClipboard: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
+  onPasteStructured: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
   onPasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
   onPasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onResizeAttachment: (attachmentId: string, width: number) => void
@@ -374,7 +395,17 @@ type RowHandlers = {
   onNoteBlur: (placementId: PlacementId, node: Node) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
+  onEditBacklink: (nodeId: NodeId, newText: string) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
+  onDuplicate: (row: Row) => void
+  onCopyMirror: (row: Row) => void
+  onExpandCollapseAll: (row: Row) => void
+  onSortChildren: (row: Row, sortBy: SortBy) => void
+  onExportRow: (row: Row) => void
+  onToggleTemplate: (row: Row) => void
+  onInstantiateTemplate: (row: Row) => void
+  onOpenMirrorLocations: (row: Row) => void
+  onOpenLinkPopover: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
 }
 type SuggestionHandlers = {
   onPick: (placementId: PlacementId, item: string) => void
@@ -386,9 +417,18 @@ type AppActions = {
   toggleMirrorMenu: (placementId: PlacementId) => void
   copyInternalLink: (placementId: PlacementId) => void
   createMirror: (row: Row) => void
+  copyMirror: (row: Row) => void
   detachMirror: (row: Row) => void
   removeOccurrence: (row: Row) => void
   deleteAllMirrors: (row: Row) => void
+  duplicateRow: (row: Row) => void
+  expandCollapseAll: (row: Row) => void
+  sortChildrenRow: (parentPlacementId: PlacementId, sortBy: SortBy) => void
+  exportRow: (row: Row) => void
+  toggleTemplateTag: (row: Row) => void
+  instantiateTemplateFromRow: (row: Row) => void
+  openMirrorLocations: (row: Row) => void
+  openLinkPopover: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
   toggleCompleteRow: (row: Row) => void
   toggleLayoutRow: (row: Row) => void
   toggleCodeBlockRow: (row: Row) => void
@@ -396,9 +436,12 @@ type AppActions = {
   openDatePickerForRow: (row: Row) => void
   addNoteRow: (row: Row) => void
   openMovePicker: (row: Row) => void
+  openMovePickerForFocused: () => void
   bulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   uploadFileRequest: (nodeId: NodeId) => void
   uploadFiles: (nodeId: NodeId, files: File[]) => void
+  pasteClipboard: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
+  pasteStructured: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
   pasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
   pasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   resizeAttachment: (attachmentId: string, width: number) => void
@@ -427,14 +470,22 @@ type AppActions = {
   noteBlur: (placementId: PlacementId, node: Node) => void
   navigate: (nodeId: NodeId) => void
   openBacklinkSource: (nodeId: NodeId) => void
+  editBacklink: (nodeId: NodeId, newText: string) => void
   suggestionPick: (placementId: PlacementId, item: string) => void
   suggestionHover: (placementId: PlacementId, index: number) => void
   dragStart: RowHandlers['onDragStart']
   addChild: (parentId: PlacementId) => void
   movePlacement: (placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
+  dropResolvedMove: (placementId: PlacementId, move: ResolvedMove, selection: DragSelection) => void
+  hoverExpandCollapsed: (placementId: PlacementId) => void
   batchCompleteSelected: () => void
   batchIndentSelected: () => void
   batchOutdentSelected: () => void
+  batchReorderSelected: (direction: 'up' | 'down') => void
+  batchDuplicateSelected: () => void
+  batchExpandAllSelected: () => void
+  batchCollapseAllSelected: () => void
+  batchExportSelected: () => void
   batchConvertToCodeBlock: () => void
   batchConvertToQuoteBlock: () => void
   batchSetLayoutMode: (mode: LayoutMode) => void
@@ -814,6 +865,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const moreMenuBtnRef = useRef<HTMLButtonElement>(null)
   const moreMenuRef = useRef<HTMLDivElement>(null)
   const [interchangeOpen, setInterchangeOpen] = useState(false)
+  const [exportScope, setExportScope] = useState<ExportScope | null>(null)
+  const [templatePicker, setTemplatePicker] = useState<{
+    placementId: PlacementId
+    nodeId: NodeId
+    cleanedDoc: RichText
+    cleanedLength: number
+    editCmd: Command | null
+    beforeCursor?: Cursor
+  } | null>(null)
+  const [mirrorLocationsFor, setMirrorLocationsFor] = useState<Row | null>(null)
+  const [linkPopover, setLinkPopover] = useState<{
+    placementId: PlacementId
+    nodeId: NodeId
+    mark: Extract<Mark, { kind: 'link' }>
+    rect: { left: number; bottom: number }
+  } | null>(null)
+  const copiedMirrorRef = useRef<{ nodeId: NodeId; placementId: PlacementId; marker: string; copiedAt: number } | null>(null)
+  const lastToggleRef = useRef<{ placementId: PlacementId; prevCollapsed: boolean; at: number } | null>(null)
+  const [toastVariant, setToastVariant] = useState<'default' | 'success'>('default')
   const [lastLinkParentId, setLastLinkParentId] = useState<PlacementId | null>(() => loadLastLinkParent())
   const lastLinkParentRef = useRef<PlacementId | null>(lastLinkParentId)
   lastLinkParentRef.current = lastLinkParentId
@@ -910,6 +980,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onUploadFileRequest: nodeId => actionsRef.current!.uploadFileRequest(nodeId),
     onDropFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
     onPasteFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
+    onPasteClipboard: (placementId, node, clipboard, selection) => actionsRef.current!.pasteClipboard(placementId, node, clipboard, selection),
+    onPasteStructured: (placementId, node, items) => actionsRef.current!.pasteStructured(placementId, node, items),
     onPasteLines: (placementId, node, lines) => actionsRef.current!.pasteLines(placementId, node, lines),
     onPasteText: (placementId, node, value, selection) => actionsRef.current!.pasteText(placementId, node, value, selection),
     onResizeAttachment: (attachmentId, width) => actionsRef.current!.resizeAttachment(attachmentId, width),
@@ -938,7 +1010,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onNoteBlur: (placementId, node) => actionsRef.current!.noteBlur(placementId, node),
     onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
     onOpenBacklinkSource: nodeId => actionsRef.current!.openBacklinkSource(nodeId),
+    onEditBacklink: (nodeId, newText) => actionsRef.current!.editBacklink(nodeId, newText),
     onDragStart: (event, placementId, kind) => actionsRef.current!.dragStart(event, placementId, kind),
+    onDuplicate: row => actionsRef.current!.duplicateRow(row),
+    onCopyMirror: row => actionsRef.current!.copyMirror(row),
+    onExpandCollapseAll: row => actionsRef.current!.expandCollapseAll(row),
+    onSortChildren: (row, sortBy) => actionsRef.current!.sortChildrenRow(row.placement.id, sortBy),
+    onExportRow: row => actionsRef.current!.exportRow(row),
+    onToggleTemplate: row => actionsRef.current!.toggleTemplateTag(row),
+    onInstantiateTemplate: row => actionsRef.current!.instantiateTemplateFromRow(row),
+    onOpenMirrorLocations: row => actionsRef.current!.openMirrorLocations(row),
+    onOpenLinkPopover: (placementId, nodeId, mark, rect) => actionsRef.current!.openLinkPopover(placementId, nodeId, mark, rect),
   }), [])
   const suggestionHandlers = useMemo<SuggestionHandlers>(() => ({
     onPick: (placementId, item) => actionsRef.current!.suggestionPick(placementId, item),
@@ -1226,6 +1308,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         try {
           const result = await job.request()
           if (job.epoch !== epochRef.current) continue
+          const prevPlacementIds = job.meta.focusFirstCreated
+            ? new Set(current.current.placements.map(p => p.id))
+            : null
           const nextWorkspace = applyCommandResult(current.current, result)
           current.current = nextWorkspace
           setWorkspace(nextWorkspace)
@@ -1237,7 +1322,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             loadAttachments().then(setAttachments).catch(() => {})
             loadStarred().then(setStarred).catch(() => {})
           }
-          if (job.meta.restore !== false && result.cursor.placementId) {
+          let handledCreatedFocus = false
+          if (job.meta.focusFirstCreated && prevPlacementIds) {
+            const upserted = result.delta?.placements.upsert ?? nextWorkspace.placements
+            const created = upserted.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
+              ?? nextWorkspace.placements.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
+            if (created) {
+              const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
+              const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
+              if (upToOk && focusOk) {
+                setPendingFocus({ placementId: created.id, start: 0, end: 0, target: 'content' })
+                handledCreatedFocus = true
+              }
+            }
+          }
+          if (!handledCreatedFocus && job.meta.restore !== false && result.cursor.placementId) {
             const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
             const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
             if (upToOk && focusOk) {
@@ -1347,14 +1446,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       preserveSelection?: boolean
       splitPlacementId?: PlacementId
       refreshMeta?: boolean
+      focusFirstCreated?: boolean
     } = {},
   ) {
     typing.current.boundary()
     const upTo = localVersion.current
     const focusVersion = ++focusVersionRef.current
-    enqueue(
-      () => saveCommand(command, caret ?? { placementId: null, start: 0, end: 0 }),
-      {
+    const resolvedCursor = caret ?? { placementId: null, start: 0, end: 0 }
+    enqueueJob({
+      request: () => saveCommand(command, resolvedCursor),
+      command,
+      cursor: resolvedCursor,
+      meta: {
         upTo,
         focusVersion,
         restore: options.restore !== false,
@@ -1363,8 +1466,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         preserveSelection: options.preserveSelection,
         splitPlacementId: options.splitPlacementId,
         refreshMeta: options.refreshMeta,
+        focusFirstCreated: options.focusFirstCreated,
       },
-    )
+    })
   }
 
   function commitTyping(nodeId: NodeId, field: 'text' | 'note', group: string, command: Command, caret: Cursor, version: number) {
@@ -1496,14 +1600,46 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [])
 
   useEffect(() => {
+    const flushQueuedCommands = () => {
+      if (!jobsRef.current.length) return
+      const pendingJobs = jobsRef.current.splice(0, jobsRef.current.length)
+      const commands: Command[] = []
+      let lastCursor: Cursor = { placementId: null, start: 0, end: 0 }
+      for (const job of pendingJobs) {
+        if (!job.command) continue
+        if (job.cursor) lastCursor = job.cursor
+        if (job.command.op === 'batch') commands.push(...job.command.commands)
+        else commands.push(job.command)
+      }
+      if (!commands.length) return
+      const payload: Command = commands.length === 1
+        ? commands[0]
+        : { op: 'batch', commands }
+      try {
+        void fetch('/api/commands', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-LoomTree-Response': 'delta',
+          },
+          body: JSON.stringify({ ...payload, cursor: lastCursor }),
+          keepalive: true,
+        })
+      } catch { /* ignore unload errors */ }
+    }
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       if (jobsRef.current.length > 0) {
+        flushQueuedCommands()
         event.preventDefault()
         event.returnValue = ''
       }
     }
     window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+    window.addEventListener('pagehide', flushQueuedCommands)
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload)
+      window.removeEventListener('pagehide', flushQueuedCommands)
+    }
   }, [])
 
   useEffect(() => {
@@ -1791,6 +1927,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const hasBlockingDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]'))
 
       if (!hasBlockingDialog && (!editable || onNodeContent || onNodeNote)) {
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.ctrlKey && event.metaKey && !event.altKey) || (event.altKey && event.ctrlKey && !event.metaKey))
+          && (key === 'm' || event.code === 'KeyM')
+        ) {
+          event.preventDefault()
+          if (selectedIdsRef.current.size > 0) setBatchMoveOpen(true)
+          else actionsRef.current?.openMovePickerForFocused()
+          return
+        }
         if (mod && !event.altKey && !event.shiftKey && key === 'o') {
           event.preventDefault()
           actionsRef.current?.toggleShowCompleted()
@@ -1819,12 +1966,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
 
       if (selectedIdsRef.current.size > 0 && (!editable || onNodeContent)) {
+        if (event.defaultPrevented) return
         const shortcutMode = layoutModeFromShortcut(event)
         if (shortcutMode) {
           event.preventDefault()
           if (shortcutMode === 'code') actionsRef.current?.batchConvertToCodeBlock()
           else if (shortcutMode === 'quote') actionsRef.current?.batchConvertToQuoteBlock()
           else actionsRef.current?.batchSetLayoutMode(shortcutMode)
+          return
+        }
+        if (
+          ((mod && event.shiftKey && !event.altKey) || (!IS_MAC && event.altKey && event.shiftKey && !mod))
+          && (key === 'd' || event.code === 'KeyD')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.batchDuplicateSelected()
+          return
+        }
+        if (
+          event.shiftKey
+          && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+          && ((event.altKey && !event.metaKey && !event.ctrlKey) || (event.metaKey && !event.altKey && !event.ctrlKey))
+        ) {
+          event.preventDefault()
+          actionsRef.current?.batchReorderSelected(event.key === 'ArrowUp' ? 'up' : 'down')
           return
         }
         if (mod && event.key === 'Enter') {
@@ -1966,7 +2131,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
   }
 
-  function showToast(message: string) {
+  function showToast(message: string, variant: 'default' | 'success' = 'default') {
+    setToastVariant(variant)
     setToastMessage(message)
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
     toastTimerRef.current = window.setTimeout(() => {
@@ -1975,38 +2141,67 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }, 2000)
   }
 
-  function copyInternalLink(placementId: PlacementId) {
-    const url = `${window.location.origin}/#/${placementId}`
+  function writeClipboardText(text: string): Promise<boolean> {
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(url).then(
-        () => showToast('Internal link copied'),
+      return navigator.clipboard.writeText(text).then(
+        () => true,
         () => {
           try {
             const area = document.createElement('textarea')
-            area.value = url
+            area.value = text
             area.style.position = 'fixed'
             area.style.opacity = '0'
             document.body.appendChild(area)
             area.select()
-            document.execCommand('copy')
+            const ok = document.execCommand('copy')
             area.remove()
-            showToast('Internal link copied')
-          } catch { /* ignore */ }
+            return ok
+          } catch {
+            return false
+          }
         },
       )
-    } else {
-      try {
-        const area = document.createElement('textarea')
-        area.value = url
-        area.style.position = 'fixed'
-        area.style.opacity = '0'
-        document.body.appendChild(area)
-        area.select()
-        document.execCommand('copy')
-        area.remove()
-        showToast('Internal link copied')
-      } catch { /* ignore */ }
     }
+    try {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      const ok = document.execCommand('copy')
+      area.remove()
+      return Promise.resolve(ok)
+    } catch {
+      return Promise.resolve(false)
+    }
+  }
+
+  function copyInternalLink(placementId: PlacementId) {
+    const url = `${window.location.origin}/#/${placementId}`
+    void writeClipboardText(url).then(ok => {
+      if (ok) showToast('Internal link copied')
+    })
+  }
+
+  function copyMirrorToClipboard(row: Row) {
+    setMirrorMenuFor(null)
+    const marker = `${MIRROR_CLIPBOARD_PREFIX}${row.node.id}`
+    copiedMirrorRef.current = {
+      nodeId: row.node.id,
+      placementId: row.placement.id,
+      marker,
+      copiedAt: Date.now(),
+    }
+    try {
+      window.sessionStorage.setItem(MIRROR_SESSION_KEY, JSON.stringify({
+        nodeId: row.node.id,
+        placementId: row.placement.id,
+        marker,
+      }))
+    } catch { /* ignore storage errors */ }
+    void writeClipboardText(marker)
+    showToast('Mirror copied', 'success')
   }
 
   function reconcileWithCurrent(doc: RichText): RichText {
@@ -2084,6 +2279,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setMirrorMenuFor(null)
     setMirrorPicker(null)
     setMovePicker(null)
+    setTemplatePicker(null)
+    setMirrorLocationsFor(null)
+    setLinkPopover(null)
+    setExportScope(null)
     setConfirmDelete(null)
     setSelectedIds(new Set())
     selectionAnchorRef.current = null
@@ -2093,12 +2292,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setOpenNotes(new Set())
     updateQuery('')
     setEditingPlacementId(null)
-    setRootId(imported.rootPlacementId)
-    const resetHistory = { stack: [imported.rootPlacementId], index: 0 }
-    historyStateRef.current = resetHistory
-    setHistoryState(resetHistory)
+    const keepRoot = imported.placements.some(p => p.id === root)
+    const nextRoot = keepRoot ? root : imported.rootPlacementId
+    setRootId(nextRoot)
+    if (!keepRoot) {
+      const resetHistory = { stack: [imported.rootPlacementId], index: 0 }
+      historyStateRef.current = resetHistory
+      setHistoryState(resetHistory)
+      history.replaceState({ wfHistoryIndex: 0 }, '', '#/' + imported.rootPlacementId)
+    }
     setError('')
-    history.replaceState({ wfHistoryIndex: 0 }, '', '#/' + imported.rootPlacementId)
     loadAttachments().then(setAttachments).catch(() => {})
     loadAllBacklinks().then(setAllBacklinks).catch(() => {})
     loadStarred().then(setStarred).catch(() => {})
@@ -2542,6 +2745,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       slashBeforeCursor = { placementId: trigger.placementId, start, end, target: 'content' }
       const version = ++localVersion.current
       setPendingField(sourceNode.id, 'text', cleanedDoc, version)
+      // Drop superseded unstarted typing jobs for this node so slash commands persist immediately
+      jobsRef.current = jobsRef.current.filter(
+        queued => !queued.coalesceKey?.startsWith(`typing:${sourceNode.id}:text:`),
+      )
     }
 
     const editCmd: Command | null = sourceNode && cleanedDoc
@@ -2554,6 +2761,40 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }
       : null
 
+    if (commandId === 'duplicate' && sourceRow) {
+      const commands: Command[] = [
+        ...(editCmd ? [editCmd] : []),
+        { op: 'duplicatePlacement', placementId: trigger.placementId },
+      ]
+      commit(
+        commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+        { focusFirstCreated: true, refreshMeta: true },
+      )
+      return
+    }
+    if (commandId === 'template' && sourceNode && cleanedDoc) {
+      setTemplatePicker({
+        placementId: trigger.placementId,
+        nodeId: trigger.nodeId,
+        cleanedDoc,
+        cleanedLength,
+        editCmd,
+        beforeCursor: slashBeforeCursor,
+      })
+      return
+    }
+    if (commandId === 'sort' && sourceRow) {
+      const commands: Command[] = [
+        ...(editCmd ? [editCmd] : []),
+        { op: 'sortChildren', parentPlacementId: trigger.placementId, sortBy: 'az' },
+      ]
+      commit(
+        commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+      )
+      return
+    }
     if (commandId === 'complete' && sourceNode) {
       const commands: Command[] = [...(editCmd ? [editCmd] : []), { op: 'toggleCompleted', nodeId: sourceNode.id }]
       commit(
@@ -2811,6 +3052,261 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       },
       { placementId, start: nextStart, end: nextEnd, target: 'content' },
       isFocusedHere ? { focusSelection: { start: nextStart, end: nextEnd } } : { restore: false },
+    )
+  }
+
+  function resolveCopiedMirrorNodeId(clipboard: DataTransfer): NodeId | null {
+    const custom = clipboard.getData('application/x-onelist-mirror').trim()
+    if (custom && effectiveNodesRef.current.has(custom as NodeId)) return custom as NodeId
+    const plain = clipboard.getData('text/plain').trim()
+    if (plain.startsWith(MIRROR_CLIPBOARD_PREFIX)) {
+      const id = plain.slice(MIRROR_CLIPBOARD_PREFIX.length).trim() as NodeId
+      if (id && effectiveNodesRef.current.has(id)) return id
+    }
+    const mem = copiedMirrorRef.current
+    if (mem && plain === mem.marker && effectiveNodesRef.current.has(mem.nodeId)) {
+      return mem.nodeId
+    }
+    try {
+      const raw = window.sessionStorage.getItem(MIRROR_SESSION_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as { nodeId?: string; marker?: string }
+        if (parsed.nodeId && parsed.marker && plain === parsed.marker && effectiveNodesRef.current.has(parsed.nodeId as NodeId)) {
+          return parsed.nodeId as NodeId
+        }
+      }
+    } catch { /* ignore */ }
+    return null
+  }
+
+  function handlePasteClipboard(
+    placementId: PlacementId,
+    node: Node,
+    clipboard: DataTransfer,
+    selection: { start: number; end: number },
+  ): boolean {
+    const mirrorNodeId = resolveCopiedMirrorNodeId(clipboard)
+    if (!mirrorNodeId) return false
+    const latest = effectiveWorkspace
+    const placement = latest.placements.find(p => p.id === placementId)
+    if (!placement) return false
+    const parentId = placement.parentPlacementId ?? latest.rootPlacementId
+    const parentPlacement = latest.placements.find(p => p.id === parentId)
+    const forbidden = nodeDescendants(mirrorNodeId)
+    if (parentPlacement?.nodeId && forbidden.has(parentPlacement.nodeId)) {
+      setError('Cannot paste a mirror inside itself or one of its descendants.')
+      return true
+    }
+    const siblings = children(latest, parentId)
+    const index = siblings.findIndex(s => s.id === placementId)
+    const rank = rankBetween(placement.rank, siblings[index + 1]?.rank)
+    const effective = effectiveNodeById(node.id) ?? node
+    const hasOwnChildren = children(latest, placementId).length > 0
+
+    typing.current.boundary()
+    setPicker(null)
+    setMirrorTrigger(null)
+    setSlashTrigger(null)
+    setEditorSuggestions(null)
+
+    if (!effective.text.text.trim() && !hasOwnChildren) {
+      commit(
+        {
+          op: 'batch',
+          commands: [
+            { op: 'createMirror', nodeId: mirrorNodeId, parentPlacementId: parentId, rank },
+            {
+              op: 'deletePlacement',
+              placementId,
+              mode: 'location',
+              beforeCursor: { placementId, start: 0, end: 0, target: 'content' },
+            },
+          ],
+          beforeCursor: { placementId, start: 0, end: 0, target: 'content' },
+        },
+        { placementId: parentId, start: 0, end: 0, target: 'content' },
+        { focusFirstCreated: true },
+      )
+      return true
+    }
+
+    commit(
+      { op: 'createMirror', nodeId: mirrorNodeId, parentPlacementId: parentId, rank },
+      { placementId, start: selection.start, end: selection.end, target: 'content' },
+      { focusFirstCreated: true },
+    )
+    return true
+  }
+
+  function handlePasteStructured(placementId: PlacementId, node: Node, items: ParsedPasteItem[]) {
+    if (!items.length) return
+    const latest = effectiveWorkspace
+    const placement = latest.placements.find(p => p.id === placementId)
+    if (!placement) return
+    const effective = effectiveNodeById(node.id) ?? node
+    if (effective.layoutMode === 'code') return
+    const replaceCurrent = effective.text.text.trim() === ''
+
+    typing.current.boundary()
+    setPicker(null)
+    setMirrorTrigger(null)
+    setSlashTrigger(null)
+    setDateSuggest(null)
+    setEditorSuggestions(null)
+
+    if (items.length === 1) {
+      const only = items[0]
+      if (!replaceCurrent && only.layoutMode === 'list' && !only.completed) {
+        const sel = selectionOffset()
+        const from = Math.max(0, Math.min(sel.start, effective.text.text.length))
+        const to = Math.max(from, Math.min(sel.end, effective.text.text.length))
+        const [beforeDoc, rest] = splitRichText(effective.text, from)
+        const [, afterDoc] = splitRichText(rest, to - from)
+        const merged = reconcileWithCurrent(mergeRichText(mergeRichText(beforeDoc, only.text), afterDoc))
+        const nextCaret = from + only.text.text.length
+        const el = contentFor(placementId)
+        if (el) {
+          syncPlainContentDom(el, merged.text, false)
+          restoreCaret(placementId, nextCaret, nextCaret)
+        }
+        const version = ++localVersion.current
+        setPendingField(node.id, 'text', merged, version)
+        setPendingFocus({ placementId, start: nextCaret, end: nextCaret, target: 'content' })
+        commit(
+          {
+            op: 'editText',
+            nodeId: node.id,
+            text: merged,
+            placementId,
+            beforeCursor: { placementId, start: from, end: to, target: 'content' },
+          },
+          { placementId, start: nextCaret, end: nextCaret, target: 'content' },
+          { focusSelection: { start: nextCaret, end: nextCaret } },
+        )
+        return
+      }
+      if (replaceCurrent) {
+        const firstDoc = reconcileWithCurrent(only.text)
+        const version = ++localVersion.current
+        const el = contentFor(placementId)
+        if (el) {
+          syncPlainContentDom(el, firstDoc.text, only.layoutMode === 'code' || only.layoutMode === 'quote')
+          restoreCaret(placementId, firstDoc.text.length, firstDoc.text.length)
+        }
+        setPendingField(node.id, 'text', firstDoc, version)
+        if (only.layoutMode !== effective.layoutMode) setPendingLayoutMode(node.id, only.layoutMode, version)
+        const commands: Command[] = [
+          {
+            op: 'editText',
+            nodeId: node.id,
+            text: firstDoc,
+            placementId,
+            beforeCursor: { placementId, start: 0, end: 0, target: 'content' },
+          },
+        ]
+        if (only.layoutMode !== effective.layoutMode) {
+          commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: only.layoutMode })
+        }
+        if (Boolean(only.completed) !== Boolean(effective.completedAt)) {
+          commands.push({ op: 'toggleCompleted', nodeId: node.id })
+        }
+        setPendingFocus({ placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' })
+        commit(
+          commands.length > 1
+            ? { op: 'batch', commands, beforeCursor: { placementId, start: 0, end: 0, target: 'content' } }
+            : commands[0],
+          { placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' },
+          { focusSelection: { start: firstDoc.text.length, end: firstDoc.text.length } },
+        )
+        return
+      }
+    }
+
+    const parentId = placement.parentPlacementId ?? latest.rootPlacementId
+    const siblings = children(latest, parentId)
+    const index = siblings.findIndex(s => s.id === placementId)
+    const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
+    const minIndent = Math.min(...items.map(item => item.indent))
+    const commands: Command[] = []
+    let topPrevRank = placement.rank
+    let lastCreatedPlacementId: PlacementId = placementId
+    let lastCreatedTextLen = 0
+    const stack: Array<{ indent: number; placementId: PlacementId; lastChildRank?: string }> = []
+    let startIndex = 0
+    let expandedCurrent = false
+
+    if (replaceCurrent) {
+      const first = items[0]
+      const firstDoc = reconcileWithCurrent(first.text)
+      const version = ++localVersion.current
+      setPendingField(node.id, 'text', firstDoc, version)
+      if (first.layoutMode !== effective.layoutMode) setPendingLayoutMode(node.id, first.layoutMode, version)
+      commands.push({ op: 'editText', nodeId: node.id, text: firstDoc, placementId })
+      if (first.layoutMode !== effective.layoutMode) {
+        commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: first.layoutMode })
+      }
+      if (Boolean(first.completed) !== Boolean(effective.completedAt)) {
+        commands.push({ op: 'toggleCompleted', nodeId: node.id })
+      }
+      const existingLastChildRank = children(latest, placementId).at(-1)?.rank
+      stack.push({ indent: first.indent - minIndent, placementId, lastChildRank: existingLastChildRank })
+      lastCreatedPlacementId = placementId
+      lastCreatedTextLen = firstDoc.text.length
+      startIndex = 1
+    } else {
+      stack.push({ indent: -1, placementId, lastChildRank: children(latest, placementId).at(-1)?.rank })
+    }
+
+    for (let i = startIndex; i < items.length; i++) {
+      const item = items[i]
+      const relIndent = item.indent - minIndent
+      while (stack.length > 0 && stack[stack.length - 1].indent >= relIndent) {
+        stack.pop()
+      }
+      let targetParentId: PlacementId
+      let rank: string
+      if (stack.length === 0 || (stack.length === 1 && stack[0].indent < 0 && relIndent === 0)) {
+        targetParentId = parentId
+        rank = rankBetween(topPrevRank, nextSiblingRank)
+        topPrevRank = rank
+      } else {
+        const parentEntry = stack[stack.length - 1]
+        targetParentId = parentEntry.placementId
+        if (targetParentId === placementId && placement.collapsed && !expandedCurrent) {
+          expandedCurrent = true
+          commands.push({ op: 'setCollapsed', placementId, value: false })
+        }
+        rank = rankBetween(parentEntry.lastChildRank, undefined)
+        parentEntry.lastChildRank = rank
+      }
+      const newNodeId = shortId() as NodeId
+      const newPlacementId = shortId() as PlacementId
+      const itemDoc = reconcileWithCurrent(item.text)
+      commands.push({
+        op: 'createPlacement',
+        parentPlacementId: targetParentId,
+        rank,
+        text: itemDoc,
+        newNodeId,
+        newPlacementId,
+      })
+      if (item.layoutMode && item.layoutMode !== 'list') {
+        commands.push({ op: 'setLayoutMode', nodeId: newNodeId, layoutMode: item.layoutMode })
+      }
+      if (item.completed) {
+        commands.push({ op: 'toggleCompleted', nodeId: newNodeId })
+      }
+      stack.push({ indent: relIndent, placementId: newPlacementId })
+      lastCreatedPlacementId = newPlacementId
+      lastCreatedTextLen = itemDoc.text.length
+    }
+
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: lastCreatedPlacementId, start: lastCreatedTextLen, end: lastCreatedTextLen, target: 'content' },
     )
   }
 
@@ -3079,6 +3575,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )
   }
 
+  function dropResolvedMove(placementId: PlacementId, move: ResolvedMove, selection: DragSelection) {
+    if (move.mirror) {
+      const sourcePlacement = current.current.placements.find(p => p.id === placementId)
+      if (!sourcePlacement?.nodeId) return
+      const targetParent = current.current.placements.find(candidate => candidate.id === move.parentPlacementId)
+      const cursor: Cursor = { placementId, start: selection.start, end: selection.end, target: 'content' }
+      if (targetParent?.collapsed) {
+        commit(
+          {
+            op: 'batch',
+            commands: [
+              { op: 'setCollapsed', placementId: move.parentPlacementId, value: false },
+              { op: 'createMirror', nodeId: sourcePlacement.nodeId, parentPlacementId: move.parentPlacementId, rank: move.rank },
+            ],
+            beforeCursor: cursor,
+          },
+          cursor,
+        )
+        return
+      }
+      commit(
+        { op: 'createMirror', nodeId: sourcePlacement.nodeId, parentPlacementId: move.parentPlacementId, rank: move.rank },
+        cursor,
+      )
+      return
+    }
+    movePlacement(placementId, move.parentPlacementId, move.rank, selection)
+  }
+
+  function hoverExpandCollapsed(targetId: PlacementId) {
+    setSidebarExpanded(previous => (previous.has(targetId) ? previous : new Set(previous).add(targetId)))
+    sidebarCollapsedRef.current.delete(targetId)
+    const targetPlacement = current.current.placements.find(p => p.id === targetId)
+    if (targetPlacement?.collapsed) {
+      commit(
+        { op: 'setCollapsed', placementId: targetId, value: false },
+        { placementId: null, start: 0, end: 0 },
+        { restore: false },
+      )
+    }
+  }
+
   function startBulletDrag(event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) {
     const source = event.currentTarget.closest<HTMLElement>('[data-testid="node-row"]')
     if (!source) return
@@ -3091,9 +3629,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onDragActivated: () => {
         suppressBulletClickRef.current = placementId
       },
-      getMove: target => resolveDrop(effectiveWorkspace, placementId, target),
+      onHoverCollapsed: targetId => actionsRef.current?.hoverExpandCollapsed(targetId),
+      getMove: target => resolveDrop(current.current, placementId, target),
       onDrop: (move, selection) => {
-        actionsRef.current?.movePlacement(placementId, move.parentPlacementId, move.rank, selection)
+        actionsRef.current?.dropResolvedMove(placementId, move, selection)
       },
       onEnd: () => {
         setTimeout(() => {
@@ -3103,11 +3642,422 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     })
   }
 
-  function moveRowToDestination(row: Row, destinationId: PlacementId) {
-    const last = children(current.current, destinationId).filter(c => c.id !== row.placement.id).at(-1)
-    const rank = rankBetween(last?.rank, undefined)
+  function moveRowToDestination(row: Row, destinationId: PlacementId, position: 'top' | 'bottom' = 'bottom') {
+    const existing = children(current.current, destinationId).filter(c => c.id !== row.placement.id)
+    const rank = position === 'top'
+      ? rankBetween(undefined, existing[0]?.rank)
+      : rankBetween(existing.at(-1)?.rank, undefined)
     setMovePicker(null)
     movePlacement(row.placement.id, destinationId, rank, { start: 0, end: 0 })
+  }
+
+  function duplicateRow(row: Row) {
+    setMirrorMenuFor(null)
+    commit(
+      { op: 'duplicatePlacement', placementId: row.placement.id },
+      { placementId: row.placement.id, start: 0, end: 0, target: 'content' },
+      { refreshMeta: true },
+    )
+  }
+
+  function batchDuplicateSelected() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    const latest = effectiveWorkspace
+    const byParent = new Map<PlacementId, Row[]>()
+    for (const row of rows) {
+      const parentId = row.placement.parentPlacementId ?? latest.rootPlacementId
+      const list = byParent.get(parentId) ?? []
+      list.push(row)
+      byParent.set(parentId, list)
+    }
+    const commands: Command[] = []
+    for (const [parentId, group] of byParent.entries()) {
+      const siblings = children(latest, parentId)
+      const selectedSet = new Set(group.map(r => r.placement.id))
+      const ordered = siblings.filter(s => selectedSet.has(s.id))
+      if (!ordered.length) continue
+      const last = ordered[ordered.length - 1]
+      const lastIdx = siblings.findIndex(s => s.id === last.id)
+      const nextSiblingRank = lastIdx >= 0 ? siblings[lastIdx + 1]?.rank : undefined
+      let prevRank: string | undefined = last.rank
+      for (const item of ordered) {
+        const rank = rankBetween(prevRank, nextSiblingRank)
+        prevRank = rank
+        commands.push({ op: 'duplicatePlacement', placementId: item.id, parentPlacementId: parentId, rank })
+      }
+    }
+    if (!commands.length) return
+    clearSelection()
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' },
+      { focusFirstCreated: true, refreshMeta: true },
+    )
+  }
+
+  function collectCollapsiblePlacements(startIds: PlacementId[], includeSelf: boolean): Placement[] {
+    const byId = derived.index.placements
+    const childrenByParent = derived.index.childrenByParent
+    const result: Placement[] = []
+    const visited = new Set<PlacementId>()
+    const walk = (id: PlacementId, include: boolean) => {
+      if (visited.has(id)) return
+      visited.add(id)
+      const kids = childrenByParent.get(id) ?? []
+      if (include && kids.length > 0) {
+        const p = byId.get(id)
+        if (p) result.push(p)
+      }
+      for (const child of kids) {
+        walk(child.id, true)
+      }
+    }
+    for (const id of startIds) walk(id, includeSelf)
+    return result
+  }
+
+  function expandCollapseAll(row: Row) {
+    setMirrorMenuFor(null)
+    const targets = collectCollapsiblePlacements([row.placement.id], true)
+    if (!targets.length) return
+    const recentToggle = lastToggleRef.current
+    const rowEffectiveCollapsed = recentToggle
+      && recentToggle.placementId === row.placement.id
+      && (Date.now() - recentToggle.at) < 500
+      ? recentToggle.prevCollapsed
+      : row.placement.collapsed
+    lastToggleRef.current = null
+    const shouldExpand = targets.some(p => (p.id === row.placement.id ? rowEffectiveCollapsed : p.collapsed))
+    const commands: Command[] = targets.map(p => ({
+      op: 'setCollapsed',
+      placementId: p.id,
+      value: !shouldExpand,
+    }))
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: row.placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: row.placement.id, start: 0, end: 0, target: 'content' },
+      { restore: false },
+    )
+  }
+
+  function setCollapsedUnderRoot(collapse: boolean) {
+    setMoreMenuOpen(false)
+    const targets = collectCollapsiblePlacements([root], false)
+    const commands: Command[] = targets
+      .filter(p => p.collapsed !== collapse)
+      .map(p => ({ op: 'setCollapsed', placementId: p.id, value: collapse }))
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: targets[0].id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function batchExpandAllSelected() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    const targets = collectCollapsiblePlacements(rows.map(r => r.placement.id), true)
+    const commands: Command[] = targets
+      .filter(p => p.collapsed)
+      .map(p => ({ op: 'setCollapsed', placementId: p.id, value: false }))
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function batchCollapseAllSelected() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    const targets = collectCollapsiblePlacements(rows.map(r => r.placement.id), true)
+    const commands: Command[] = targets
+      .filter(p => !p.collapsed)
+      .map(p => ({ op: 'setCollapsed', placementId: p.id, value: true }))
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function sortChildrenRow(parentPlacementId: PlacementId, sortBy: SortBy) {
+    setMirrorMenuFor(null)
+    setMoreMenuOpen(false)
+    commit(
+      { op: 'sortChildren', parentPlacementId, sortBy },
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function toggleTemplateTag(row: Row) {
+    setMirrorMenuFor(null)
+    const currentNode = effectiveNodeById(row.node.id) ?? row.node
+    const oldText = currentNode.text.text
+    const nextText = hasTemplateTag(oldText)
+      ? oldText.replace(/(^|[\s(])#template(?=$|[\s.,!?;:)\]])/gi, '$1').replace(/\s{2,}/g, ' ').trim()
+      : (oldText.trimEnd() ? `${oldText.trimEnd()} #template` : '#template')
+    const doc = reconcileWithCurrent(applyTextEdit(currentNode.text, nextText))
+    const version = ++localVersion.current
+    setPendingField(currentNode.id, 'text', doc, version)
+    commit(
+      {
+        op: 'editText',
+        nodeId: currentNode.id,
+        text: doc,
+        placementId: row.placement.id,
+        beforeCursor: { placementId: row.placement.id, start: oldText.length, end: oldText.length, target: 'content' },
+      },
+      { placementId: row.placement.id, start: doc.text.length, end: doc.text.length, target: 'content' },
+      { restore: false },
+    )
+  }
+
+  function instantiateTemplateRow(templateNodeId: NodeId, parentPlacementId: PlacementId, rank: string) {
+    const { localDate, localTime } = currentLocalDateTime()
+    commit(
+      { op: 'instantiateTemplate', templateNodeId, parentPlacementId, rank, localDate, localTime },
+      { placementId: parentPlacementId, start: 0, end: 0, target: 'content' },
+      { refreshMeta: true },
+    )
+  }
+
+  function instantiateTemplateFromRow(row: Row) {
+    setMirrorMenuFor(null)
+    const latest = effectiveWorkspace
+    const parentId = row.placement.parentPlacementId ?? latest.rootPlacementId
+    const siblings = children(latest, parentId)
+    const idx = siblings.findIndex(s => s.id === row.placement.id)
+    const rank = rankBetween(row.placement.rank, siblings[idx + 1]?.rank)
+    instantiateTemplateRow(row.node.id, parentId, rank)
+  }
+
+  function chooseTemplateFromPicker(templateNodeId: NodeId) {
+    const active = templatePicker
+    setTemplatePicker(null)
+    if (!active) return
+    const latest = effectiveWorkspace
+    const targetPlacement = latest.placements.find(p => p.id === active.placementId)
+    const { localDate, localTime } = currentLocalDateTime()
+    if (!targetPlacement) {
+      const last = children(latest, root).at(-1)
+      instantiateTemplateRow(templateNodeId, root, rankBetween(last?.rank, undefined))
+      return
+    }
+    const parentId = targetPlacement.parentPlacementId ?? latest.rootPlacementId
+    const siblings = children(latest, parentId)
+    const idx = siblings.findIndex(s => s.id === targetPlacement.id)
+    const rank = rankBetween(targetPlacement.rank, siblings[idx + 1]?.rank)
+    const hasOwnChildren = children(latest, targetPlacement.id).length > 0
+    if (!active.cleanedDoc.text.trim() && !hasOwnChildren) {
+      commit(
+        {
+          op: 'batch',
+          commands: [
+            { op: 'instantiateTemplate', templateNodeId, parentPlacementId: parentId, rank, localDate, localTime },
+            {
+              op: 'deletePlacement',
+              placementId: targetPlacement.id,
+              mode: 'location',
+              beforeCursor: active.beforeCursor ?? { placementId: targetPlacement.id, start: 0, end: 0, target: 'content' },
+            },
+          ],
+          beforeCursor: active.beforeCursor ?? { placementId: targetPlacement.id, start: 0, end: 0, target: 'content' },
+        },
+        { placementId: parentId, start: 0, end: 0, target: 'content' },
+        { focusFirstCreated: true, refreshMeta: true },
+      )
+      return
+    }
+    const commands: Command[] = [
+      ...(active.editCmd ? [active.editCmd] : []),
+      { op: 'instantiateTemplate', templateNodeId, parentPlacementId: parentId, rank, localDate, localTime },
+    ]
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: active.beforeCursor }
+        : commands[0],
+      { placementId: targetPlacement.id, start: active.cleanedLength, end: active.cleanedLength, target: 'content' },
+      { focusFirstCreated: true, refreshMeta: true },
+    )
+  }
+
+  function closeTemplatePicker() {
+    const active = templatePicker
+    setTemplatePicker(null)
+    if (!active) return
+    if (active.editCmd) {
+      commit(
+        active.editCmd,
+        { placementId: active.placementId, start: active.cleanedLength, end: active.cleanedLength, target: 'content' },
+        { focusSelection: { start: active.cleanedLength, end: active.cleanedLength } },
+      )
+    } else {
+      restoreCaret(active.placementId, active.cleanedLength, active.cleanedLength)
+    }
+  }
+
+  function exportRow(row: Row) {
+    setMirrorMenuFor(null)
+    setExportScope({
+      label: row.node.text.text.trim() || 'Untitled',
+      placementId: row.placement.id,
+    })
+    setInterchangeOpen(true)
+  }
+
+  function batchExportSelected() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    setExportScope({
+      label: `${rows.length} selected ${rows.length === 1 ? 'item' : 'items'}`,
+      placementIds: rows.map(r => r.placement.id),
+    })
+    setInterchangeOpen(true)
+  }
+
+  function handleEditBacklink(nodeId: NodeId, newText: string) {
+    const sourceNode = effectiveNodeById(nodeId)
+    if (!sourceNode || sourceNode.text.text === newText) return
+    const doc = reconcileWithCurrent(applyTextEdit(sourceNode.text, newText))
+    const version = ++localVersion.current
+    setPendingField(nodeId, 'text', doc, version)
+    const sourcePlacementId = placementByNode.get(nodeId)
+    commit(
+      {
+        op: 'editText',
+        nodeId,
+        text: doc,
+        placementId: sourcePlacementId,
+        beforeCursor: sourcePlacementId
+          ? { placementId: sourcePlacementId, start: sourceNode.text.text.length, end: sourceNode.text.text.length, target: 'content' }
+          : undefined,
+      },
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
+  function handleApplyLinkPopover(nextText: string, nextHref: string) {
+    const active = linkPopover
+    setLinkPopover(null)
+    if (!active) return
+    const node = effectiveNodeById(active.nodeId)
+    if (!node || node.layoutMode === 'code') return
+    const start = Math.max(0, Math.min(active.mark.start, node.text.text.length))
+    const end = Math.max(start, Math.min(active.mark.end, node.text.text.length))
+    const updatedText = node.text.text.slice(0, start) + nextText + node.text.text.slice(end)
+    const edited = applyTextEdit(node.text, updatedText, { start, end })
+    const newEnd = start + nextText.length
+    const linked = applyLink(edited, start, newEnd, nextHref)
+    if (!linked) return
+    const doc = reconcileWithCurrent(linked)
+    const el = contentFor(active.placementId)
+    if (el) syncPlainContentDom(el, doc.text, false)
+    const version = ++localVersion.current
+    setPendingField(node.id, 'text', doc, version)
+    setPendingFocus({ placementId: active.placementId, start: newEnd, end: newEnd, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: node.id,
+        text: doc,
+        placementId: active.placementId,
+        beforeCursor: { placementId: active.placementId, start, end, target: 'content' },
+      },
+      { placementId: active.placementId, start: newEnd, end: newEnd, target: 'content' },
+      { focusSelection: { start: newEnd, end: newEnd } },
+    )
+  }
+
+  function handleUnlinkPopover() {
+    const active = linkPopover
+    setLinkPopover(null)
+    if (!active) return
+    const node = effectiveNodeById(active.nodeId)
+    if (!node || node.layoutMode === 'code') return
+    const doc = applyLink(node.text, active.mark.start, active.mark.end, null)
+    if (!doc) return
+    const version = ++localVersion.current
+    setPendingField(node.id, 'text', doc, version)
+    const caretPos = Math.min(active.mark.end, doc.text.length)
+    setPendingFocus({ placementId: active.placementId, start: caretPos, end: caretPos, target: 'content' })
+    commit(
+      {
+        op: 'editText',
+        nodeId: node.id,
+        text: doc,
+        placementId: active.placementId,
+        beforeCursor: { placementId: active.placementId, start: active.mark.start, end: active.mark.end, target: 'content' },
+      },
+      { placementId: active.placementId, start: caretPos, end: caretPos, target: 'content' },
+      { focusSelection: { start: caretPos, end: caretPos } },
+    )
+  }
+
+  function batchReorderSelected(direction: 'up' | 'down') {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    const latest = effectiveWorkspace
+    const byParent = new Map<PlacementId, Row[]>()
+    for (const row of rows) {
+      const parentId = row.placement.parentPlacementId ?? latest.rootPlacementId
+      const list = byParent.get(parentId) ?? []
+      list.push(row)
+      byParent.set(parentId, list)
+    }
+    const commands: Command[] = []
+    for (const [parentId, group] of byParent.entries()) {
+      const siblings = children(latest, parentId)
+      const selectedSet = new Set(group.map(r => r.placement.id))
+      const ordered = siblings.filter(s => selectedSet.has(s.id))
+      if (!ordered.length) continue
+      if (direction === 'up') {
+        const firstIdx = siblings.findIndex(s => s.id === ordered[0].id)
+        if (firstIdx <= 0) continue
+        let prevRank = siblings[firstIdx - 2]?.rank
+        const afterRank = siblings[firstIdx - 1]?.rank
+        for (const item of ordered) {
+          const rank = rankBetween(prevRank, afterRank)
+          prevRank = rank
+          commands.push({ op: 'movePlacement', placementId: item.id, parentPlacementId: parentId, rank })
+        }
+      } else {
+        const lastIdx = siblings.findIndex(s => s.id === ordered[ordered.length - 1].id)
+        if (lastIdx < 0 || lastIdx >= siblings.length - 1) continue
+        let prevRank: string | undefined = siblings[lastIdx + 1]?.rank
+        const afterRank = siblings[lastIdx + 2]?.rank
+        for (const item of ordered) {
+          const rank = rankBetween(prevRank, afterRank)
+          prevRank = rank
+          commands.push({ op: 'movePlacement', placementId: item.id, parentPlacementId: parentId, rank })
+        }
+      }
+    }
+    if (!commands.length) return
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
   }
 
   function clearSelection() {
@@ -3270,7 +4220,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )
   }
 
-  function batchMoveSelectedTo(destinationId: PlacementId) {
+  function batchMoveSelectedTo(destinationId: PlacementId, position: 'top' | 'bottom' = 'bottom') {
     const rows = topLevelSelectedRows()
     setBatchMoveOpen(false)
     if (!rows.length) return
@@ -3280,11 +4230,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (destPlacement?.collapsed) {
       commands.push({ op: 'setCollapsed', placementId: destinationId, value: false })
     }
-    let lastRank = children(latest, destinationId).filter(c => !selectedIdsRef.current.has(c.id)).at(-1)?.rank
-    for (const row of rows) {
-      const rank = rankBetween(lastRank, undefined)
-      lastRank = rank
-      commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: destinationId, rank })
+    const existing = children(latest, destinationId).filter(c => !selectedIdsRef.current.has(c.id))
+    if (position === 'top') {
+      let prevRank: string | undefined = undefined
+      const firstRank = existing[0]?.rank
+      for (const row of rows) {
+        const rank = rankBetween(prevRank, firstRank)
+        prevRank = rank
+        commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: destinationId, rank })
+      }
+    } else {
+      let lastRank = existing.at(-1)?.rank
+      for (const row of rows) {
+        const rank = rankBetween(lastRank, undefined)
+        lastRank = rank
+        commands.push({ op: 'movePlacement', placementId: row.placement.id, parentPlacementId: destinationId, rank })
+      }
     }
     clearSelection()
     commit(
@@ -4263,8 +5224,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       placementId,
       source,
       event,
-      getMove: target => resolveDrop(effectiveWorkspace, placementId, target),
-      onDrop: (move, selection) => actionsRef.current?.movePlacement(placementId, move.parentPlacementId, move.rank, selection),
+      onHoverCollapsed: targetId => actionsRef.current?.hoverExpandCollapsed(targetId),
+      getMove: target => resolveDrop(current.current, placementId, target),
+      onDrop: (move, selection) => actionsRef.current?.dropResolvedMove(placementId, move, selection),
     })
   }
 
@@ -4334,6 +5296,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (event.key === 'Escape') {
         event.preventDefault()
         clearSelection()
+        return
+      }
+      if (
+        (((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey)
+          || (!IS_MAC && event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey))
+        && (key === 'd' || event.code === 'KeyD')
+      ) {
+        event.preventDefault()
+        batchDuplicateSelected()
+        return
+      }
+      if (
+        event.shiftKey
+        && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+        && ((event.altKey && !event.metaKey && !event.ctrlKey) || (event.metaKey && !event.altKey && !event.ctrlKey))
+      ) {
+        event.preventDefault()
+        batchReorderSelected(event.key === 'ArrowUp' ? 'up' : 'down')
         return
       }
       if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
@@ -4433,6 +5413,45 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       event.preventDefault()
       removeOccurrence(row)
       return
+    }
+
+    if (
+      (((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey)
+        || (!IS_MAC && event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey))
+      && (key === 'd' || event.code === 'KeyD')
+    ) {
+      event.preventDefault()
+      duplicateRow(row)
+      return
+    }
+
+    if (
+      !event.shiftKey
+      && ((event.ctrlKey && event.metaKey && !event.altKey) || (event.altKey && event.ctrlKey && !event.metaKey))
+      && (key === 'm' || event.code === 'KeyM')
+    ) {
+      event.preventDefault()
+      setMovePicker(row)
+      return
+    }
+
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && (key === 'a' || event.code === 'KeyA')) {
+      const allTextSelected = currentText.length === 0
+        || (selection.start === 0 && selection.end >= currentText.length)
+      if (allTextSelected) {
+        event.preventDefault()
+        const parentId = placement.parentPlacementId ?? effectiveWorkspace.rootPlacementId
+        const siblingRows = displayRows.filter(
+          candidate => (candidate.placement.parentPlacementId ?? effectiveWorkspace.rootPlacementId) === parentId,
+        )
+        const targetRows = siblingRows.length > 0 ? siblingRows : displayRows
+        if (targetRows.length > 0) {
+          window.getSelection()?.removeAllRanges()
+          selectionAnchorRef.current = targetRows[0].placement.id
+          setSelectedIds(new Set(targetRows.map(r => r.placement.id)))
+        }
+        return
+      }
     }
 
     if (
@@ -5145,7 +6164,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     toggleCollapse: placementId => {
       const latest = current.current
       const target = latest.placements.find(placement => placement.id === placementId)
-      if (target) commit({ op: 'setCollapsed', placementId, value: !target.collapsed })
+      if (target) {
+        const now = Date.now()
+        if (!lastToggleRef.current || lastToggleRef.current.placementId !== placementId || (now - lastToggleRef.current.at) > 450) {
+          lastToggleRef.current = { placementId, prevCollapsed: target.collapsed, at: now }
+        }
+        commit({ op: 'setCollapsed', placementId, value: !target.collapsed })
+      }
     },
     zoom: placementId => {
       if (suppressBulletClickRef.current === placementId) {
@@ -5157,9 +6182,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     },
     toggleMirrorMenu: placementId => setMirrorMenuFor(previous => previous === placementId ? null : placementId),
     createMirror: openMirrorPicker,
+    copyMirror: copyMirrorToClipboard,
     detachMirror: detachMirrorRow,
     removeOccurrence,
     deleteAllMirrors: confirmDeleteAll,
+    duplicateRow,
+    expandCollapseAll,
+    sortChildrenRow,
+    exportRow,
+    toggleTemplateTag,
+    instantiateTemplateFromRow,
+    openMirrorLocations: row => {
+      setMirrorMenuFor(null)
+      setMirrorLocationsFor(row)
+    },
+    openLinkPopover: (placementId, nodeId, mark, rect) => setLinkPopover({ placementId, nodeId, mark, rect }),
     toggleCompleteRow: row => {
       setMirrorMenuFor(null)
       const currentNode = effectiveNodeById(row.node.id) ?? row.node
@@ -5187,9 +6224,20 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setMirrorMenuFor(null)
       setMovePicker(row)
     },
+    openMovePickerForFocused: () => {
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null
+      const activePid = (activeEl?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId as PlacementId | undefined)
+        ?? editingPlacementId
+        ?? lastOutlineFocusRef.current
+      if (!activePid) return
+      const focusedRow = displayRows.find(r => r.placement.id === activePid)
+      if (focusedRow) setMovePicker(focusedRow)
+    },
     bulletPointerDown: startBulletDrag,
     uploadFileRequest: requestUploadForNode,
     uploadFiles: (nodeId, files) => { void uploadFilesToNode(nodeId, files) },
+    pasteClipboard: handlePasteClipboard,
+    pasteStructured: handlePasteStructured,
     pasteLines: handlePasteLines,
     pasteText: handlePasteText,
     resizeAttachment: (attachmentId, width) => { void handleResizeAttachment(attachmentId, width) },
@@ -5233,14 +6281,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     navigate: navigateToLink,
     copyInternalLink,
     openBacklinkSource,
+    editBacklink: handleEditBacklink,
     suggestionPick: pickSuggestion,
     suggestionHover: (placementId, index) => setEditorSuggestions(previous => previous && previous.placementId === placementId ? { ...previous, index } : previous),
     dragStart: startDrag,
     addChild,
     movePlacement,
+    dropResolvedMove,
+    hoverExpandCollapsed,
     batchCompleteSelected,
     batchIndentSelected,
     batchOutdentSelected,
+    batchReorderSelected,
+    batchDuplicateSelected,
+    batchExpandAllSelected,
+    batchCollapseAllSelected,
+    batchExportSelected,
     batchConvertToCodeBlock,
     batchConvertToQuoteBlock,
     batchSetLayoutMode,
@@ -5277,6 +6333,51 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     () => (root === workspace.rootPlacementId ? [] : path(effectiveWorkspace, root)),
     [effectiveWorkspace, root, workspace.rootPlacementId],
   )
+
+  const templateOptions = useMemo<TemplateOption[]>(() => {
+    if (!templatePicker) return []
+    const result: TemplateOption[] = []
+    const seen = new Set<NodeId>()
+    for (const node of effectiveNodeList) {
+      if (seen.has(node.id)) continue
+      if (!hasTemplateTag(node.text.text)) continue
+      seen.add(node.id)
+      const pId = placementByNode.get(node.id)
+      const p = pId ? derived.index.placements.get(pId) : undefined
+      const crumbs = buildBreadcrumbs(effectiveWorkspace, effectiveNodes, p?.parentPlacementId ?? null)
+      result.push({
+        nodeId: node.id,
+        title: cleanTemplateTitle(node.text.text),
+        rawTitle: node.text.text,
+        breadcrumbs: crumbs,
+      })
+    }
+    result.sort((a, b) => a.title.localeCompare(b.title))
+    return result
+  }, [templatePicker, effectiveNodeList, placementByNode, derived.index.placements, effectiveWorkspace, effectiveNodes])
+
+  const mirrorLocationItems = useMemo<MirrorLocationItem[]>(() => {
+    if (!mirrorLocationsFor) return []
+    const nodeId = mirrorLocationsFor.node.id
+    const placements = effectiveWorkspace.placements.filter(p => p.nodeId === nodeId && p.kind !== 'root')
+    const primaryId = placementByNode.get(nodeId) ?? placements[0]?.id
+    const ordered = [...placements].sort((a, b) => {
+      if (a.id === primaryId && b.id !== primaryId) return -1
+      if (b.id === primaryId && a.id !== primaryId) return 1
+      return 0
+    })
+    return ordered.map((p, idx) => ({
+      placementId: p.id,
+      breadcrumbs: ['Home', ...buildBreadcrumbs(effectiveWorkspace, effectiveNodes, p.id)],
+      isCurrent: p.id === mirrorLocationsFor.placement.id,
+      isSource: p.id === primaryId || idx === 0,
+    }))
+  }, [mirrorLocationsFor, effectiveWorkspace, effectiveNodes, placementByNode])
+
+  const effectiveExportScope: ExportScope | null = exportScope
+    ?? (root !== workspace.rootPlacementId && rootNode
+      ? { label: rootNode.text.text.trim() || 'Untitled', placementId: root }
+      : null)
 
   useEffect(() => {
     if (!activePath.length) return
@@ -5334,6 +6435,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           }
           data-testid="sidebar-tree-item"
           data-placement-id={child.id}
+          data-sidebar-placement-id={child.id}
+          data-collapsed={hasVisibleChildren && !isExpanded ? 'true' : 'false'}
           data-depth={depth}
           style={{ paddingLeft: (depth + 1) * 12 }}
         >
@@ -5512,7 +6615,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             )}
           </div>
         )}
-        <div className={'wf-sidebar-home-row' + (root === workspace.rootPlacementId ? ' active' : '')}>
+        <div
+          className={'wf-sidebar-home-row' + (root === workspace.rootPlacementId ? ' active' : '')}
+          data-sidebar-placement-id={workspace.rootPlacementId}
+          data-sidebar-root="true"
+        >
           <button
             type="button"
             className="wf-sidebar-toggle-caret"
@@ -5673,7 +6780,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           </button>
           <Interchange
             open={interchangeOpen}
-            onOpenChange={setInterchangeOpen}
+            onOpenChange={open => {
+              setInterchangeOpen(open)
+              if (!open) setExportScope(null)
+            }}
+            exportScope={effectiveExportScope}
+            currentRootId={root}
+            hasItems={workspace.placements.length > 1}
             onImported={handleImported}
           />
           <div className="wf-more-menu-wrap">
@@ -5736,6 +6849,68 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 >
                   <Icon name="keyboard" size={14} />
                   <span>Keyboard shortcuts</span>
+                </button>
+                <hr className="wf-more-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-expand-all"
+                  onClick={() => setCollapsedUnderRoot(false)}
+                >
+                  <Icon name="expandFull" size={14} />
+                  <span>Expand all</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-collapse-all"
+                  onClick={() => setCollapsedUnderRoot(true)}
+                >
+                  <Icon name="layers" size={14} />
+                  <span>Collapse all</span>
+                </button>
+                <hr className="wf-more-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-sort-az"
+                  onClick={() => sortChildrenRow(root, 'az')}
+                >
+                  <Icon name="sliders" size={14} />
+                  <span>Sort A → Z</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-sort-za"
+                  onClick={() => sortChildrenRow(root, 'za')}
+                >
+                  <Icon name="sliders" size={14} />
+                  <span>Sort Z → A</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-sort-date"
+                  onClick={() => sortChildrenRow(root, 'date')}
+                >
+                  <Icon name="calendar" size={14} />
+                  <span>Sort by date</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-sort-incomplete"
+                  onClick={() => sortChildrenRow(root, 'incomplete')}
+                >
+                  <Icon name="check" size={14} />
+                  <span>Sort incomplete first</span>
                 </button>
                 <hr className="wf-more-menu-sep" />
                 <button
@@ -5838,6 +7013,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             prefetched={allBacklinksLoaded ? (backlinksByNode.get(rootNode.id) ?? EMPTY_BACKLINKS) : undefined}
             onOpenSource={openBacklinkSource}
             onZoom={go}
+            onEditBacklink={handleEditBacklink}
           />
         )}
       </article>
@@ -5965,6 +7141,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         onConvertToCodeBlock={batchConvertToCodeBlock}
         onSetLayoutMode={batchSetLayoutMode}
         onMove={() => setBatchMoveOpen(true)}
+        onDuplicate={batchDuplicateSelected}
+        onExpandAll={batchExpandAllSelected}
+        onCollapseAll={batchCollapseAllSelected}
+        onExport={batchExportSelected}
         onDelete={batchDeleteSelected}
         onClear={clearSelection}
       />
@@ -6037,15 +7217,52 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     {movePicker && <MovePickerModal
       sourceTitle={movePicker.node.text.text || 'Untitled'}
       destinations={mirrorDestinations(movePicker.node.id)}
-      onChoose={destinationId => moveRowToDestination(movePicker, destinationId)}
+      onChoose={destinationId => moveRowToDestination(movePicker, destinationId, 'bottom')}
+      onChooseWithPosition={(destinationId, pos) => moveRowToDestination(movePicker, destinationId, pos)}
       onClose={() => setMovePicker(null)}
     />}
     {batchMoveOpen && selectedIds.size > 0 && <MovePickerModal
       sourceTitle={`${selectedIds.size} selected ${selectedIds.size === 1 ? 'item' : 'items'}`}
       destinations={batchMoveDestinations()}
-      onChoose={destinationId => batchMoveSelectedTo(destinationId)}
+      onChoose={destinationId => batchMoveSelectedTo(destinationId, 'bottom')}
+      onChooseWithPosition={(destinationId, pos) => batchMoveSelectedTo(destinationId, pos)}
       onClose={() => setBatchMoveOpen(false)}
     />}
+    {templatePicker && (
+      <TemplatePickerModal
+        templates={templateOptions}
+        onChoose={chooseTemplateFromPicker}
+        onClose={closeTemplatePicker}
+      />
+    )}
+    {mirrorLocationsFor && (
+      <MirrorLocationsModal
+        title={mirrorLocationsFor.node.text.text || 'Untitled'}
+        locations={mirrorLocationItems}
+        onJump={placementId => {
+          setMirrorLocationsFor(null)
+          const hadQuery = Boolean(query.trim())
+          if (hadQuery) updateQuery('')
+          go(placementId, { clearQuery: hadQuery })
+        }}
+        onDeleteAll={() => {
+          const targetRow = mirrorLocationsFor
+          setMirrorLocationsFor(null)
+          setConfirmDelete(targetRow)
+        }}
+        onClose={() => setMirrorLocationsFor(null)}
+      />
+    )}
+    {linkPopover && (
+      <LinkPopover
+        text={(effectiveNodeById(linkPopover.nodeId)?.text.text ?? '').slice(linkPopover.mark.start, linkPopover.mark.end)}
+        href={linkPopover.mark.href}
+        rect={linkPopover.rect}
+        onApply={handleApplyLinkPopover}
+        onUnlink={handleUnlinkPopover}
+        onClose={() => setLinkPopover(null)}
+      />
+    )}
     {createLinkDest && <MovePickerModal
       sourceTitle={createLinkDest.title}
       placeholder={`Create "${createLinkDest.title}" in…`}
@@ -6055,7 +7272,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onClose={() => setCreateLinkDest(null)}
     />}
     {toastMessage && (
-      <div className="wf-toast" data-testid="toast" role="status" aria-live="polite">
+      <div
+        className={'wf-toast' + (toastVariant === 'success' ? ' wf-toast-success' : '')}
+        data-testid="toast"
+        role="status"
+        aria-live="polite"
+      >
         {toastMessage}
       </div>
     )}

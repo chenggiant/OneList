@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import type { Attachment, BacklinkEntry, LayoutMode, Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
+import type { Attachment, BacklinkEntry, LayoutMode, Mark, Node, NodeId, Placement, PlacementId, RichText, SortBy, Workspace } from '../domain'
 import type { Row } from '../workspace'
 import type { Query } from '../search'
 import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
@@ -8,12 +8,23 @@ const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navig
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
 import { referenceTitle } from './richText'
 import { CodeSearchPreview, RichPreview } from './RichPreview'
-import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './PlainTextEditor'
+import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './PlainTextEditor'
 import { NoteEditor } from './NoteEditor'
 import { AttachmentsView } from './AttachmentsView'
 import { InlineBacklinks } from './InlineBacklinks'
 import { DragHandle } from '../drag'
 import { samePlacement, sameRichText } from '../derived'
+
+export function hasTemplateTag(value: string): boolean {
+  return /(?:^|[\s(])#template(?=$|[\s.,!?;:)\]])/i.test(value)
+}
+
+export function cleanTemplateTitle(value: string): string {
+  return value
+    .replace(/(^|[\s(])#template(?=$|[\s.,!?;:)\]])/gi, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim() || 'Untitled'
+}
 
 export type NodeRowChrome = {
   className?: string
@@ -75,6 +86,8 @@ type Props = {
   onUploadFileRequest: (nodeId: NodeId) => void
   onDropFiles: (nodeId: NodeId, files: File[]) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
+  onPasteClipboard?: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
+  onPasteStructured?: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
   onPasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
   onPasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onResizeAttachment: (attachmentId: string, width: number) => void
@@ -103,7 +116,17 @@ type Props = {
   onNoteBlur?: (placementId: PlacementId, node: Node) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
+  onEditBacklink?: (nodeId: NodeId, newText: string) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
+  onDuplicate?: (row: Row) => void
+  onCopyMirror?: (row: Row) => void
+  onExpandCollapseAll?: (row: Row) => void
+  onSortChildren?: (row: Row, sortBy: SortBy) => void
+  onExportRow?: (row: Row) => void
+  onToggleTemplate?: (row: Row) => void
+  onInstantiateTemplate?: (row: Row) => void
+  onOpenMirrorLocations?: (row: Row) => void
+  onOpenLinkPopover?: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
 }
 
 function sameStyle(a: CSSProperties | undefined, b: CSSProperties | undefined): boolean {
@@ -226,6 +249,8 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onUploadFileRequest === next.onUploadFileRequest
     && prev.onDropFiles === next.onDropFiles
     && prev.onPasteFiles === next.onPasteFiles
+    && prev.onPasteClipboard === next.onPasteClipboard
+    && prev.onPasteStructured === next.onPasteStructured
     && prev.onPasteLines === next.onPasteLines
     && prev.onPasteText === next.onPasteText
     && prev.onResizeAttachment === next.onResizeAttachment
@@ -254,7 +279,17 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onNoteBlur === next.onNoteBlur
     && prev.onNavigate === next.onNavigate
     && prev.onOpenBacklinkSource === next.onOpenBacklinkSource
+    && prev.onEditBacklink === next.onEditBacklink
     && prev.onDragStart === next.onDragStart
+    && prev.onDuplicate === next.onDuplicate
+    && prev.onCopyMirror === next.onCopyMirror
+    && prev.onExpandCollapseAll === next.onExpandCollapseAll
+    && prev.onSortChildren === next.onSortChildren
+    && prev.onExportRow === next.onExportRow
+    && prev.onToggleTemplate === next.onToggleTemplate
+    && prev.onInstantiateTemplate === next.onInstantiateTemplate
+    && prev.onOpenMirrorLocations === next.onOpenMirrorLocations
+    && prev.onOpenLinkPopover === next.onOpenLinkPopover
 }
 
 export const NodeRow = memo(function NodeRow({
@@ -297,6 +332,8 @@ export const NodeRow = memo(function NodeRow({
   onUploadFileRequest,
   onDropFiles,
   onPasteFiles,
+  onPasteClipboard,
+  onPasteStructured,
   onPasteLines,
   onPasteText,
   onResizeAttachment,
@@ -325,7 +362,17 @@ export const NodeRow = memo(function NodeRow({
   onNoteBlur,
   onNavigate,
   onOpenBacklinkSource,
+  onEditBacklink,
   onDragStart,
+  onDuplicate,
+  onCopyMirror,
+  onExpandCollapseAll,
+  onSortChildren,
+  onExportRow,
+  onToggleTemplate,
+  onInstantiateTemplate,
+  onOpenMirrorLocations,
+  onOpenLinkPopover,
 }: Props) {
   const [dragOverFiles, setDragOverFiles] = useState(false)
   const [copiedCode, setCopiedCode] = useState(false)
@@ -363,6 +410,8 @@ export const NodeRow = memo(function NodeRow({
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
+  const isTemplate = !isCodeBlock && hasTemplateTag(node.text.text)
+  const templateLabel = isTemplate ? cleanTemplateTitle(node.text.text) : ''
   const isFolded = placement.collapsed && hasChildren
 
   function selectLayoutMode(mode: LayoutMode) {
@@ -582,13 +631,19 @@ export const NodeRow = memo(function NodeRow({
               <RowDotsIcon />
             </button>
           </div>
-          {hasChildren && (
+          {(hasChildren || isTemplate) && (
             <button
               type="button"
               className="expand"
               data-testid="node-toggle"
               aria-label="Toggle collapse"
               onClick={() => onToggleCollapse(placement.id)}
+              onDoubleClick={event => {
+                if (!onExpandCollapseAll) return
+                event.preventDefault()
+                event.stopPropagation()
+                onExpandCollapseAll(row)
+              }}
             >
               <ExpandTriangle open={!placement.collapsed} />
             </button>
@@ -661,6 +716,8 @@ export const NodeRow = memo(function NodeRow({
                 onSlashQuery={onSlashQuery}
                 onDateQuery={onDateQuery}
                 onPasteFiles={files => onPasteFiles(node.id, files)}
+                onPasteClipboard={onPasteClipboard ? (clipboard, sel) => onPasteClipboard(placement.id, node, clipboard, sel) : undefined}
+                onPasteStructured={onPasteStructured ? (items) => onPasteStructured(placement.id, node, items) : undefined}
                 onPasteLines={lines => onPasteLines(placement.id, node, lines)}
                 onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
                 onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
@@ -695,6 +752,7 @@ export const NodeRow = memo(function NodeRow({
                   onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
                   onSearchDate={onSearchDate}
                   onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
+                  onOpenLinkPopover={onOpenLinkPopover ? (mark, rect) => onOpenLinkPopover(placement.id, node.id, mark, rect) : undefined}
                 />
               )}
             </div>
@@ -711,6 +769,22 @@ export const NodeRow = memo(function NodeRow({
               />
             )}
           </div>
+          {isTemplate && placement.collapsed && onInstantiateTemplate && (
+            <div className="wf-template-bar">
+              <button
+                type="button"
+                className="wf-template-new-btn"
+                data-testid="template-instantiate-button"
+                onMouseDown={event => event.preventDefault()}
+                onClick={event => {
+                  event.stopPropagation()
+                  onInstantiateTemplate(row)
+                }}
+              >
+                <span>+ New {templateLabel}</span>
+              </button>
+            </div>
+          )}
           {noteVisible && (
             <NoteEditor
               placementId={placement.id}
@@ -770,6 +844,16 @@ export const NodeRow = memo(function NodeRow({
           <div className="wf-rm-mirror-banner" data-testid="mirror-count-banner">
             <Icon name="mirror" size={12} />
             <span>Mirrored in {occurrenceCount} locations</span>
+            {onOpenMirrorLocations && (
+              <button
+                type="button"
+                className="wf-rm-see-all"
+                data-testid="mirror-see-all"
+                onClick={() => onOpenMirrorLocations(row)}
+              >
+                See them
+              </button>
+            )}
           </div>
         )}
         <div className="wf-rm-quick-grid">
@@ -980,6 +1064,78 @@ export const NodeRow = memo(function NodeRow({
             <Icon name="mirror" size={14} />
             <span>Create mirror</span>
           </button>
+          {onCopyMirror && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-copy-mirror"
+              aria-label="Copy mirror"
+              onClick={() => onCopyMirror(row)}
+            >
+              <Icon name="copy" size={14} />
+              <span>Copy mirror</span>
+            </button>
+          )}
+          {onDuplicate && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-duplicate"
+              aria-label="Duplicate"
+              onClick={() => onDuplicate(row)}
+            >
+              <Icon name="copy" size={14} />
+              <span>Duplicate</span>
+            </button>
+          )}
+          {hasChildren && onExpandCollapseAll && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-expand-all"
+              aria-label="Expand or collapse all"
+              onClick={() => onExpandCollapseAll(row)}
+            >
+              <Icon name="expandFull" size={14} />
+              <span>Expand / Collapse all</span>
+            </button>
+          )}
+          {hasChildren && onSortChildren && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-sort"
+              aria-label="Sort children A to Z"
+              onClick={() => onSortChildren(row, 'az')}
+            >
+              <Icon name="sliders" size={14} />
+              <span>Sort A→Z</span>
+            </button>
+          )}
+          {onToggleTemplate && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-template"
+              aria-label={isTemplate ? 'Remove template' : 'Make template'}
+              onClick={() => onToggleTemplate(row)}
+            >
+              <Icon name="layers" size={14} />
+              <span>{isTemplate ? 'Remove template' : 'Make template'}</span>
+            </button>
+          )}
+          {onExportRow && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-export"
+              aria-label="Export"
+              onClick={() => onExportRow(row)}
+            >
+              <Icon name="download" size={14} />
+              <span>Export</span>
+            </button>
+          )}
           {occurrenceCount > 1 && (
             <button
               type="button"
@@ -1026,6 +1182,7 @@ export const NodeRow = memo(function NodeRow({
           depth={indent + 1}
           onOpenSource={onOpenBacklinkSource}
           onZoom={onZoom}
+          onEditBacklink={onEditBacklink}
         />
       )}
     </div>

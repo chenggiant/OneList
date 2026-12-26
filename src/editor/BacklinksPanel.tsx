@@ -12,6 +12,7 @@ type Props = {
   prefetched?: readonly BacklinkEntry[]
   onOpenSource: (nodeId: NodeId) => void
   onZoom: (placementId: PlacementId) => void
+  onEditBacklink?: (nodeId: NodeId, newText: string) => void
 }
 
 export function BacklinksPanel({
@@ -23,6 +24,7 @@ export function BacklinksPanel({
   prefetched,
   onOpenSource,
   onZoom,
+  onEditBacklink,
 }: Props) {
   const [fetched, setFetched] = useState<BacklinkEntry[] | null>(null)
 
@@ -60,6 +62,7 @@ export function BacklinksPanel({
         testId="backlinks"
         onOpenSource={onOpenSource}
         onZoom={onZoom}
+        onEditBacklink={onEditBacklink}
       />
     </div>
   )

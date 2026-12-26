@@ -125,6 +125,54 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
             })}
           </div>
         </section>
+
+        <section className="wf-settings-group" aria-labelledby="settings-profile-label">
+          <div className="wf-settings-label-row">
+            <span id="settings-profile-label" className="wf-settings-label">Profile (Template Variables)</span>
+            <span className="wf-settings-desc">
+              Used when expanding {'{{user_name}}'}, {'{{user_email}}'}, {'{{user_mention}}'}, and {'{{user_initials}}'} in templates.
+            </span>
+          </div>
+          <div className="wf-settings-profile-grid">
+            <label className="wf-settings-field" htmlFor="setting-user-name">
+              <span className="wf-settings-field-label">User name</span>
+              <input
+                id="setting-user-name"
+                type="text"
+                className="wf-settings-input"
+                data-testid="setting-user-name"
+                placeholder="Jane Doe"
+                value={settings.userName ?? ''}
+                onChange={(event) => onUpdate({ userName: event.target.value })}
+              />
+            </label>
+            <label className="wf-settings-field" htmlFor="setting-user-email">
+              <span className="wf-settings-field-label">Email</span>
+              <input
+                id="setting-user-email"
+                type="email"
+                className="wf-settings-input"
+                data-testid="setting-user-email"
+                placeholder="jane@example.com"
+                value={settings.userEmail ?? ''}
+                onChange={(event) => onUpdate({ userEmail: event.target.value })}
+              />
+            </label>
+            <label className="wf-settings-field" htmlFor="setting-user-initials">
+              <span className="wf-settings-field-label">Initials</span>
+              <input
+                id="setting-user-initials"
+                type="text"
+                className="wf-settings-input"
+                data-testid="setting-user-initials"
+                placeholder="JD"
+                maxLength={8}
+                value={settings.userInitials ?? ''}
+                onChange={(event) => onUpdate({ userInitials: event.target.value })}
+              />
+            </label>
+          </div>
+        </section>
       </div>
     </ModalFrame>
   )

@@ -339,6 +339,7 @@ export function buildPreviewNodes(
   onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void,
   onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
   onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
+  onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void,
 ) {
   const boundaries = new Set<number>([0, doc.text.length])
   for (const mark of doc.marks) {
@@ -375,6 +376,9 @@ export function buildPreviewNodes(
       : undefined
     const tagMark = !reference && !dateMark
       ? active.find((mark): mark is Extract<Mark, { kind: 'tag' | 'mention' }> => mark.kind === 'tag' || mark.kind === 'mention')
+      : undefined
+    const linkMark = !reference && !dateMark && !tagMark
+      ? active.find((mark): mark is Extract<Mark, { kind: 'link' }> => mark.kind === 'link')
       : undefined
 
     if (reference) {
@@ -428,6 +432,89 @@ export function buildPreviewNodes(
       continue
     }
 
+    if (linkMark) {
+      const href = safeHref(linkMark.href)
+      if (href) {
+        if (start !== linkMark.start) continue
+        const subPoints = points.filter(pt => pt >= linkMark.start && pt <= linkMark.end)
+        const anchorChildren: VChild[] = []
+        for (let si = 0; si < subPoints.length - 1; si++) {
+          const sStart = subPoints[si]
+          const sEnd = subPoints[si + 1]
+          if (sEnd <= sStart) continue
+          const subActive = doc.marks
+            .filter(mark => isInlineStyleMark(mark) && mark.start <= sStart && mark.end >= sEnd)
+            .sort((a, b) => {
+              const bySpan = (a.end - a.start) - (b.end - b.start)
+              if (bySpan) return bySpan
+              return KIND_ORDER[b.kind] - KIND_ORDER[a.kind] || b.end - a.end || a.start - b.start
+            })
+          const subText = doc.text.slice(sStart, sEnd)
+          const subPieces = textTerms.length ? highlightTextSegment(subText, textTerms, doc.text, sStart) : [subText]
+          for (const piece of subPieces) {
+            let subContent: VChild = piece
+            for (const styleMark of subActive) {
+              subContent = wrapStyleMark(subContent, styleMark)
+            }
+            appendChild(anchorChildren, subContent)
+          }
+        }
+        const anchorNode: VElement = staticOnly
+          ? { tag: 'span', props: { className: 'external-link' }, children: anchorChildren }
+          : {
+              tag: 'a',
+              props: {
+                className: 'external-link',
+                'data-testid': 'external-link',
+                href,
+                title: href,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+              },
+              children: anchorChildren,
+            }
+        if (!staticOnly && onOpenLinkPopover) {
+          const editBtn: VElement = {
+            tag: 'span',
+            props: {
+              className: 'external-link-edit',
+              'data-testid': 'external-link-edit',
+              role: 'button',
+              tabIndex: 0,
+              'aria-label': 'Edit link',
+              title: 'Edit link',
+              onMouseDown: (event: MouseEvent<HTMLSpanElement>) => {
+                event.preventDefault()
+                event.stopPropagation()
+              },
+              onClick: (event: MouseEvent<HTMLSpanElement>) => {
+                event.preventDefault()
+                event.stopPropagation()
+                const rect = event.currentTarget.getBoundingClientRect()
+                onOpenLinkPopover(linkMark, { left: rect.left, bottom: rect.bottom })
+              },
+              onKeyDown: (event: KeyboardEvent<HTMLSpanElement>) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return
+                event.preventDefault()
+                event.stopPropagation()
+                const rect = event.currentTarget.getBoundingClientRect()
+                onOpenLinkPopover(linkMark, { left: rect.left, bottom: rect.bottom })
+              },
+            },
+            children: [],
+          }
+          appendChild(children, {
+            tag: 'span',
+            props: { className: 'wf-link-wrap' },
+            children: [anchorNode, editBtn],
+          })
+        } else {
+          appendChild(children, anchorNode)
+        }
+        continue
+      }
+    }
+
     const segmentText = doc.text.slice(start, end)
     const pieces = textTerms.length ? highlightTextSegment(segmentText, textTerms, doc.text, start) : [segmentText]
     for (const piece of pieces) {
@@ -435,20 +522,6 @@ export function buildPreviewNodes(
       for (const mark of active) {
         if (isInlineStyleMark(mark)) {
           content = wrapStyleMark(content, mark)
-        } else if (mark.kind === 'link') {
-          const href = safeHref(mark.href)
-          if (href) {
-            content = staticOnly
-              ? wrap(content, 'span', { className: 'external-link' })
-              : wrap(content, 'a', {
-                  className: 'external-link',
-                  'data-testid': 'external-link',
-                  href,
-                  title: href,
-                  target: '_blank',
-                  rel: 'noopener noreferrer',
-                })
-          }
         }
       }
       appendChild(children, content)
@@ -469,6 +542,7 @@ type Props = {
   onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
   onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
   onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
 }
 
 export function RichPreview({
@@ -483,12 +557,13 @@ export function RichPreview({
   onEditDate,
   onSearchDate,
   onRemoveDate,
+  onOpenLinkPopover,
 }: Props) {
   const hasSearchText = Boolean(searchQuery?.text.length)
   if (!doc.marks.length && !hasSearchText) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
-      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate), 'rich')}
+      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate, onOpenLinkPopover), 'rich')}
     </div>
   )
 }
