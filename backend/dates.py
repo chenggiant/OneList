@@ -98,8 +98,13 @@ def _resolve_weekday(target_day: int, modifier: str, base: date) -> str:
         diff = ((current - target_day) + 7) % 7 or 7
         return (base - timedelta(days=diff)).isoformat()
     if modifier == "next":
+        # Upcoming week's occurrence; if today is the day before (e.g. Saturday -> "next sunday"),
+        # skip tomorrow (+1) and advance to the following week (+8), matching src/dates.ts.
         days_until_sunday = 7 - current
-        return (base + timedelta(days=days_until_sunday + target_day)).isoformat()
+        offset = days_until_sunday + target_day
+        if offset <= 1:
+            offset += 7
+        return (base + timedelta(days=offset)).isoformat()
     diff = (target_day - current + 7) % 7
     return (base + timedelta(days=diff)).isoformat()
 

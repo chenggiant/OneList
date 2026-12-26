@@ -40,7 +40,7 @@ from xml.etree import ElementTree
 from fastapi import HTTPException
 
 from backend.documents import DocumentError, parse_rich_text, validate_cursor
-from backend.graph import materialize_children, resolve_rank, sequence_rank
+from backend.graph import LAYOUT_MODES as GRAPH_LAYOUT_MODES, materialize_children, resolve_rank, sequence_rank
 from backend.history import capture_delta
 
 MAX_IMPORT_BYTES = 50 * 1024 * 1024
@@ -57,6 +57,8 @@ KIND_ATTR = "_loomtree_kind"
 RANK_ATTR = "_loomtree_rank"
 COLLAPSED_ATTR = "_loomtree_collapsed"
 COMPLETED_ATTR = "_loomtree_completed_at"
+CREATED_ATTR = "_loomtree_created_at"
+UPDATED_ATTR = "_loomtree_updated_at"
 LAYOUT_ATTR = "_loomtree_layout_mode"
 TEXT_MARKS_ATTR = "_loomtree_text_marks"
 NOTE_ATTR = "_loomtree_note"
@@ -64,7 +66,20 @@ NOTE_MARKS_ATTR = "_loomtree_note_marks"
 BACKLINKS_ATTR = "_loomtree_backlinks"
 
 MARK_KINDS = {"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"}
-LAYOUT_MODES = {"list", "board", "code"}
+LAYOUT_MODES = set(GRAPH_LAYOUT_MODES)
+FOREIGN_LAYOUT_ALIASES = {
+    "bullet": "list",
+    "bullets": "list",
+    "number": "numbered",
+    "ordered": "numbered",
+    "to-do": "todo",
+    "checkbox": "todo",
+    "p": "paragraph",
+    "blockquote": "quote",
+    "hr": "divider",
+    "code-block": "code",
+    "codeblock": "code",
+}
 
 
 @dataclass(slots=True)
@@ -363,12 +378,11 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
             layout = layout_raw
         elif any(attrs.get(flag) is not None for flag in ("layoutMode", "_layout", "layout")):
             layout_raw = attrs.get("layoutMode", attrs.get("_layout", attrs.get("layout", ""))).strip().lower()
-            if layout_raw == "board":
-                layout = "board"
-            elif layout_raw in {"code", "code-block", "codeblock"}:
-                layout = "code"
-            else:
-                layout = "list"
+            mapped = FOREIGN_LAYOUT_ALIASES.get(layout_raw, layout_raw)
+            layout = mapped if mapped in LAYOUT_MODES else "list"
+
+        created_at = attrs.get(CREATED_ATTR) or None
+        updated_at = attrs.get(UPDATED_ATTR) or None
 
         collapsed = False
         if COLLAPSED_ATTR in attrs:
@@ -379,13 +393,17 @@ def parse_opml(xml: str, root_id: str = "home") -> ImportPlan:
                     collapsed = _parse_bool(attrs[flag], "collapsed state", strict=False)
                     break
 
-        node = {
+        node: dict[str, Any] = {
             "id": node_id,
             "text": {"text": text, "marks": marks},
             "note": {"text": note_text, "marks": note_marks},
             "completedAt": completed_at,
             "layoutMode": layout,
         }
+        if created_at is not None:
+            node["createdAt"] = created_at
+        if updated_at is not None:
+            node["updatedAt"] = updated_at
         existing_node = nodes_by_id.get(node_id)
         if existing_node is not None:
             if existing_node != node:
@@ -815,6 +833,10 @@ def export_opml(data: dict[str, Any], backlinks: list[dict[str, Any]] | None = N
             attrs += _xml_attr(COLLAPSED_ATTR, "true")
         if node.get("completedAt") is not None:
             attrs += _xml_attr(COMPLETED_ATTR, node["completedAt"])
+        if node.get("createdAt"):
+            attrs += _xml_attr(CREATED_ATTR, node["createdAt"])
+        if node.get("updatedAt"):
+            attrs += _xml_attr(UPDATED_ATTR, node["updatedAt"])
         if node.get("layoutMode", "list") != "list":
             attrs += _xml_attr(LAYOUT_ATTR, node["layoutMode"])
         marks = node["text"].get("marks", [])
@@ -986,8 +1008,8 @@ def insert_clean_plan_in_db(
                 json.dumps(node["note"]),
                 node["completedAt"],
                 node["layoutMode"],
-                ts,
-                ts,
+                node.get("createdAt") or ts,
+                node.get("updatedAt") or ts,
             )
             for node in plan.nodes
         ],
@@ -1157,8 +1179,8 @@ def _execute_import(
                                 json.dumps(node["note"]),
                                 node["completedAt"],
                                 node["layoutMode"],
-                                timestamp,
-                                timestamp,
+                                node.get("createdAt") or timestamp,
+                                node.get("updatedAt") or timestamp,
                             )
                             for node in remapped.nodes
                         ],

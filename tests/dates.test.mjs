@@ -215,4 +215,29 @@ test('semantic date search matches Workflowy behavior for months, month+day, yea
   assert.equal(dateRangeHasWeekday('2026-12-23', undefined, 3), true)
   assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 12), true)
   assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 1), true)
+
+  // 3-token & `to` bare date ranges (GAP-05-09)
+  const toQuery = parseQuery('Dec 1 to Dec 10', NOW)
+  assert.equal(toQuery.tokens.length, 1)
+  assert.deepEqual(toQuery.dateFilters, [{ op: 'range', start: '2026-12-01', end: '2026-12-10' }])
+
+  const threeTokDash = parseQuery('Dec 25, 2026 - Jan 5, 2027', NOW)
+  assert.equal(threeTokDash.tokens.length, 1)
+  assert.deepEqual(threeTokDash.dateFilters, [{ op: 'range', start: '2026-12-25', end: '2027-01-05' }])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec 25, 2026 - Jan 5, 2027', { now: NOW }).hits], ['p2', 'p3', 'p4'])
+
+  const threeTokTo = parseQuery('Dec 25, 2026 to Jan 5, 2027', NOW)
+  assert.equal(threeTokTo.tokens.length, 1)
+  assert.deepEqual(threeTokTo.dateFilters, [{ op: 'range', start: '2026-12-25', end: '2027-01-05' }])
+  assert.deepEqual([...searchRows(workspace, 'home', 'Dec 25, 2026 to Jan 5, 2027', { now: NOW }).hits], ['p2', 'p3', 'p4'])
+
+  const relTo = parseQuery('in 2 days to in 5 days', NOW)
+  assert.equal(relTo.tokens.length, 1)
+  assert.deepEqual(relTo.dateFilters, [{ op: 'range', start: '2026-12-25', end: '2026-12-28' }])
+
+  // Non-date trailing words after `to` must not form a range
+  const nonRange = parseQuery('today to do list', NOW)
+  assert.equal(nonRange.tokens.length, 4)
+  assert.equal(nonRange.tokens[0].kind, 'date')
+  assert.deepEqual(nonRange.text, ['to', 'do', 'list'])
 })

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
 import {
   applyInternalLink,
   applyLink,
@@ -282,4 +284,24 @@ test('insertDateMark preserves leading space after non-whitespace and mergeRichT
     { kind: 'bold', start: 0, end: 5 },
     { kind: 'italic', start: 6, end: 11 },
   ])
+})
+
+test('slashQuery allows digits and hyphens for commands like /h1, /h2, /h3, /1, /heading 1', () => {
+  const source = readFileSync(new URL('../src/editor/PlainTextEditor.tsx', import.meta.url), 'utf8')
+  const fnMatch = /export function slashQuery\([\s\S]*?\n\}/.exec(source)
+  assert.ok(fnMatch, 'slashQuery export not found in PlainTextEditor.tsx')
+  const transpiled = ts.transpileModule(fnMatch[0].replace(/^export /, ''), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText
+  const slashQuery = new Function(`${transpiled}\nreturn slashQuery`)()
+
+  assert.deepEqual(slashQuery('/', 1), { tokenStart: 0, tokenEnd: 1, query: '' })
+  assert.deepEqual(slashQuery('/h1', 3), { tokenStart: 0, tokenEnd: 3, query: 'h1' })
+  assert.deepEqual(slashQuery('Plan /h2', 8), { tokenStart: 5, tokenEnd: 8, query: 'h2' })
+  assert.deepEqual(slashQuery('/h3', 3), { tokenStart: 0, tokenEnd: 3, query: 'h3' })
+  assert.deepEqual(slashQuery('/1', 2), { tokenStart: 0, tokenEnd: 2, query: '1' })
+  assert.deepEqual(slashQuery('/heading 1', 10), { tokenStart: 0, tokenEnd: 10, query: 'heading 1' })
+  assert.deepEqual(slashQuery('/to-do', 6), { tokenStart: 0, tokenEnd: 6, query: 'to-do' })
+  assert.equal(slashQuery('https://example.com/h1', 22), null)
+  assert.equal(slashQuery('1/2', 3), null)
 })

@@ -26,11 +26,29 @@ const SEARCH_OPERATORS = [
   'has:file',
   'has:image',
   'has:date',
+  'created:',
+  'changed:',
+  'last-changed:',
+  'completed:',
   'date:',
   'date-before:',
   'date-after:',
   'day-of-week:',
   'in:note:',
+] as const
+
+const TIMEFRAME_SUGGESTIONS = [
+  '1h',
+  '24h',
+  '7d',
+  '2w',
+  '1m',
+  '1y',
+  'today',
+  'yesterday',
+  'this-week',
+  'last-week',
+  'this-month',
 ] as const
 
 type FilterPreset = { label: string; token: string; icon: Glyph; matches: string[] }
@@ -63,6 +81,10 @@ function suggestionIcon(suggestion: string): Glyph | null {
     || normalized.startsWith('date-before:')
     || normalized.startsWith('date-after:')
     || normalized.startsWith('day-of-week:')
+    || normalized.startsWith('created:')
+    || normalized.startsWith('changed:')
+    || normalized.startsWith('last-changed:')
+    || normalized.startsWith('completed:')
   ) {
     return 'calendar'
   }
@@ -81,6 +103,13 @@ const DATE_FILTER_PRESETS: Array<{ label: string; token: string }> = [
   { label: 'This month', token: 'this month' },
 ]
 
+const ACTIVITY_FILTER_PRESETS: Array<{ label: string; token: string }> = [
+  { label: 'Changed 24h', token: 'changed:24h' },
+  { label: 'Changed 7d', token: 'changed:7d' },
+  { label: 'Created 7d', token: 'created:7d' },
+  { label: 'Completed 7d', token: 'completed:7d' },
+]
+
 function hasExternalModalOrDrawer(): boolean {
   return Boolean(
     document.querySelector(
@@ -92,7 +121,7 @@ function hasExternalModalOrDrawer(): boolean {
 function operatorTokenAtCaret(raw: string, caret: number) {
   const pos = Math.max(0, Math.min(caret, raw.length))
   const before = raw.slice(0, pos)
-  const match = /(^|\s)(-?(?:is|has|in|date|date-before|date-after|day-of-week):[^\s]*)$/i.exec(before)
+  const match = /(^|\s)(-?(?:is|has|in|date|date-before|date-after|day-of-week|created|changed|last-changed|completed):[^\s]*)$/i.exec(before)
   if (!match) return null
   const rawPrefix = match[2]
   const start = pos - rawPrefix.length
@@ -100,6 +129,19 @@ function operatorTokenAtCaret(raw: string, caret: number) {
   while (end < raw.length && !/\s/.test(raw[end])) end++
   const negated = rawPrefix.startsWith('-')
   const base = (negated ? rawPrefix.slice(1) : rawPrefix).toLowerCase()
+
+  // Dynamic value suggestions after created: / changed: / last-changed: / completed:
+  const timeOpMatch = /^(created|changed|last-changed|completed):(.*)$/.exec(base)
+  if (timeOpMatch) {
+    const prefix = (negated ? '-' : '') + timeOpMatch[1] + ':'
+    const valPrefix = timeOpMatch[2]
+    const now = new Date()
+    const candidates = [...TIMEFRAME_SUGGESTIONS, formatIsoDate(now)]
+    const items = candidates
+      .filter((val) => val.startsWith(valPrefix) && val !== valPrefix)
+      .map((val) => prefix + val)
+    return items.length ? { start, end, items } : null
+  }
 
   // Dynamic value suggestions after date: / date-before: / date-after: / day-of-week:
   const dateOpMatch = /^(date|date-before|date-after):(.*)$/.exec(base)
@@ -267,6 +309,9 @@ export function SearchControls({
       if (preset.matches.some((token) => activeTokenSet.has(token))) count++
     }
     for (const preset of DATE_FILTER_PRESETS) {
+      if (activeTokenSet.has(preset.token)) count++
+    }
+    for (const preset of ACTIVITY_FILTER_PRESETS) {
       if (activeTokenSet.has(preset.token)) count++
     }
     return count
@@ -438,7 +483,7 @@ export function SearchControls({
               className={
                 'filter-pill query-pill '
                 + token.kind
-                + (token.kind === 'excludedInNote' || token.kind === 'excludedDate' ? ' excluded' : '')
+                + (token.kind === 'excludedInNote' || token.kind === 'excludedDate' || token.kind === 'excludedTime' ? ' excluded' : '')
               }
               data-testid="query-pill"
               data-token={token.raw}
@@ -590,6 +635,53 @@ export function SearchControls({
                 type="button"
                 className="search-filter-op-btn"
                 data-testid="search-date-prefix"
+                data-filter-prefix={prefix}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const trimmed = value.trim()
+                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                  setFilterMenuOpen(false)
+                  pendingCaret.current = next.length
+                  update(next)
+                  input.current?.focus()
+                }}
+              >
+                {prefix}
+              </button>
+            ))}
+          </div>
+          <div className="search-filter-divider" />
+          <div className="sf-section-label">Activity</div>
+          <div className="sf-activity-grid" role="group" aria-label="Activity timeframe filters">
+            {ACTIVITY_FILTER_PRESETS.map((preset) => {
+              const isActive = activeTokenSet.has(preset.token)
+              return (
+                <button
+                  key={preset.token}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={isActive}
+                  className={'search-filter-chip' + (isActive ? ' active' : '')}
+                  data-testid="search-filter-option"
+                  data-filter-token={preset.token}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    update(toggleQueryToken(value, preset.token))
+                    input.current?.focus()
+                  }}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+          <div className="sf-ops-bar">
+            {(['created:', 'changed:', 'last-changed:', 'completed:'] as const).map((prefix) => (
+              <button
+                key={prefix}
+                type="button"
+                className="search-filter-op-btn"
+                data-testid="search-activity-prefix"
                 data-filter-prefix={prefix}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {

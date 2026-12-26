@@ -1,6 +1,7 @@
 import {
   isWorkspace,
   isWorkspaceDelta,
+  type AppSettings,
   type Attachment,
   type BacklinkEntry,
   type Command,
@@ -205,6 +206,24 @@ export async function saveTagColor(tag: string, color: string | null): Promise<R
   })
   if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to update tag color'))
   return (await response.json()) as Record<string, string>
+}
+
+export async function loadSettings(): Promise<AppSettings> {
+  const response = await fetch('/api/settings', { headers: { Accept: 'application/json' } })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load settings'))
+  const data: unknown = await response.json()
+  return data && typeof data === 'object' && !Array.isArray(data) ? (data as AppSettings) : {}
+}
+
+export async function saveSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+  const response = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to save settings'))
+  const data: unknown = await response.json()
+  return data && typeof data === 'object' && !Array.isArray(data) ? (data as AppSettings) : {}
 }
 
 export async function fetchLinkTitle(url: string): Promise<string | null> {

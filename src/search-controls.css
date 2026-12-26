@@ -298,6 +298,12 @@
   gap: 4px;
 }
 
+.sf-activity-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
 .search-filter-chip {
   display: inline-flex;
   align-items: center;
@@ -409,7 +415,8 @@
 .filter-pill.excludedTag,
 .filter-pill.excludedMention,
 .filter-pill.excludedCompletion,
-.filter-pill.excludedProperty {
+.filter-pill.excludedProperty,
+.filter-pill.excludedTime {
   text-decoration: line-through;
 }
 
@@ -603,4 +610,84 @@
   .app.open .wf-search-summary {
     left: 50%;
   }
+}
+
+/* Settings Modal */
+.wf-settings-modal {
+  width: min(440px, 94vw);
+  padding: 20px 22px 22px;
+  gap: 16px;
+}
+
+.wf-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--wf-text-primary);
+}
+
+.wf-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.wf-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-settings-label-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wf-settings-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wf-text-primary);
+}
+
+.wf-settings-desc {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--wf-text-tertiary);
+}
+
+.wf-settings-segment {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--wf-gray-100);
+}
+
+.wf-settings-segment-btn {
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wf-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.wf-settings-segment-btn:hover,
+.wf-settings-segment-btn:focus-visible {
+  color: var(--wf-text-primary);
+  background: transparent;
+}
+
+.wf-settings-segment-btn.active {
+  background: var(--wf-bg-primary);
+  color: var(--wf-text-sky);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
 }

@@ -1,6 +1,14 @@
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react'
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
-import { dateMarkMatchesQuery, type Query } from '../search'
+import {
+  dateMarkMatchesQuery,
+  findTextTermMatches,
+  matchesTextTerm,
+  resolveHighlightTerms,
+  type HighlightTerms,
+  type Query,
+  type TextTerm,
+} from '../search'
 import { referenceTitle, safeHref } from './richText'
 
 type VElement = {
@@ -80,7 +88,7 @@ function anchorForReference(
   placementByNode?: ReadonlyMap<NodeId, PlacementId>,
   onNavigate?: (nodeId: NodeId) => void,
   staticOnly = false,
-  searchQuery?: Query,
+  highlightTerms?: HighlightTerms,
 ): VElement {
   const title = referenceTitle(doc, mark, nodes)
   if (staticOnly) {
@@ -88,7 +96,7 @@ function anchorForReference(
   }
   const targetPlacementId = placementByNode?.get(mark.target)
   const lowerTitle = title.toLowerCase()
-  const matched = Boolean(searchQuery?.text.length && searchQuery.text.some(term => term && lowerTitle.includes(term)))
+  const matched = Boolean(highlightTerms?.textTerms.length && highlightTerms.textTerms.some(term => matchesTextTerm(lowerTitle, term)))
   const props: Record<string, unknown> = {
     className: 'internal-link' + (matched ? ' link-match' : ''),
     'data-testid': 'internal-link',
@@ -111,19 +119,12 @@ function anchorForReference(
   return { tag: 'a', props, children: [title] }
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function highlightTextSegment(text: string, terms: string[]): VChild[] {
+function highlightTextSegment(text: string, terms: readonly TextTerm[], fullText: string, segmentOffset: number): VChild[] {
   if (!text || !terms.length) return [text]
   const spans: Array<{ start: number; end: number }> = []
   for (const term of terms) {
-    if (!term) continue
-    const pattern = new RegExp(escapeRegExp(term), 'giu')
-    for (const match of text.matchAll(pattern)) {
-      const start = match.index
-      spans.push({ start, end: start + match[0].length })
+    for (const match of findTextTermMatches(text, term, fullText, segmentOffset)) {
+      spans.push(match)
     }
   }
   if (!spans.length) return [text]
@@ -314,7 +315,13 @@ export function buildPreviewNodes(
   }
   const points = [...boundaries].sort((a, b) => a - b)
   const children: VChild[] = []
-  const textTerms = searchQuery?.text ?? []
+  const docDates = searchQuery
+    ? doc.marks
+        .filter((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
+        .map((mark) => ({ date: mark.date, endDate: mark.endDate }))
+    : undefined
+  const highlightTerms = searchQuery ? resolveHighlightTerms(doc.text, searchQuery, 'text', docDates) : undefined
+  const textTerms = highlightTerms?.textTerms ?? []
   for (let index = 0; index < points.length - 1; index++) {
     const start = points[index]
     const end = points[index + 1]
@@ -341,7 +348,7 @@ export function buildPreviewNodes(
     if (reference) {
       if (start !== reference.start) continue
       const content = wrapCoveringFormats(
-        anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly, searchQuery),
+        anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly, highlightTerms),
         doc.marks,
         reference.start,
         reference.end,
@@ -353,7 +360,13 @@ export function buildPreviewNodes(
     if (dateMark) {
       if (start !== dateMark.start) continue
       const raw = doc.text.slice(dateMark.start, dateMark.end)
-      const matched = dateMarkMatchesQuery(dateMark, searchQuery)
+      const matched = highlightTerms
+        ? dateMarkMatchesQuery(dateMark, {
+            ...searchQuery!,
+            dateFilters: highlightTerms.dateFilters,
+            properties: highlightTerms.hasDateProperty ? ['hasDate'] : [],
+          })
+        : false
       const content = wrapCoveringFormats(
         dateElement(raw, dateMark, matched, onEditDate, onSearchDate, onRemoveDate, staticOnly),
         doc.marks,
@@ -369,9 +382,9 @@ export function buildPreviewNodes(
       const raw = doc.text.slice(tagMark.start, tagMark.end)
       const normalized = raw.slice(1).toLowerCase()
       const matched = Boolean(
-        (tagMark.kind === 'tag' && searchQuery?.tags.includes(normalized))
-        || (tagMark.kind === 'mention' && searchQuery?.mentions.includes(normalized))
-        || textTerms.some(term => raw.toLowerCase().includes(term)),
+        (tagMark.kind === 'tag' && highlightTerms?.tags.includes(normalized))
+        || (tagMark.kind === 'mention' && highlightTerms?.mentions.includes(normalized))
+        || textTerms.some(term => matchesTextTerm(raw.toLowerCase(), term)),
       )
       const content = wrapCoveringFormats(
         tagElement(raw, tagMark.kind, matched, onToggleTag, tagColors, onOpenTagColor),
@@ -384,7 +397,7 @@ export function buildPreviewNodes(
     }
 
     const segmentText = doc.text.slice(start, end)
-    const pieces = textTerms.length ? highlightTextSegment(segmentText, textTerms) : [segmentText]
+    const pieces = textTerms.length ? highlightTextSegment(segmentText, textTerms, doc.text, start) : [segmentText]
     for (const piece of pieces) {
       let content: VChild = piece
       for (const mark of active) {

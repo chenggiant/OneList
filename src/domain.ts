@@ -9,13 +9,39 @@ export type Mark =
   | { kind: 'date'; start: number; end: number; date: string; endDate?: string }
 
 export type RichText = { text: string; marks: Mark[] }
-export type LayoutMode = 'list' | 'board' | 'code'
+export type LayoutMode =
+  | 'list'
+  | 'numbered'
+  | 'todo'
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'paragraph'
+  | 'quote'
+  | 'divider'
+  | 'code'
+  | 'board'
+  | 'table'
 export type Node = {
   id: NodeId
   text: RichText
   note: RichText
   completedAt: string | null
   layoutMode: LayoutMode
+  createdAt?: string
+  updatedAt?: string
+}
+export type AppSettings = {
+  theme?: 'light' | 'dark' | 'system'
+  font?: 'sans' | 'serif' | 'mono'
+  density?: 'default' | 'compact' | 'comfortable'
+  dateFormat?: string
+  weekStart?: 'sunday' | 'monday'
+  imageThumbSize?: 'big' | 'small'
+  userName?: string
+  userEmail?: string
+  userInitials?: string
+  timeFormat?: '12h' | '24h'
 }
 export type Placement = {
   id: PlacementId

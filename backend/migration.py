@@ -10,6 +10,7 @@ from typing import Any
 
 from backend.backlinks import rebuild_all_backlinks
 from backend.graph import (
+    LAYOUT_MODES,
     ROOT_ID,
     VERSION,
     new_id,
@@ -134,6 +135,11 @@ SCHEMA_STATEMENTS = [
   color TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )""",
+    """CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)""",
 ]
 
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";"
@@ -151,6 +157,7 @@ REQUIRED_TABLES = {
     "attachments",
     "starred_items",
     "tag_colors",
+    "settings",
 }
 
 
@@ -184,11 +191,47 @@ def _is_legacy_schema(db: sqlite3.Connection, tables: set[str]) -> bool:
     return False
 
 
+def _nodes_has_layout_check(db: sqlite3.Connection) -> bool:
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
+    ).fetchone()
+    if not row or not row["sql"]:
+        return False
+    ddl = row["sql"].lower()
+    return "check" in ddl and "layout_mode" in ddl
+
+
+def _rebuild_nodes_without_layout_check(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE nodes__migrated (
+  id TEXT PRIMARY KEY,
+  text_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
+  note_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
+  completed_at TEXT NULL,
+  layout_mode TEXT NOT NULL DEFAULT 'list',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)"""
+    )
+    db.execute(
+        "INSERT INTO nodes__migrated(id, text_json, note_json, completed_at, layout_mode, created_at, updated_at) "
+        "SELECT id, text_json, note_json, completed_at, layout_mode, created_at, updated_at FROM nodes"
+    )
+    db.execute("DROP TABLE nodes")
+    db.execute("ALTER TABLE nodes__migrated RENAME TO nodes")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS nodes_title_lower_idx "
+        "ON nodes(lower(json_extract(text_json, '$.text')))"
+    )
+
+
 def _is_current(db: sqlite3.Connection) -> bool:
     tables = _tables(db)
     if not REQUIRED_TABLES <= tables:
         return False
     if _is_legacy_schema(db, tables):
+        return False
+    if _nodes_has_layout_check(db):
         return False
     if not db.execute("SELECT 1 FROM schema_versions WHERE version = ?", (VERSION,)).fetchone():
         return False
@@ -319,7 +362,7 @@ def _decode_legacy_node(row: sqlite3.Row, timestamp: str) -> dict[str, Any]:
     layout_mode = data.get(
         "layoutMode", data.get("layout_mode", data.get("layout", "list"))
     )
-    if layout_mode not in {"list", "board", "code"}:
+    if layout_mode not in LAYOUT_MODES:
         layout_mode = "list"
     created_at = data.get("createdAt", data.get("created_at"))
     if not isinstance(created_at, str):
@@ -569,13 +612,22 @@ def migrate(db: sqlite3.Connection) -> None:
         else:
             db.execute("RELEASE loomtree_migration")
         return
-    db.execute("BEGIN IMMEDIATE")
+    needs_layout_rebuild = not _is_legacy_schema(db, _tables(db)) and _nodes_has_layout_check(db)
+    if needs_layout_rebuild:
+        db.execute("PRAGMA foreign_keys = OFF")
     try:
-        _migrate(db)
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if needs_layout_rebuild:
+                _rebuild_nodes_without_layout_check(db)
+            _migrate(db)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    finally:
+        if needs_layout_rebuild:
+            db.execute("PRAGMA foreign_keys = ON")
 
 
 def connect_database(

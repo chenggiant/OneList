@@ -14,9 +14,12 @@ import {
   deleteStarred,
   loadTagColors,
   saveTagColor,
+  loadSettings,
+  saveSettings,
   fetchLinkTitle,
 } from './api'
 import {
+  type AppSettings,
   type Attachment,
   type BacklinkEntry,
   type Command,
@@ -52,6 +55,7 @@ import { beginPointerDrag, resolveDrop, type DragSelection } from './drag'
 import { deriveWorkspace } from './derived'
 import { SearchControls } from './SearchControls'
 import { Interchange } from './Interchange'
+import { SettingsModal } from './SettingsModal'
 import { ModalFrame } from './Modal'
 import {
   QuickJumpModal,
@@ -72,6 +76,35 @@ import './features.css'
 
 const EMPTY_ATTACHMENTS: readonly Attachment[] = []
 const EMPTY_BACKLINKS: readonly BacklinkEntry[] = []
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+const LAST_LINK_PARENT_KEY = 'onelist:lastLinkParent'
+
+const SLASH_LAYOUT_MODES: Partial<Record<SlashCommandId, LayoutMode>> = {
+  bullet: 'list',
+  numbered: 'numbered',
+  todo: 'todo',
+  h1: 'h1',
+  h2: 'h2',
+  h3: 'h3',
+  paragraph: 'paragraph',
+  quote: 'quote',
+  divider: 'divider',
+}
+
+function loadLastLinkParent(): PlacementId | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_LINK_PARENT_KEY)
+    return raw ? (raw as PlacementId) : null
+  } catch {
+    return null
+  }
+}
+
+function saveLastLinkParent(id: PlacementId): void {
+  try {
+    window.localStorage.setItem(LAST_LINK_PARENT_KEY, id)
+  } catch { /* ignore storage errors */ }
+}
 
 function parseHashRoute(hash: string): { placementId: PlacementId; hashQuery: string | null } {
   const raw = hash.replace(/^#\/?/, '')
@@ -287,6 +320,11 @@ type AppActions = {
   batchConvertToCodeBlock: () => void
   batchDeleteSelected: () => void
   clearSelection: () => void
+  zoomHome: () => void
+  zoomOut: () => void
+  toggleShowCompleted: () => void
+  toggleStarPage: () => void
+  returnFocusToOutline: () => void
 }
 
 function shortId(): string {
@@ -639,6 +677,27 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [optimisticSplits, setOptimisticSplits] = useState<OptimisticSplit[]>([])
   const optimisticSplitsRef = useRef<OptimisticSplit[]>([])
   const [rootId, setRootId] = useState<PlacementId>(getRoute())
+  const [historyState, setHistoryState] = useState<{ stack: PlacementId[]; index: number }>(() => {
+    const initialRoute = getRoute()
+    const initialCanonical = initialRoute === ('root-placement' as PlacementId)
+      ? db.initial.rootPlacementId
+      : (workspaceIndex(db.initial).placements.has(initialRoute) ? initialRoute : db.initial.rootPlacementId)
+    return { stack: [initialCanonical], index: 0 }
+  })
+  const historyStateRef = useRef(historyState)
+  historyStateRef.current = historyState
+  const [settings, setSettings] = useState<AppSettings>({})
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const moreMenuOpenRef = useRef(moreMenuOpen)
+  moreMenuOpenRef.current = moreMenuOpen
+  const moreMenuBtnRef = useRef<HTMLButtonElement>(null)
+  const moreMenuRef = useRef<HTMLDivElement>(null)
+  const [interchangeOpen, setInterchangeOpen] = useState(false)
+  const [lastLinkParentId, setLastLinkParentId] = useState<PlacementId | null>(() => loadLastLinkParent())
+  const lastLinkParentRef = useRef<PlacementId | null>(lastLinkParentId)
+  lastLinkParentRef.current = lastLinkParentId
+  const lastOutlineFocusRef = useRef<PlacementId | null>(null)
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null)
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
@@ -874,10 +933,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
   const pickerTotalItems = picker ? pickerItemCount(pickerCandidates.length, picker.query) : 0
   const activePickerIndex = picker && pickerTotalItems ? Math.min(picker.active, pickerTotalItems - 1) : 0
-  const defaultLinkParentId: PlacementId = root
-  const defaultLinkParentLabel = root === workspace.rootPlacementId
+  const rememberedLinkParent = lastLinkParentId
+    && (lastLinkParentId === workspace.rootPlacementId || derived.index.placements.has(lastLinkParentId))
+    ? lastLinkParentId
+    : null
+  const defaultLinkParentId: PlacementId = rememberedLinkParent ?? root
+  const defaultLinkParentPlacement = derived.index.placements.get(defaultLinkParentId)
+  const defaultLinkParentNode = defaultLinkParentId !== workspace.rootPlacementId && defaultLinkParentPlacement?.nodeId
+    ? effectiveNodes.get(defaultLinkParentPlacement.nodeId) ?? null
+    : null
+  const defaultLinkParentLabel = defaultLinkParentId === workspace.rootPlacementId
     ? 'Home'
-    : (rootNode?.text.text.trim() || 'Untitled')
+    : (defaultLinkParentNode?.text.text.trim() || 'Untitled')
   const placementsByIdRef = useRef(derived.index.placements)
   placementsByIdRef.current = derived.index.placements
   const effectiveNodesRef = useRef(effectiveNodes)
@@ -1334,6 +1401,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     loadAttachments().then(items => { if (active) setAttachments(items) }).catch(() => {})
     loadStarred().then(items => { if (active) setStarred(items) }).catch(() => {})
     loadTagColors().then(colors => { if (active) setTagColorMap(colors) }).catch(() => {})
+    loadSettings().then(loaded => { if (active) setSettings(loaded) }).catch(() => {})
     loadAllBacklinks().then(items => {
       if (!active) return
       setAllBacklinks(items)
@@ -1387,9 +1455,27 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setSelectedIds(new Set())
       selectionAnchorRef.current = null
     }
-    const syncPop = () => {
+    const syncPop = (event: PopStateEvent) => {
       syncHash()
       setQuery(getInitialQuery())
+      const nextRoute = getRoute()
+      const canonical = nextRoute === ('root-placement' as PlacementId)
+        ? current.current.rootPlacementId
+        : (workspaceIndex(current.current).placements.has(nextRoute) ? nextRoute : current.current.rootPlacementId)
+      const stateIdx = event.state && typeof event.state === 'object' && 'wfHistoryIndex' in event.state
+        ? (event.state as { wfHistoryIndex?: unknown }).wfHistoryIndex
+        : undefined
+      const cur = historyStateRef.current
+      if (typeof stateIdx === 'number' && stateIdx >= 0 && stateIdx < cur.stack.length) {
+        const next = { stack: cur.stack, index: stateIdx }
+        historyStateRef.current = next
+        setHistoryState(next)
+      } else if (cur.stack[cur.index] !== canonical) {
+        const nextStack = [...cur.stack.slice(0, cur.index + 1), canonical]
+        const next = { stack: nextStack, index: nextStack.length - 1 }
+        historyStateRef.current = next
+        setHistoryState(next)
+      }
     }
     window.addEventListener('hashchange', syncHash)
     window.addEventListener('popstate', syncPop)
@@ -1398,6 +1484,39 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       window.removeEventListener('popstate', syncPop)
     }
   }, [])
+
+  useEffect(() => {
+    const rootEl = document.documentElement
+    const applyTheme = () => {
+      const pref = settings.theme ?? 'light'
+      if (pref === 'system') {
+        const dark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
+        rootEl.dataset.theme = dark ? 'dark' : 'light'
+      } else {
+        rootEl.dataset.theme = pref
+      }
+    }
+    applyTheme()
+    rootEl.dataset.font = settings.font ?? 'sans'
+    rootEl.dataset.density = settings.density ?? 'default'
+    if (settings.theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    mq.addEventListener?.('change', applyTheme)
+    return () => mq.removeEventListener?.('change', applyTheme)
+  }, [settings.theme, settings.font, settings.density])
+
+  useEffect(() => {
+    if (!moreMenuOpen) return
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target
+      if (target instanceof globalThis.Node && (moreMenuRef.current?.contains(target) || moreMenuBtnRef.current?.contains(target))) {
+        return
+      }
+      setMoreMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [moreMenuOpen])
 
   function updateQuery(next: string | ((previous: string) => string)) {
     setQuery(previous => {
@@ -1427,7 +1546,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const key = event.key.toLowerCase()
       const mod = event.metaKey || event.ctrlKey
 
-      if ((mod && key === 'k') || (event.ctrlKey && !event.metaKey && event.key === ';')) {
+      if ((mod && !event.altKey && !event.shiftKey && key === 'k')
+        || (mod && !event.altKey && !event.shiftKey && (event.key === ';' || event.code === 'Semicolon'))) {
         const activeElement = document.activeElement instanceof Element ? document.activeElement : null
         if (mod && key === 'k' && activeElement?.closest('.selection-toolbar')) {
           return
@@ -1451,13 +1571,44 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         setQuickJumpOpen(previous => !previous)
         return
       }
+      if (mod && !event.altKey && !event.shiftKey && key === 'f') {
+        const hasDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]'))
+        if (!hasDialog) {
+          const searchInput = document.querySelector<HTMLInputElement>('[data-testid="search-input"]')
+          if (searchInput) {
+            event.preventDefault()
+            searchInput.focus()
+            searchInput.select()
+            return
+          }
+        }
+      }
       if (mod && (event.key === '/' || event.key === '?' || event.code === 'Slash')) {
         event.preventDefault()
         setShortcutsOpen(previous => !previous)
         return
       }
       if (event.key === 'Escape') {
+        const targetEl = event.target instanceof Element ? event.target : null
+        const inSearchInput = targetEl instanceof HTMLInputElement && targetEl.dataset.testid === 'search-input'
+        if (inSearchInput) {
+          const hasBlockingOverlay = Boolean(
+            document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open], [data-testid="search-filter-menu"], [data-testid="shortcuts-drawer"]'),
+          )
+          if (!hasBlockingOverlay) {
+            event.preventDefault()
+            targetEl.blur()
+            actionsRef.current?.returnFocusToOutline()
+            return
+          }
+        }
         if (event.defaultPrevented) return
+        if (moreMenuOpenRef.current) {
+          event.preventDefault()
+          setMoreMenuOpen(false)
+          moreMenuBtnRef.current?.focus()
+          return
+        }
         if (tagColorMenuRef.current) {
           event.preventDefault()
           setTagColorMenu(null)
@@ -1507,6 +1658,35 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const editable = activeElement?.closest('input, textarea, select, [contenteditable="true"]') ?? null
       const onNodeContent = Boolean(activeElement?.closest('[data-testid="node-content"]'))
       const onNodeNote = activeElement instanceof HTMLTextAreaElement && activeElement.dataset.testid === 'node-note'
+      const hasBlockingDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]'))
+
+      if (!hasBlockingDialog && (!editable || onNodeContent || onNodeNote)) {
+        if (mod && !event.altKey && !event.shiftKey && key === 'o') {
+          event.preventDefault()
+          actionsRef.current?.toggleShowCompleted()
+          return
+        }
+        if (mod && event.shiftKey && !event.altKey && (event.key === '8' || event.key === '*' || event.code === 'Digit8')) {
+          event.preventDefault()
+          actionsRef.current?.toggleStarPage()
+          return
+        }
+        if (mod && !event.altKey && !event.shiftKey && (event.key === "'" || event.code === 'Quote')) {
+          event.preventDefault()
+          actionsRef.current?.zoomHome()
+          return
+        }
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.metaKey && !event.ctrlKey && !event.altKey) || (event.altKey && !event.metaKey && !event.ctrlKey))
+          && (event.key === ',' || event.code === 'Comma')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.zoomOut()
+          return
+        }
+      }
 
       if (selectedIdsRef.current.size > 0 && (!editable || onNodeContent)) {
         if (mod && event.key === 'Enter') {
@@ -1552,15 +1732,29 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  function go(id: PlacementId, options: { clearQuery?: boolean } = {}) {
+  function go(id: PlacementId, options: { clearQuery?: boolean; fromHistory?: boolean } = {}) {
     typing.current.boundary()
     focusVersionRef.current += 1
-    const nextHash = '#/' + id
+    const canonicalId = id === ('root-placement' as PlacementId) ? current.current.rootPlacementId : id
+    if (!options.fromHistory) {
+      const cur = historyStateRef.current
+      if (cur.stack[cur.index] !== canonicalId) {
+        const nextStack = [...cur.stack.slice(0, cur.index + 1), canonicalId]
+        const nextState = { stack: nextStack, index: nextStack.length - 1 }
+        historyStateRef.current = nextState
+        setHistoryState(nextState)
+      }
+    }
+    const nextHash = '#/' + canonicalId
     const activeQuery = options.clearQuery ? '' : query
     const clean = location.pathname + cleanSearchWithQuery(activeQuery) + nextHash
     const currentHref = location.pathname + location.search + location.hash
-    if (clean !== currentHref) history.pushState(null, '', clean)
-    setRootId(id)
+    if (clean !== currentHref) {
+      const statePayload = { wfHistoryIndex: historyStateRef.current.index }
+      if (options.fromHistory) history.replaceState(statePayload, '', clean)
+      else history.pushState(statePayload, '', clean)
+    }
+    setRootId(canonicalId)
     setEditingPlacementId(null)
     setCreatedInSearchIds(currentIds => currentIds.size ? new Set() : currentIds)
     setPicker(null)
@@ -1571,6 +1765,67 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setSelectedIds(new Set())
     selectionAnchorRef.current = null
     if (window.innerWidth <= 760) setSidebarOpen(false)
+  }
+
+  function navigateBack() {
+    const cur = historyStateRef.current
+    if (cur.index <= 0) return
+    const latestIndex = workspaceIndex(current.current)
+    let targetIdx = cur.index - 1
+    while (targetIdx >= 0) {
+      const candidate = cur.stack[targetIdx]
+      if (candidate === current.current.rootPlacementId || latestIndex.placements.has(candidate)) {
+        const next = { stack: cur.stack, index: targetIdx }
+        historyStateRef.current = next
+        setHistoryState(next)
+        go(candidate, { fromHistory: true })
+        return
+      }
+      targetIdx -= 1
+    }
+    const fallback = { stack: [current.current.rootPlacementId], index: 0 }
+    historyStateRef.current = fallback
+    setHistoryState(fallback)
+    go(current.current.rootPlacementId, { fromHistory: true })
+  }
+
+  function navigateForward() {
+    const cur = historyStateRef.current
+    if (cur.index >= cur.stack.length - 1) return
+    const latestIndex = workspaceIndex(current.current)
+    let targetIdx = cur.index + 1
+    while (targetIdx < cur.stack.length) {
+      const candidate = cur.stack[targetIdx]
+      if (candidate === current.current.rootPlacementId || latestIndex.placements.has(candidate)) {
+        const next = { stack: cur.stack, index: targetIdx }
+        historyStateRef.current = next
+        setHistoryState(next)
+        go(candidate, { fromHistory: true })
+        return
+      }
+      targetIdx += 1
+    }
+  }
+
+  function rememberLinkParent(parentId: PlacementId) {
+    lastLinkParentRef.current = parentId
+    setLastLinkParentId(parentId)
+    saveLastLinkParent(parentId)
+  }
+
+  async function handleUpdateSettings(patch: Partial<AppSettings>) {
+    let previousSettings: AppSettings | null = null
+    setSettings(previous => {
+      previousSettings = previous
+      return { ...previous, ...patch }
+    })
+    try {
+      const updated = await saveSettings(patch)
+      setSettings(updated)
+    } catch (caught) {
+      if (previousSettings) setSettings(previousSettings)
+      setError(caught instanceof Error ? caught.message : 'Unable to save settings')
+    }
   }
 
   function showToast(message: string) {
@@ -1701,8 +1956,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     updateQuery('')
     setEditingPlacementId(null)
     setRootId(imported.rootPlacementId)
+    const resetHistory = { stack: [imported.rootPlacementId], index: 0 }
+    historyStateRef.current = resetHistory
+    setHistoryState(resetHistory)
     setError('')
-    history.replaceState(null, '', '#/' + imported.rootPlacementId)
+    history.replaceState({ wfHistoryIndex: 0 }, '', '#/' + imported.rootPlacementId)
     loadAttachments().then(setAttachments).catch(() => {})
     loadAllBacklinks().then(setAllBacklinks).catch(() => {})
     loadStarred().then(setStarred).catch(() => {})
@@ -2174,6 +2432,25 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       commit(
         commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
         { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+      )
+      return
+    }
+    const targetLayoutMode = SLASH_LAYOUT_MODES[commandId]
+    if (targetLayoutMode && sourceNode) {
+      const nextMode: LayoutMode = targetLayoutMode === 'list'
+        ? 'list'
+        : (sourceNode.layoutMode === targetLayoutMode ? 'list' : targetLayoutMode)
+      const version = ++localVersion.current
+      setPendingLayoutMode(sourceNode.id, nextMode, version)
+      setPendingFocus({ placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' })
+      const commands: Command[] = [
+        ...(editCmd ? [editCmd] : []),
+        { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: nextMode },
+      ]
+      commit(
+        commands.length > 1 ? { op: 'batch', commands, beforeCursor: slashBeforeCursor } : commands[0],
+        { placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' },
+        { focusSelection: { start: cleanedLength, end: cleanedLength } },
       )
       return
     }
@@ -2675,6 +2952,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
     }
     if (!commands.length) return
+    if (!allCompleted && !showCompleted) {
+      showToast(IS_MAC ? 'Completed item hidden (⌘O to show)' : 'Completed item hidden (Ctrl+O to show)')
+    }
     const anchorId = rows[0].placement.id
     commit(
       commands.length > 1
@@ -2958,6 +3238,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!picker) return
     const sourceNode = effectiveNodeById(picker.nodeId)
     if (!sourceNode) return
+    const targetPlacementId = placementByNode.get(target.id)
+    const targetParentId = targetPlacementId
+      ? derived.index.placements.get(targetPlacementId)?.parentPlacementId
+      : null
+    if (targetParentId) rememberLinkParent(targetParentId)
     const end = Math.max(picker.tokenStart, Math.min(picker.tokenEnd, sourceNode.text.text.length))
     const inserted = insertReference(sourceNode.text, picker.tokenStart, end, target.id, target.text.text || 'Untitled')
     const doc = reconcileWithCurrent(inserted.doc)
@@ -2990,6 +3275,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!trigger || !title) return
     const sourceNode = effectiveNodeById(trigger.nodeId)
     if (!sourceNode) return
+    rememberLinkParent(parentPlacementId)
     const newNodeId = shortId() as NodeId
     const newPlacementId = shortId() as PlacementId
     const lastChild = children(current.current, parentPlacementId).at(-1)
@@ -3610,7 +3896,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
 
     if (dateSuggest && dateSuggest.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
-      if (event.key === 'Tab' && !event.shiftKey) {
+      if ((event.key === 'Tab' || event.key === 'Enter') && !event.shiftKey && !event.altKey) {
         event.preventDefault()
         acceptDateSuggestion(dateSuggest)
         return
@@ -3619,9 +3905,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         event.preventDefault()
         setDateSuggest(null)
         return
-      }
-      if (event.key === 'Enter') {
-        setDateSuggest(null)
       }
     }
 
@@ -3654,7 +3937,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return
     }
 
-    if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    if (
+      event.shiftKey
+      && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+      && ((event.altKey && !event.metaKey && !event.ctrlKey) || (event.metaKey && !event.altKey && !event.ctrlKey))
+    ) {
       event.preventDefault()
       const latest = effectiveWorkspace
       const parentId = placement.parentPlacementId ?? latest.rootPlacementId
@@ -3673,12 +3960,58 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return
     }
 
-    if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowRight') {
+    if (
+      (event.metaKey || event.ctrlKey)
+      && !event.shiftKey
+      && !event.altKey
+      && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+    ) {
+      event.preventDefault()
+      const hasKids = children(effectiveWorkspace, placement.id).length > 0
+      if (hasKids) {
+        const wantCollapsed = event.key === 'ArrowUp'
+        if (placement.collapsed !== wantCollapsed) {
+          commit(
+            { op: 'setCollapsed', placementId: placement.id, value: wantCollapsed },
+            { placementId: placement.id, start: selection.start, end: selection.end, target: 'content' },
+            { focusSelection: { start: selection.start, end: selection.end } },
+          )
+        }
+      }
+      return
+    }
+
+    if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === ' ' || event.code === 'Space')) {
+      event.preventDefault()
+      const hasKids = children(effectiveWorkspace, placement.id).length > 0
+      if (hasKids) {
+        commit(
+          { op: 'setCollapsed', placementId: placement.id, value: !placement.collapsed },
+          { placementId: placement.id, start: selection.start, end: selection.end, target: 'content' },
+          { focusSelection: { start: selection.start, end: selection.end } },
+        )
+      }
+      return
+    }
+
+    if (
+      !event.shiftKey
+      && (
+        (event.altKey && !event.metaKey && !event.ctrlKey && (event.key === 'ArrowRight' || event.key === '.' || event.code === 'Period'))
+        || (event.metaKey && !event.ctrlKey && !event.altKey && (event.key === '.' || event.code === 'Period'))
+      )
+    ) {
       event.preventDefault()
       go(placement.id)
       return
     }
-    if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowLeft') {
+    if (
+      !event.shiftKey
+      && (
+        (event.altKey && !event.metaKey && !event.ctrlKey && (event.key === 'ArrowLeft' || event.key === ',' || event.code === 'Comma'))
+        || (event.metaKey && !event.ctrlKey && !event.altKey && (event.key === ',' || event.code === 'Comma'))
+      )
+    ) {
       if (root !== workspace.rootPlacementId) {
         event.preventDefault()
         go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)
@@ -3723,6 +4056,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
+      if (!node.completedAt && !showCompleted) {
+        showToast(IS_MAC ? 'Completed item hidden (⌘O to show)' : 'Completed item hidden (Ctrl+O to show)')
+      }
       commit({ op: 'toggleCompleted', nodeId: node.id }, { placementId: placement.id, start: selection.start, end: selection.start, target: 'content' })
       return
     }
@@ -4198,6 +4534,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     deleteAllMirrors: confirmDeleteAll,
     toggleCompleteRow: row => {
       setMirrorMenuFor(null)
+      const currentNode = effectiveNodeById(row.node.id) ?? row.node
+      if (!currentNode.completedAt && !showCompleted) {
+        showToast(IS_MAC ? 'Completed item hidden (⌘O to show)' : 'Completed item hidden (Ctrl+O to show)')
+      }
       commit({ op: 'toggleCompleted', nodeId: row.node.id }, { placementId: row.placement.id, start: 0, end: 0 })
     },
     toggleLayoutRow: row => {
@@ -4243,6 +4583,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     },
     rowFocus: placementId => {
       focusVersionRef.current += 1
+      lastOutlineFocusRef.current = placementId
       setEditingPlacementId(placementId)
     },
     rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
@@ -4273,6 +4614,31 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     batchConvertToCodeBlock,
     batchDeleteSelected,
     clearSelection,
+    zoomHome: () => {
+      if (root !== workspace.rootPlacementId) go(workspace.rootPlacementId)
+    },
+    zoomOut: () => {
+      if (root !== workspace.rootPlacementId) {
+        go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)
+      }
+    },
+    toggleShowCompleted: () => {
+      setShowCompleted(previous => {
+        const next = !previous
+        saveShowCompleted(next)
+        return next
+      })
+    },
+    toggleStarPage: () => { void toggleStarPage() },
+    returnFocusToOutline: () => {
+      const preferredId = lastOutlineFocusRef.current
+      const rows = baseRows
+      const target = (preferredId ? rows.find(r => r.placement.id === preferredId) : undefined) ?? rows[0]
+      if (target) {
+        const textLen = (effectiveNodeById(target.node.id) ?? target.node).text.text.length
+        setPendingFocus({ placementId: target.placement.id, start: textLen, end: textLen, target: 'content' })
+      }
+    },
   }
 
   const activePath = useMemo(
@@ -4476,17 +4842,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                           </span>
                         </a>
                       )}
-                      {!isEditing && isSearch && (
+                      {!isEditing && (
                         <button
                           type="button"
                           className="wf-star-action"
-                          data-testid="starred-rename-button"
+                          data-testid={isSearch ? 'starred-rename-button' : 'starred-page-rename-button'}
                           aria-label={`Rename ${displayTitle}`}
-                          title="Rename starred search"
+                          title={isSearch ? 'Rename starred search' : 'Rename starred page'}
                           onClick={event => {
                             event.stopPropagation()
                             setEditingStarId(star.id)
-                            setEditingStarLabel(star.label || star.query)
+                            setEditingStarLabel(star.label || (isSearch ? star.query : scopeLabel))
                           }}
                         >
                           <Icon name="edit" size={12} />
@@ -4570,12 +4936,24 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           <button
             type="button"
             className="wf-icon-btn"
+            data-testid="nav-back"
             aria-label="Back"
             title="Back"
-            disabled={root === workspace.rootPlacementId}
-            onClick={() => go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)}
+            disabled={historyState.index <= 0}
+            onClick={navigateBack}
           >
             <Icon name="left" size={16} />
+          </button>
+          <button
+            type="button"
+            className="wf-icon-btn"
+            data-testid="nav-forward"
+            aria-label="Forward"
+            title="Forward"
+            disabled={historyState.index >= historyState.stack.length - 1}
+            onClick={navigateForward}
+          >
+            <Icon name="right" size={16} />
           </button>
           <nav className="crumbs" data-testid="breadcrumbs" aria-label="Breadcrumbs">
             <a
@@ -4661,7 +5039,91 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           >
             <Icon name="keyboard" size={17} />
           </button>
-          <Interchange onImported={handleImported} />
+          <Interchange
+            open={interchangeOpen}
+            onOpenChange={setInterchangeOpen}
+            onImported={handleImported}
+          />
+          <div className="wf-more-menu-wrap">
+            <button
+              ref={moreMenuBtnRef}
+              type="button"
+              className={'wf-icon-btn' + (moreMenuOpen ? ' active' : '')}
+              data-testid="more-menu-button"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              aria-label="More options"
+              title="More options"
+              onClick={() => setMoreMenuOpen(previous => !previous)}
+            >
+              <Icon name="moreVertical" size={17} />
+            </button>
+            {moreMenuOpen && (
+              <div
+                ref={moreMenuRef}
+                className="wf-more-menu"
+                role="menu"
+                aria-label="More options"
+                data-testid="more-menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-settings"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setSettingsOpen(true)
+                  }}
+                >
+                  <Icon name="sliders" size={14} />
+                  <span>Settings</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-interchange"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setInterchangeOpen(true)
+                  }}
+                >
+                  <Icon name="download" size={14} />
+                  <span>Import &amp; Export…</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-shortcuts"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setShortcutsOpen(previous => !previous)
+                  }}
+                >
+                  <Icon name="keyboard" size={14} />
+                  <span>Keyboard shortcuts</span>
+                </button>
+                <hr className="wf-more-menu-sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="wf-more-menu-item"
+                  data-testid="more-menu-completed"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    const next = !showCompleted
+                    setShowCompleted(next)
+                    saveShowCompleted(next)
+                  }}
+                >
+                  <Icon name="check" size={14} />
+                  <span>{showCompleted ? 'Hide completed' : 'Show completed'}</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
       {error && (
@@ -4914,6 +5376,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       />
     )}
     {shortcutsOpen && <ShortcutsDrawer onClose={() => setShortcutsOpen(false)} />}
+    {settingsOpen && (
+      <SettingsModal
+        settings={settings}
+        onUpdate={patch => void handleUpdateSettings(patch)}
+        onClose={() => {
+          setSettingsOpen(false)
+          requestAnimationFrame(() => moreMenuBtnRef.current?.focus())
+        }}
+      />
+    )}
     {lightboxAttachment && (
       <ImageLightbox
         attachment={lightboxAttachment}

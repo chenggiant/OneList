@@ -4,8 +4,11 @@ import { performance } from 'node:perf_hooks'
 import {
   dateMarkMatchesQuery,
   extractTokens,
+  findTextTermMatches,
   highlight,
+  matchesTextTerm,
   parseQuery,
+  resolveHighlightTerms,
   searchRows,
   suggestionsFor,
   toggleQueryToken,
@@ -471,4 +474,208 @@ test('nested > search ancestor stack isolates sibling branches accurately', () =
   assert.deepEqual([...searchRows(workspace, 'home', 'BranchA > #x').hits], ['pa1x'])
   assert.deepEqual([...searchRows(workspace, 'home', 'BranchB > #x').hits], ['pb1'])
   assert.deepEqual([...searchRows(workspace, 'home', 'SubA > BranchB').hits], [])
+})
+
+test('unquoted terms match word-prefix boundaries while quoted terms match exact substrings', () => {
+  const nodes = [
+    makeNode('read', 'read book'),
+    makeNode('hyphen', 'my-re task'),
+    makeNode('fire', 'catch fire'),
+    makeNode('story', 'story time'),
+    makeNode('cafe', 'my-café latte'),
+    makeNode('decaf', 'decafé drink'),
+    makeNode('cjk', '明天今天计划'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('p-read', 'home', 'read', 'a'),
+    makePlacement('p-hyphen', 'home', 'hyphen', 'b'),
+    makePlacement('p-fire', 'home', 'fire', 'c'),
+    makePlacement('p-story', 'home', 'story', 'd'),
+    makePlacement('p-cafe', 'home', 'cafe', 'e'),
+    makePlacement('p-decaf', 'home', 'decaf', 'f'),
+    makePlacement('p-cjk', 'home', 'cjk', 'g'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+
+  // Unquoted `re` matches word starts (`read`, `my-re`), NOT `fire`
+  assert.deepEqual([...searchRows(workspace, 'home', 're').hits], ['p-read', 'p-hyphen'])
+  // Quoted `"re"` matches exact substring anywhere, including `fire`
+  assert.deepEqual([...searchRows(workspace, 'home', '"re"').hits], ['p-read', 'p-hyphen', 'p-fire'])
+  // Quoted phrase across word boundary
+  assert.deepEqual([...searchRows(workspace, 'home', '"ry ti"').hits], ['p-story'])
+  // Accented Unicode word-prefix boundary
+  assert.deepEqual([...searchRows(workspace, 'home', 'café').hits], ['p-cafe'])
+  assert.deepEqual([...searchRows(workspace, 'home', '"café"').hits], ['p-cafe', 'p-decaf'])
+  // CJK unquoted fallback matches within continuous CJK text
+  assert.deepEqual([...searchRows(workspace, 'home', '今天').hits], ['p-cjk'])
+
+  // Unquoted exclusion `-re` keeps `fire` while excluding `read` and `my-re`
+  const exclUnquoted = searchRows(workspace, 'home', '-re').hits
+  assert.equal(exclUnquoted.has('p-fire'), true)
+  assert.equal(exclUnquoted.has('p-read'), false)
+  assert.equal(exclUnquoted.has('p-hyphen'), false)
+
+  // Quoted exclusion `-"re"` excludes `fire` too
+  const exclQuoted = searchRows(workspace, 'home', '-"re"').hits
+  assert.equal(exclQuoted.has('p-fire'), false)
+  assert.equal(exclQuoted.has('p-read'), false)
+  assert.equal(exclQuoted.has('p-story'), true)
+
+  assert.equal(matchesTextTerm('catch fire', { value: 're', exact: false }), false)
+  assert.equal(matchesTextTerm('catch fire', { value: 're', exact: true }), true)
+  assert.equal(matchesTextTerm('my-re', { value: 're', exact: false }), true)
+})
+
+test('quoted exclusions and quoted in:note: operators tokenize as single tokens', () => {
+  const q1 = parseQuery('alpha -"foo bar" beta')
+  assert.equal(q1.tokens.length, 3)
+  assert.deepEqual(q1.tokens[1], {
+    raw: '-"foo bar"',
+    value: 'foo bar',
+    kind: 'excluded',
+    start: 6,
+    end: 16,
+  })
+  assert.deepEqual(q1.excluded, ['foo bar'])
+  assert.deepEqual(q1.excludedTerms, [{ value: 'foo bar', exact: true }])
+  assert.equal(removeQueryToken('alpha -"foo bar" beta', 1), 'alpha beta')
+
+  const q2 = parseQuery('in:note:"meeting agenda" -in:note:"secret plan"')
+  assert.equal(q2.tokens.length, 2)
+  assert.equal(q2.tokens[0].kind, 'inNote')
+  assert.equal(q2.tokens[0].raw, 'in:note:"meeting agenda"')
+  assert.equal(q2.tokens[0].value, 'meeting agenda')
+  assert.equal(q2.tokens[1].kind, 'excludedInNote')
+  assert.equal(q2.tokens[1].raw, '-in:note:"secret plan"')
+  assert.equal(q2.tokens[1].value, 'secret plan')
+
+  const workspace = makeWorkspace(
+    [
+      makeNode('n1', 'Weekly sync', 'Review meeting agenda items'),
+      makeNode('n2', 'meeting agenda in title', 'ordinary note'),
+      makeNode('n3', 'Other sync', 'meeting agenda with secret plan'),
+      makeNode('n4', 'Note fire', 'catch fire'),
+      makeNode('n5', 'Note read', 'read fast'),
+    ],
+    [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p1', 'home', 'n1', 'a'),
+      makePlacement('p2', 'home', 'n2', 'b'),
+      makePlacement('p3', 'home', 'n3', 'c'),
+      makePlacement('p4', 'home', 'n4', 'd'),
+      makePlacement('p5', 'home', 'n5', 'e'),
+    ],
+  )
+
+  assert.deepEqual([...searchRows(workspace, 'home', 'in:note:"meeting agenda"').hits], ['p1', 'p3'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'in:note:"meeting agenda" -in:note:"secret plan"').hits], ['p1'])
+  assert.deepEqual([...searchRows(workspace, 'home', '-"meeting agenda"').hits], ['p4', 'p5'])
+  // Unquoted in:note: uses word-prefix matching
+  assert.deepEqual([...searchRows(workspace, 'home', 'in:note:re').hits], ['p1', 'p5'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'in:note:"re"').hits], ['p1', 'p3', 'p4', 'p5'])
+})
+
+test('timestamp timeframe operators (created:, changed:/last-changed:, completed:) support relative windows, named periods, ISO dates, ranges, and negation', () => {
+  // Fixed UTC anchor: Saturday 2026-12-26T12:00:00Z
+  const NOW = new Date('2026-12-26T12:00:00Z')
+  const makeTimedNode = (id, text, { createdAt, updatedAt, completedAt = null }) => ({
+    ...makeNode(id, text, '', completedAt),
+    createdAt,
+    updatedAt,
+  })
+  const nodes = [
+    makeTimedNode('recent', 'Recent edit', {
+      createdAt: '2026-12-10T10:00:00Z',
+      updatedAt: '2026-12-26T11:30:00Z', // 30m ago
+    }),
+    makeTimedNode('today', 'Created today', {
+      createdAt: '2026-12-26T02:00:00Z', // 10h ago
+      updatedAt: '2026-12-26T02:00:00Z',
+    }),
+    makeTimedNode('yesterday', 'Done yesterday', {
+      createdAt: '2026-12-24T12:00:00Z', // 2d ago
+      updatedAt: '2026-12-25T15:00:00Z', // yesterday
+      completedAt: '2026-12-25T15:00:00Z',
+    }),
+    makeTimedNode('lastWeek', 'Last week item', {
+      createdAt: '2026-12-15T09:00:00Z', // last week (Sun Dec 13 - Sat Dec 19)
+      updatedAt: '2026-12-16T09:00:00Z',
+      completedAt: '2026-12-16T09:00:00Z',
+    }),
+    makeTimedNode('ancient', 'Old archive', {
+      createdAt: '2025-06-01T00:00:00Z',
+      updatedAt: '2025-06-01T00:00:00Z',
+    }),
+    makeNode('noTs', 'Missing timestamps'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('p-recent', 'home', 'recent', 'a'),
+    makePlacement('p-today', 'home', 'today', 'b'),
+    makePlacement('p-yesterday', 'home', 'yesterday', 'c'),
+    makePlacement('p-lastWeek', 'home', 'lastWeek', 'd'),
+    makePlacement('p-ancient', 'home', 'ancient', 'e'),
+    makePlacement('p-noTs', 'home', 'noTs', 'f'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+
+  assert.deepEqual([...searchRows(workspace, 'home', 'changed:1h', { now: NOW }).hits], ['p-recent'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'last-changed:1h', { now: NOW }).hits], ['p-recent'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'changed:24h', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:7d', { now: NOW }).hits], ['p-today', 'p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:2w', { now: NOW }).hits], ['p-today', 'p-yesterday', 'p-lastWeek'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:1m', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday', 'p-lastWeek'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:1y', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday', 'p-lastWeek'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:2y', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday', 'p-lastWeek', 'p-ancient'])
+
+  // Named calendar windows
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:today', { now: NOW }).hits], ['p-today'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'changed:yesterday', { now: NOW }).hits], ['p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'changed:this-week', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'changed:last-week', { now: NOW }).hits], ['p-lastWeek'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:this-month', { now: NOW }).hits], ['p-recent', 'p-today', 'p-yesterday', 'p-lastWeek'])
+
+  // Explicit ISO date and range
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:2026-12-15', { now: NOW }).hits], ['p-lastWeek'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'created:2026-12-10..2026-12-20', { now: NOW }).hits], ['p-recent', 'p-lastWeek'])
+
+  // completed: reveals completed items even when showCompleted=false
+  assert.deepEqual([...searchRows(workspace, 'home', 'completed:24h', { now: NOW, showCompleted: false }).hits], ['p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'completed:7d', { now: NOW, showCompleted: false }).hits], ['p-yesterday'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'completed:1m', { now: NOW, showCompleted: false }).hits], ['p-yesterday', 'p-lastWeek'])
+
+  // Negation
+  const notChanged7d = searchRows(workspace, 'home', '-changed:7d', { now: NOW }).hits
+  assert.deepEqual([...notChanged7d], ['p-lastWeek', 'p-ancient', 'p-noTs'])
+  assert.equal(parseQuery('-changed:7d', NOW).tokens[0].kind, 'excludedTime')
+  assert.equal(parseQuery('created:7d', NOW).tokens[0].kind, 'time')
+})
+
+test('clause-scoped highlighting respects word-prefix vs quoted terms and avoids OR / > ancestor leakage', () => {
+  // Word-prefix vs quoted in highlight()
+  const prefixParts = highlight('fire read my-re', 're')
+  assert.deepEqual(prefixParts.filter(p => p.hit).map(p => p.text), ['re', 're'])
+  assert.equal(prefixParts[0].text, 'fire ')
+  assert.equal(prefixParts[0].hit, false)
+
+  const exactParts = highlight('fire read my-re', '"re"')
+  assert.deepEqual(exactParts.filter(p => p.hit).map(p => p.text), ['re', 're', 're'])
+
+  // Nested > search: leaf row does not highlight ancestor-only terms; ancestor row highlights ancestor terms
+  const nestedQuery = parseQuery('Projects > @sam')
+  const leafParts = highlight('Review Projects @sam', nestedQuery)
+  assert.deepEqual(leafParts.filter(p => p.hit).map(p => p.text), ['@sam'])
+  const ancestorParts = highlight('Projects', nestedQuery)
+  assert.deepEqual(ancestorParts.filter(p => p.hit).map(p => p.text), ['Projects'])
+
+  // OR search: only matching branch's terms are highlighted
+  const orQuery = parseQuery('alpha #p1 OR beta #p2')
+  const orParts = highlight('alpha beta #p1', orQuery)
+  assert.deepEqual(orParts.filter(p => p.hit).map(p => p.text), ['alpha', '#p1'])
+
+  // Segment-offset boundary check prevents false word-prefix highlights inside bold/mark slices
+  assert.deepEqual(findTextTermMatches('fire', { value: 'fi', exact: false }, 'myfire', 2), [])
+  assert.deepEqual(findTextTermMatches('read', { value: 're', exact: false }, 'my-read', 3), [{ start: 0, end: 2 }])
+  assert.deepEqual(resolveHighlightTerms('Review Projects @sam', nestedQuery, 'text').textTerms, [])
 })

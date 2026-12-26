@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from 'react'
 import type { Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
-import { CrumbChevron, Icon } from './icons'
+import { CrumbChevron, Icon, type Glyph } from './icons'
 import { trapTabKey } from './Modal'
 import { path } from './workspace'
 
@@ -145,9 +145,12 @@ export function QuickJumpModal({
 
   const candidates = useMemo<JumpCandidate[]>(() => {
     const q = term.trim().toLowerCase()
-    const starredPageIds = new Set(
-      starred.filter(s => s.kind === 'page' && s.placementId).map(s => s.placementId as PlacementId),
-    )
+    const starredPageById = new Map<PlacementId, StarredItem>()
+    for (const item of starred) {
+      if (item.kind === 'page' && item.placementId) {
+        starredPageById.set(item.placementId, item)
+      }
+    }
 
     const searchEntries: JumpCandidate[] = starred
       .filter(s => s.kind === 'search')
@@ -190,25 +193,59 @@ export function QuickJumpModal({
         || (entry.kind === 'search' && entry.star.query.toLowerCase().includes(q)),
     )
 
-    const matchedPages: JumpCandidate[] = []
+    const matchRank = (text: string): number => {
+      const lower = text.toLowerCase()
+      if (!lower.includes(q)) return 99
+      if (lower === q) return 0
+      if (lower.startsWith(q)) return 1
+      if (lower.includes(' ' + q)) return 2
+      return 3
+    }
+
+    const scoredPages: Array<{ candidate: Extract<JumpCandidate, { kind: 'page' }>; score: number }> = []
     for (const placement of workspace.placements) {
-      if (placement.kind === 'root' || !placement.nodeId) continue
+      const star = starredPageById.get(placement.id)
+      if (placement.kind === 'root' || !placement.nodeId) {
+        if (!star) continue
+        const label = star.label || 'Home'
+        const score = Math.min(matchRank(label), matchRank('Home'))
+        if (score >= 99) continue
+        scoredPages.push({
+          candidate: {
+            key: `page:${placement.id}`,
+            kind: 'page',
+            placementId: placement.id,
+            title: label,
+            breadcrumbs: ['Home'],
+            starred: true,
+          },
+          score,
+        })
+        continue
+      }
       const node = nodes.get(placement.nodeId)
       if (!node) continue
-      const title = node.text.text || 'Untitled'
-      if (!title.toLowerCase().includes(q)) continue
+      const rawTitle = node.text.text || 'Untitled'
+      const starLabel = star?.label?.trim() || ''
+      const score = Math.min(matchRank(rawTitle), starLabel ? matchRank(starLabel) : 99)
+      if (score >= 99) continue
       const crumbs = buildBreadcrumbs(workspace, nodes, placement.parentPlacementId)
-      matchedPages.push({
-        key: `page:${placement.id}`,
-        kind: 'page',
-        placementId: placement.id,
-        title,
-        breadcrumbs: crumbs.length ? crumbs : ['Home'],
-        starred: starredPageIds.has(placement.id),
+      scoredPages.push({
+        candidate: {
+          key: `page:${placement.id}`,
+          kind: 'page',
+          placementId: placement.id,
+          title: starLabel || rawTitle,
+          breadcrumbs: crumbs.length ? crumbs : ['Home'],
+          starred: Boolean(star),
+        },
+        score,
       })
-      if (matchedPages.length >= 25) break
     }
-    matchedPages.sort((a, b) => Number(b.kind === 'page' && b.starred) - Number(a.kind === 'page' && a.starred))
+    scoredPages.sort(
+      (a, b) => Number(b.candidate.starred) - Number(a.candidate.starred) || a.score - b.score,
+    )
+    const matchedPages: JumpCandidate[] = scoredPages.slice(0, 25).map(entry => entry.candidate)
     return [...matchedSearches, ...matchedPages]
   }, [term, workspace, nodes, starred])
 
@@ -371,18 +408,26 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'New sibling / split node', keys: enter },
         { label: 'Indent node', keys: 'Tab' },
         { label: 'Outdent node', keys: `${shift}${sep}Tab` },
+        { label: 'Move bullet up / down', keys: mac ? `${shift}${sep}${mod}${sep}↑ / ↓` : `${alt}${shift}↑ / ↓` },
+        { label: 'Collapse / expand bullet', keys: `${mod}${sep}↑ / ↓` },
+        { label: 'Toggle collapse', keys: 'Ctrl+Space' },
         { label: 'Add / exit note', keys: `${shift}${sep}${enter}` },
         { label: 'Complete / uncomplete', keys: `${mod}${sep}${enter}` },
+        { label: 'Show / hide completed', keys: `${mod}${sep}O` },
         { label: 'Undo / Redo', keys: `${mod}${sep}Z / ${shift}${sep}${mod}${sep}Z` },
       ],
     },
     {
       title: 'Navigation & Search',
       items: [
-        { label: 'Jump to menu', keys: `${mod}${sep}K` },
+        { label: 'Jump to menu', keys: `${mod}${sep}K / ${mod}${sep};` },
+        { label: 'Search outline', keys: `${mod}${sep}F` },
+        { label: 'Zoom in on bullet', keys: `${mac ? mod : alt}${sep}.` },
+        { label: 'Zoom out to parent', keys: `${mac ? mod : alt}${sep},` },
+        { label: 'Go to Home', keys: `${mod}${sep}'` },
+        { label: 'Star / unstar current page', keys: `${mod}${sep}${shift}${sep}8` },
         { label: 'Toggle shortcuts drawer', keys: `${mod}${sep}/` },
         { label: 'Move between bullets', keys: '↑ / ↓' },
-        { label: 'Zoom in (click bullet)', keys: 'Click •' },
         { label: 'Filter by tag (click tag)', keys: 'Click #tag' },
       ],
     },
@@ -391,7 +436,7 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
       items: [
         { label: 'Insert internal link', keys: '[[' },
         { label: 'Mirror from existing node', keys: '((' },
-        { label: 'Insert date picker / tag', keys: '!! / today + Tab' },
+        { label: 'Insert date picker / tag', keys: '!! / today + Enter / Tab' },
         { label: 'Upload file command', keys: '/upload' },
         { label: 'Bold / Italic / Underline', keys: `${mod}${sep}B / I / U` },
         { label: 'Inline code', keys: `${shift}${sep}${mod}${sep}C` },
@@ -561,13 +606,32 @@ export function InlineMirrorPicker({
   )
 }
 
-export type SlashCommandId = 'complete' | 'link' | 'move' | 'board' | 'codeBlock' | 'date' | 'note' | 'upload' | 'mirror' | 'delete'
+export type SlashCommandId =
+  | 'complete'
+  | 'link'
+  | 'move'
+  | 'bullet'
+  | 'numbered'
+  | 'todo'
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'paragraph'
+  | 'quote'
+  | 'divider'
+  | 'board'
+  | 'codeBlock'
+  | 'date'
+  | 'note'
+  | 'upload'
+  | 'mirror'
+  | 'delete'
 
 export type SlashCommandItem = {
   id: SlashCommandId
   label: string
   keywords: string[]
-  icon: 'check' | 'link' | 'move' | 'board' | 'list' | 'code' | 'calendar' | 'edit' | 'paperclip' | 'copy' | 'trash'
+  icon: Glyph
   testId: string
   danger?: boolean
 }
@@ -580,9 +644,72 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
     {
       id: 'complete',
       label: isDone ? 'Uncomplete' : 'Complete',
-      keywords: ['complete', 'uncomplete', 'done', 'check', 'todo'],
+      keywords: ['complete', 'uncomplete', 'done', 'check'],
       icon: 'check',
       testId: 'slash-complete',
+    },
+    {
+      id: 'bullet',
+      label: 'Bullet',
+      keywords: ['bullet', 'bullets', 'list', 'plain'],
+      icon: 'list',
+      testId: 'slash-bullet',
+    },
+    {
+      id: 'numbered',
+      label: 'Numbered list',
+      keywords: ['numbered', 'number', 'ordered', '1.'],
+      icon: 'list',
+      testId: 'slash-numbered',
+    },
+    {
+      id: 'todo',
+      label: 'To-do',
+      keywords: ['todo', 'to-do', 'task', 'checkbox'],
+      icon: 'circle',
+      testId: 'slash-todo',
+    },
+    {
+      id: 'h1',
+      label: 'Heading 1',
+      keywords: ['h1', 'heading 1', 'heading1', 'title'],
+      icon: 'doc',
+      testId: 'slash-h1',
+    },
+    {
+      id: 'h2',
+      label: 'Heading 2',
+      keywords: ['h2', 'heading 2', 'heading2', 'subtitle'],
+      icon: 'doc',
+      testId: 'slash-h2',
+    },
+    {
+      id: 'h3',
+      label: 'Heading 3',
+      keywords: ['h3', 'heading 3', 'heading3'],
+      icon: 'doc',
+      testId: 'slash-h3',
+    },
+    {
+      id: 'paragraph',
+      label: 'Paragraph',
+      keywords: ['paragraph', 'p', 'text'],
+      icon: 'doc',
+      testId: 'slash-paragraph',
+    },
+    {
+      id: 'quote',
+      label: 'Quote block',
+      keywords: ['quote', 'blockquote', 'callout'],
+      icon: 'doc',
+      testId: 'slash-quote',
+    },
+    {
+      id: 'divider',
+      label: 'Divider',
+      keywords: ['divider', 'hr', 'line', 'separator'],
+      icon: 'more',
+      testId: 'slash-divider',
     },
     {
       id: 'link',
@@ -601,14 +728,14 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
     {
       id: 'board',
       label: isBoard ? 'Turn into List' : 'Turn into Board',
-      keywords: ['board', 'kanban', 'list', 'layout', 'turn'],
+      keywords: ['board', 'kanban', 'layout', 'turn', ...(isBoard ? ['list'] : [])],
       icon: isBoard ? 'list' : 'board',
       testId: 'slash-board',
     },
     {
       id: 'codeBlock',
       label: isCode ? 'Turn into Bullet' : 'Code block',
-      keywords: ['code', 'code block', 'codeblock', 'pre', 'snippet', 'bullet'],
+      keywords: ['code', 'code block', 'codeblock', 'pre', 'snippet', ...(isCode ? ['bullet'] : [])],
       icon: 'code',
       testId: 'slash-code-block',
     },
@@ -651,9 +778,18 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
   ]
   const q = query.trim().toLowerCase()
   if (!q) return all
-  return all.filter(
-    cmd => cmd.label.toLowerCase().includes(q) || cmd.keywords.some(kw => kw.includes(q)),
-  )
+  const score = (cmd: SlashCommandItem): number => {
+    const label = cmd.label.toLowerCase()
+    if (cmd.keywords.includes(q) || label === q) return 0
+    if (cmd.keywords.some(kw => kw.startsWith(q)) || label.startsWith(q)) return 1
+    if (label.includes(q) || cmd.keywords.some(kw => kw.includes(q))) return 2
+    return 99
+  }
+  return all
+    .map(cmd => ({ cmd, s: score(cmd) }))
+    .filter(entry => entry.s < 99)
+    .sort((a, b) => a.s - b.s)
+    .map(entry => entry.cmd)
 }
 
 export function SlashCommandMenu({

@@ -35,6 +35,7 @@ from backend.documents import (
     validate_cursor,
 )
 from backend.graph import (
+    LAYOUT_MODES,
     ROOT_ID,
     VERSION,
     create_mirror,
@@ -280,6 +281,8 @@ def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
             "note": json.loads(row["note_json"]),
             "completedAt": row["completed_at"],
             "layoutMode": row["layout_mode"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
         }
         for row in db.execute("SELECT * FROM nodes ORDER BY id")
     ]
@@ -541,7 +544,7 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         return None
     if op == "setLayoutMode":
         layout_mode = command.get("layoutMode")
-        if layout_mode not in {"list", "board", "code"}:
+        if layout_mode not in LAYOUT_MODES:
             raise HTTPException(400, "Invalid layout mode")
         node_id = _require_str(command, "nodeId")
         before_node = load_node_dto(db, node_id)
@@ -567,6 +570,11 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         src_pid = _require_str(command, "placementId")
         parent_pid = _require_str(command, "parentPlacementId")
         rank = _require_str(command, "rank")
+        layout_mode = command.get("layoutMode", "list")
+        if layout_mode is None:
+            layout_mode = "list"
+        if layout_mode not in LAYOUT_MODES:
+            raise HTTPException(400, "Invalid layout mode")
         row = db.execute(
             "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "
             "FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
@@ -582,7 +590,7 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
             raise HTTPException(400, str(error)) from error
         new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
         store_text_document(db, row["node_id"], left_document)
-        child_id = ensure_node(db, new_node_id, text=right_document["text"])
+        child_id = ensure_node(db, new_node_id, text=right_document["text"], layout_mode=layout_mode)
         store_text_document(db, child_id, right_document)
         rebuild_backlinks(db, row["node_id"])
         rebuild_backlinks(db, child_id)
@@ -597,13 +605,18 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
     if op == "createPlacement":
         parent_pid = _require_str(command, "parentPlacementId")
         rank = _require_str(command, "rank")
+        layout_mode = command.get("layoutMode", "list")
+        if layout_mode is None:
+            layout_mode = "list"
+        if layout_mode not in LAYOUT_MODES:
+            raise HTTPException(400, "Invalid layout mode")
         raw_text = command.get("text", "")
         try:
             document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
         except DocumentError as error:
             raise HTTPException(400, str(error)) from error
         new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
-        node_id = ensure_node(db, new_node_id, text=document["text"])
+        node_id = ensure_node(db, new_node_id, text=document["text"], layout_mode=layout_mode)
         store_text_document(db, node_id, document)
         created_pid = create_node_occurrence(
             db,
@@ -795,7 +808,7 @@ def execute_command(
         inverse_delta = build_single_node_delta(before_node)
     elif op == "setLayoutMode":
         layout_mode = command.get("layoutMode")
-        if layout_mode not in {"list", "board", "code"}:
+        if layout_mode not in LAYOUT_MODES:
             raise HTTPException(400, "Invalid layout mode")
         node_id = _require_str(command, "nodeId")
         before_node = load_node_dto(db, node_id)
@@ -844,6 +857,11 @@ def execute_command(
                 src_pid = _require_str(command, "placementId")
                 parent_pid = _require_str(command, "parentPlacementId")
                 rank = _require_str(command, "rank")
+                layout_mode = command.get("layoutMode", "list")
+                if layout_mode is None:
+                    layout_mode = "list"
+                if layout_mode not in LAYOUT_MODES:
+                    raise HTTPException(400, "Invalid layout mode")
                 row = db.execute(
                     "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "
                     "FROM placements p JOIN nodes n ON n.id = p.node_id WHERE p.id = ?",
@@ -865,7 +883,7 @@ def execute_command(
                 if raw_before_cursor is None:
                     before_cursor = {"placementId": src_pid, "start": offset, "end": offset}
                 store_text_document(db, row["node_id"], left_document)
-                child_id = ensure_node(db, new_node_id, text=right_document["text"])
+                child_id = ensure_node(db, new_node_id, text=right_document["text"], layout_mode=layout_mode)
                 store_text_document(db, child_id, right_document)
                 rebuild_backlinks(db, row["node_id"])
                 rebuild_backlinks(db, child_id)
@@ -879,13 +897,18 @@ def execute_command(
             elif op == "createPlacement":
                 parent_pid = _require_str(command, "parentPlacementId")
                 rank = _require_str(command, "rank")
+                layout_mode = command.get("layoutMode", "list")
+                if layout_mode is None:
+                    layout_mode = "list"
+                if layout_mode not in LAYOUT_MODES:
+                    raise HTTPException(400, "Invalid layout mode")
                 raw_text = command.get("text", "")
                 try:
                     document = parse_rich_text(raw_text, allow_string=isinstance(raw_text, str), label="text")
                 except DocumentError as error:
                     raise HTTPException(400, str(error)) from error
                 new_node_id = _validate_new_node_id(db, command.get("newNodeId"))
-                node_id = ensure_node(db, new_node_id, text=document["text"])
+                node_id = ensure_node(db, new_node_id, text=document["text"], layout_mode=layout_mode)
                 store_text_document(db, node_id, document)
                 placement_id = create_node_occurrence(
                     db,
@@ -1564,6 +1587,77 @@ def delete_starred(star_id: str) -> dict[str, bool]:
 
 VALID_TAG_COLORS = {"red", "orange", "yellow", "green", "teal", "sky", "blue", "purple", "pink", "gray"}
 
+SETTING_DEFAULTS: dict[str, Any] = {
+    "theme": "light",
+    "font": "sans",
+    "density": "default",
+}
+SETTING_ENUMS: dict[str, frozenset[str]] = {
+    "theme": frozenset({"light", "dark", "system"}),
+    "font": frozenset({"sans", "serif", "mono"}),
+    "density": frozenset({"default", "compact", "comfortable"}),
+    "weekStart": frozenset({"sunday", "monday"}),
+    "imageThumbSize": frozenset({"big", "small"}),
+    "timeFormat": frozenset({"12h", "24h"}),
+}
+SETTING_STRINGS: frozenset[str] = frozenset({
+    "dateFormat",
+    "userName",
+    "userEmail",
+    "userInitials",
+})
+ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(SETTING_ENUMS.keys()) | SETTING_STRINGS
+
+
+def _load_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    result = dict(SETTING_DEFAULTS)
+    rows = db.execute("SELECT key, value_json FROM settings ORDER BY key").fetchall()
+    for row in rows:
+        try:
+            result[row["key"]] = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    with read_connection() as db:
+        return _load_settings(db)
+
+
+@app.put("/api/settings")
+def update_settings(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid settings payload")
+    validated: list[tuple[str, Any]] = []
+    for key, value in body.items():
+        if key not in ALLOWED_SETTING_KEYS:
+            raise HTTPException(400, f"Unknown setting: {key}")
+        if value is None:
+            validated.append((key, None))
+            continue
+        if key in SETTING_ENUMS:
+            if not isinstance(value, str) or value not in SETTING_ENUMS[key]:
+                raise HTTPException(400, f"Invalid value for {key}")
+            validated.append((key, value))
+        elif key in SETTING_STRINGS:
+            if not isinstance(value, str) or len(value) > 200:
+                raise HTTPException(400, f"Invalid value for {key}")
+            validated.append((key, value))
+    timestamp = now()
+    with transaction() as db:
+        for key, value in validated:
+            if value is None:
+                db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                db.execute(
+                    "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    (key, json.dumps(value), timestamp),
+                )
+        return _load_settings(db)
+
 
 @app.get("/api/tag-colors")
 def list_tag_colors() -> dict[str, str]:
@@ -1646,6 +1740,7 @@ if TESTING:
     @app.post("/api/test/reset")
     def reset() -> dict[str, bool]:
         with transaction() as db:
+            db.execute("DELETE FROM settings")
             db.execute("DELETE FROM tag_colors")
             db.execute("DELETE FROM starred_items")
             db.execute("DELETE FROM attachments")

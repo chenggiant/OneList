@@ -7,10 +7,13 @@ import json
 import re
 import sqlite3
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from backend.dates import (
+    _month_bounds,
+    _week_bounds,
+    _year_bounds,
     date_range_has_month,
     date_range_has_weekday,
     date_ranges_overlap,
@@ -97,6 +100,36 @@ def _is_word_char(char: str) -> bool:
     return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
 
 
+def _is_prefix_word_char(char: str) -> bool:
+    return char.isalnum() or unicodedata.category(char).startswith("M")
+
+
+def _is_cjk_char(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
+def _matches_text_term(haystack: str, needle: str, exact: bool) -> bool:
+    if not needle:
+        return True
+    if exact or not _is_prefix_word_char(needle[0]) or _is_cjk_char(needle[0]):
+        return needle in haystack
+    pos = 0
+    while True:
+        idx = haystack.find(needle, pos)
+        if idx == -1:
+            return False
+        if idx == 0 or not _is_prefix_word_char(haystack[idx - 1]):
+            return True
+        pos = idx + 1
+
+
 def _has_tag_content(value: str) -> bool:
     return any(ord(ch) not in {0xFE0F, 0x200D} for ch in value)
 
@@ -147,6 +180,26 @@ def extract_tokens(text: str) -> dict[str, Any]:
     return {"tokens": tokens, "tags": tags, "mentions": mentions}
 
 
+_QUOTED_OPERATOR_PREFIXES = frozenset({"-", "in:note:", "-in:note:"})
+
+
+def _read_quoted_segment(raw: str, index: int) -> tuple[str, int]:
+    """Read starting at an opening quote and return (unescaped_text, next_index)."""
+    length = len(raw)
+    index += 1  # skip opening '"'
+    chars: list[str] = []
+    while index < length and raw[index] != '"':
+        if raw[index] == "\\" and index + 1 < length:
+            chars.append(raw[index + 1])
+            index += 2
+        else:
+            chars.append(raw[index])
+            index += 1
+    if index < length and raw[index] == '"':
+        index += 1
+    return "".join(chars), index
+
+
 def tokenize_query(raw: str) -> list[dict[str, Any]]:
     tokens: list[dict[str, Any]] = []
     index = 0
@@ -158,45 +211,63 @@ def tokenize_query(raw: str) -> list[dict[str, Any]]:
             break
         start = index
         if raw[index] == '"':
-            index += 1
-            chars: list[str] = []
-            while index < length and raw[index] != '"':
-                if raw[index] == "\\" and index + 1 < length:
-                    chars.append(raw[index + 1])
-                    index += 2
-                else:
-                    chars.append(raw[index])
-                    index += 1
-            if index < length and raw[index] == '"':
-                index += 1
+            unescaped, index = _read_quoted_segment(raw, index)
             tokens.append(
                 {
                     "raw": raw[start:index],
-                    "value": "".join(chars),
+                    "value": unescaped,
                     "start": start,
                     "end": index,
+                    "quoted": True,
+                    "quotePrefix": "",
+                    "quotedValue": unescaped,
                 }
             )
         else:
+            quote_pos = -1
             while index < length and not raw[index].isspace():
+                if raw[index] == '"':
+                    prefix_candidate = raw[start:index]
+                    if prefix_candidate.lower() in _QUOTED_OPERATOR_PREFIXES:
+                        quote_pos = index
+                        break
                 index += 1
-            raw_token = raw[start:index]
-            tokens.append(
-                {
-                    "raw": raw_token,
-                    "value": raw_token,
-                    "start": start,
-                    "end": index,
-                }
-            )
+            if quote_pos >= 0:
+                prefix = raw[start:quote_pos]
+                unescaped, index = _read_quoted_segment(raw, quote_pos)
+                tokens.append(
+                    {
+                        "raw": raw[start:index],
+                        "value": prefix + unescaped,
+                        "start": start,
+                        "end": index,
+                        "quoted": True,
+                        "quotePrefix": prefix,
+                        "quotedValue": unescaped,
+                    }
+                )
+            else:
+                raw_token = raw[start:index]
+                tokens.append(
+                    {
+                        "raw": raw_token,
+                        "value": raw_token,
+                        "start": start,
+                        "end": index,
+                        "quoted": False,
+                    }
+                )
     return tokens
 
 
 def _empty_clause() -> dict[str, Any]:
     return {
         "text": [],
+        "textTerms": [],
         "noteText": [],
+        "noteTextTerms": [],
         "excludedNoteText": [],
+        "excludedNoteTextTerms": [],
         "tags": [],
         "mentions": [],
         "completion": [],
@@ -205,7 +276,10 @@ def _empty_clause() -> dict[str, Any]:
         "excludedProperties": [],
         "dateFilters": [],
         "excludedDateFilters": [],
+        "timeFilters": [],
+        "excludedTimeFilters": [],
         "excluded": [],
+        "excludedTerms": [],
         "excludedTags": [],
         "excludedMentions": [],
         "ancestors": [],
@@ -227,6 +301,8 @@ def _clause_has_terms(clause: dict[str, Any]) -> bool:
             "excludedProperties",
             "dateFilters",
             "excludedDateFilters",
+            "timeFilters",
+            "excludedTimeFilters",
             "excluded",
             "excludedTags",
             "excludedMentions",
@@ -252,6 +328,129 @@ def _property_for(lower: str) -> str | None:
     if lower in {"is:code-block", "is:codeblock", "is:code"}:
         return "isCodeBlock"
     return None
+
+
+_TIME_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("last-changed:", "updatedAt"),
+    ("changed:", "updatedAt"),
+    ("created:", "createdAt"),
+    ("completed:", "completedAt"),
+)
+_REL_DURATION_RE = re.compile(r"^(\d+)(mins?|hrs?|h|d|w|mo|m|y)$")
+
+
+def _iso_day_start(iso_date: str) -> str:
+    return f"{iso_date}T00:00:00+00:00"
+
+
+def _iso_day_end(iso_date: str) -> str:
+    return f"{iso_date}T23:59:59.999999+00:00"
+
+
+def _parse_time_filter(lower: str, now_dt: datetime, today: date) -> dict[str, Any] | None:
+    field: str | None = None
+    spec = ""
+    for prefix, target_field in _TIME_PREFIXES:
+        if lower.startswith(prefix) and len(lower) > len(prefix):
+            field = target_field
+            spec = lower[len(prefix) :]
+            break
+    if field is None or not spec:
+        return None
+
+    rel = _REL_DURATION_RE.match(spec)
+    if rel:
+        amount = int(rel.group(1))
+        if amount <= 0:
+            return None
+        unit = rel.group(2)
+        if unit in {"min", "mins"}:
+            delta = timedelta(minutes=amount)
+        elif unit in {"h", "hr", "hrs"}:
+            delta = timedelta(hours=amount)
+        elif unit == "d":
+            delta = timedelta(days=amount)
+        elif unit == "w":
+            delta = timedelta(weeks=amount)
+        elif unit in {"m", "mo"}:
+            delta = timedelta(days=30 * amount)
+        else:  # "y"
+            delta = timedelta(days=365 * amount)
+        return {"field": field, "start": (now_dt - delta).isoformat(), "end": None}
+
+    if spec == "today":
+        iso = today.isoformat()
+        return {"field": field, "start": _iso_day_start(iso), "end": _iso_day_end(iso)}
+    if spec == "yesterday":
+        iso = (today - timedelta(days=1)).isoformat()
+        return {"field": field, "start": _iso_day_start(iso), "end": _iso_day_end(iso)}
+    if spec in {"this-week", "this_week"}:
+        lo, hi = _week_bounds(today, 0)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+    if spec in {"last-week", "last_week"}:
+        lo, hi = _week_bounds(today, -1)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+    if spec in {"this-month", "this_month"}:
+        lo, hi = _month_bounds(today, 0)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+    if spec in {"last-month", "last_month"}:
+        lo, hi = _month_bounds(today, -1)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+    if spec in {"this-year", "this_year"}:
+        lo, hi = _year_bounds(today, 0)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+    if spec in {"last-year", "last_year"}:
+        lo, hi = _year_bounds(today, -1)
+        return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
+
+    if ".." in spec:
+        left_raw, right_raw = spec.split("..", 1)
+        left_iso = parse_numeric_date(left_raw, today) if left_raw else None
+        right_iso = parse_numeric_date(right_raw, today) if right_raw else None
+        if (left_raw and not left_iso) or (right_raw and not right_iso):
+            return None
+        if not left_iso and not right_iso:
+            return None
+        if left_iso and right_iso and left_iso > right_iso:
+            left_iso, right_iso = right_iso, left_iso
+        return {
+            "field": field,
+            "start": _iso_day_start(left_iso) if left_iso else None,
+            "end": _iso_day_end(right_iso) if right_iso else None,
+        }
+
+    single_iso = parse_numeric_date(spec, today)
+    if single_iso:
+        return {"field": field, "start": _iso_day_start(single_iso), "end": _iso_day_end(single_iso)}
+    return None
+
+
+def _parse_iso_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _matches_time_filter(node: dict[str, Any], flt: dict[str, Any]) -> bool:
+    node_dt = _parse_iso_timestamp(node.get(flt["field"]))
+    if node_dt is None:
+        return False
+    start_dt = _parse_iso_timestamp(flt.get("start"))
+    if start_dt is not None and node_dt < start_dt:
+        return False
+    end_dt = _parse_iso_timestamp(flt.get("end"))
+    if end_dt is not None and node_dt > end_dt:
+        return False
+    return True
 
 
 def _parse_prefixed_date_filter(lower: str, today: date) -> dict[str, Any] | None:
@@ -289,27 +488,30 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
     first_word = first["value"][1:] if negated else first["value"]
 
     def is_unquoted(idx: int) -> bool:
-        return idx < len(raw_tokens) and not raw_tokens[idx]["raw"].startswith('"')
+        return idx < len(raw_tokens) and not raw_tokens[idx].get("quoted") and not raw_tokens[idx]["raw"].startswith('"')
 
-    # Bare date range `<left> - <right>` (1- or 2-token endpoints, unnegated)
+    # Bare date range `<left> - <right>` or `<left> to <right>` (1-, 2-, or 3-token endpoints, unnegated)
     if not negated:
-        for left_len in (2, 1):
-            dash_idx = index + left_len
-            if dash_idx >= len(raw_tokens) or raw_tokens[dash_idx]["raw"] != "-":
+        for left_len in (3, 2, 1):
+            sep_idx = index + left_len
+            if sep_idx >= len(raw_tokens) or not is_unquoted(sep_idx):
                 continue
-            if left_len == 2 and not is_unquoted(index + 1):
+            sep_raw = raw_tokens[sep_idx]["raw"]
+            if sep_raw != "-" and sep_raw.lower() != "to":
                 continue
-            left_text = " ".join(t["value"] for t in raw_tokens[index:dash_idx])
+            if any(not is_unquoted(k) for k in range(index, sep_idx)):
+                continue
+            left_text = " ".join(t["value"] for t in raw_tokens[index:sep_idx])
             left_date = parse_single_date_expression(left_text, today)
             if not left_date:
                 continue
-            for right_len in (2, 1):
-                right_end = dash_idx + 1 + right_len
+            for right_len in (3, 2, 1):
+                right_end = sep_idx + 1 + right_len
                 if right_end > len(raw_tokens):
                     continue
-                if any(not is_unquoted(k) for k in range(dash_idx + 1, right_end)):
+                if any(not is_unquoted(k) for k in range(sep_idx + 1, right_end)):
                     continue
-                right_text = " ".join(t["value"] for t in raw_tokens[dash_idx + 1 : right_end])
+                right_text = " ".join(t["value"] for t in raw_tokens[sep_idx + 1 : right_end])
                 right_date = parse_single_date_expression(right_text, today)
                 if not right_date:
                     continue
@@ -359,8 +561,32 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
     return None
 
 
-def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
-    today = today or date.today()
+def _public_token(token: dict[str, Any], kind: str, value: str) -> dict[str, Any]:
+    return {
+        "raw": token["raw"],
+        "value": value,
+        "kind": kind,
+        "start": token["start"],
+        "end": token["end"],
+    }
+
+
+def parse_query(
+    raw: str,
+    today: date | None = None,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    if now_dt is not None:
+        resolved_now = now_dt.replace(tzinfo=timezone.utc) if now_dt.tzinfo is None else now_dt.astimezone(timezone.utc)
+        resolved_today = today or resolved_now.date()
+    elif today is not None:
+        resolved_today = today
+        resolved_now = datetime(today.year, today.month, today.day, 23, 59, 59, 999999, tzinfo=timezone.utc)
+    else:
+        resolved_now = datetime.now(timezone.utc)
+        resolved_today = resolved_now.date()
+    today = resolved_today
+
     query: dict[str, Any] = {
         "raw": raw,
         **_empty_clause(),
@@ -389,40 +615,75 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
         if not value:
             index += 1
             continue
-        is_quoted = token["raw"].startswith('"')
-        is_unquoted_or = token["raw"] == "OR" and value == "OR"
-        is_unquoted_nested = token["raw"] == ">" and value == ">"
+        is_quoted = bool(token.get("quoted"))
+        quote_prefix = str(token.get("quotePrefix") or "")
+        quoted_body = str(token.get("quotedValue") or "") if is_quoted else ""
+        is_unquoted_or = not is_quoted and token["raw"] == "OR" and value == "OR"
+        is_unquoted_nested = not is_quoted and token["raw"] == ">" and value == ">"
         has_next_term = any(
             nxt["value"]
-            and not (nxt["raw"] == "OR" and nxt["value"] == "OR")
-            and not (nxt["raw"] == ">" and nxt["value"] == ">")
+            and not (not nxt.get("quoted") and nxt["raw"] == "OR" and nxt["value"] == "OR")
+            and not (not nxt.get("quoted") and nxt["raw"] == ">" and nxt["value"] == ">")
             for nxt in raw_tokens[index + 1 :]
         )
         if is_unquoted_or and _clause_has_terms(current) and has_next_term:
             flush_branch()
-            query["tokens"].append({**token, "kind": "or", "value": "OR"})
+            query["tokens"].append(_public_token(token, "or", "OR"))
             index += 1
             continue
         if is_unquoted_nested and _clause_has_terms(current) and has_next_term:
             pending_ancestors.append(current)
             current = _empty_clause()
-            query["tokens"].append({**token, "kind": "nested", "value": ">"})
+            query["tokens"].append(_public_token(token, "nested", ">"))
+            index += 1
+            continue
+
+        if is_quoted:
+            prefix_lower = quote_prefix.lower()
+            body_lower = quoted_body.lower()
+            if not quoted_body:
+                index += 1
+                continue
+            if prefix_lower == "":
+                term = {"value": body_lower, "exact": True}
+                current["text"].append(body_lower)
+                current["textTerms"].append(term)
+                query["text"].append(body_lower)
+                query["textTerms"].append(term)
+                query["tokens"].append(_public_token(token, "text", quoted_body))
+            elif prefix_lower == "-":
+                term = {"value": body_lower, "exact": True}
+                current["excluded"].append(body_lower)
+                current["excludedTerms"].append(term)
+                query["excluded"].append(body_lower)
+                query["excludedTerms"].append(term)
+                query["tokens"].append(_public_token(token, "excluded", quoted_body))
+            elif prefix_lower == "in:note:":
+                term = {"value": body_lower, "exact": True}
+                current["noteText"].append(body_lower)
+                current["noteTextTerms"].append(term)
+                query["noteText"].append(body_lower)
+                query["noteTextTerms"].append(term)
+                query["tokens"].append(_public_token(token, "inNote", quoted_body))
+            elif prefix_lower == "-in:note:":
+                term = {"value": body_lower, "exact": True}
+                current["excludedNoteText"].append(body_lower)
+                current["excludedNoteTextTerms"].append(term)
+                query["excludedNoteText"].append(body_lower)
+                query["excludedNoteTextTerms"].append(term)
+                query["tokens"].append(_public_token(token, "excludedInNote", quoted_body))
             index += 1
             continue
 
         lower = value.lower()
         kind = "text"
-        if is_quoted:
-            current["text"].append(lower)
-            query["text"].append(lower)
-            query["tokens"].append({**token, "kind": kind, "value": value})
-            index += 1
-            continue
 
         prop = _property_for(lower)
         neg_prop = _property_for(lower[1:]) if lower.startswith("-") else None
         prefixed_date = _parse_prefixed_date_filter(lower, today)
         neg_prefixed_date = _parse_prefixed_date_filter(lower[1:], today) if lower.startswith("-") else None
+        time_filter = _parse_time_filter(lower, resolved_now, today)
+        neg_time_filter = _parse_time_filter(lower[1:], resolved_now, today) if lower.startswith("-") else None
 
         if lower in {"is:completed", "is:complete"}:
             kind = "completed"
@@ -460,6 +721,14 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
                 current["excludedProperties"].append(neg_prop)
             if neg_prop not in query["excludedProperties"]:
                 query["excludedProperties"].append(neg_prop)
+        elif time_filter:
+            kind = "time"
+            current["timeFilters"].append(time_filter)
+            query["timeFilters"].append(time_filter)
+        elif neg_time_filter:
+            kind = "excludedTime"
+            current["excludedTimeFilters"].append(neg_time_filter)
+            query["excludedTimeFilters"].append(neg_time_filter)
         elif prefixed_date:
             kind = "date"
             current["dateFilters"].append(prefixed_date)
@@ -471,24 +740,29 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
         elif lower.startswith("in:note:") and len(lower) > len("in:note:"):
             kind = "inNote"
             value = value[len("in:note:") :]
-            current["noteText"].append(value.lower())
-            query["noteText"].append(value.lower())
+            normalized = value.lower()
+            term = {"value": normalized, "exact": False}
+            current["noteText"].append(normalized)
+            current["noteTextTerms"].append(term)
+            query["noteText"].append(normalized)
+            query["noteTextTerms"].append(term)
         elif lower.startswith("-in:note:") and len(lower) > len("-in:note:"):
-            kind = "excluded"
+            kind = "excludedInNote"
             value = value[len("-in:note:") :]
-            current["excludedNoteText"].append(value.lower())
-            query["excludedNoteText"].append(value.lower())
+            normalized = value.lower()
+            term = {"value": normalized, "exact": False}
+            current["excludedNoteText"].append(normalized)
+            current["excludedNoteTextTerms"].append(term)
+            query["excludedNoteText"].append(normalized)
+            query["excludedNoteTextTerms"].append(term)
         elif (bare_match := _match_bare_date_phrase(raw_tokens, index, today)) is not None:
             bare_filter, consumed, negated = bare_match
             end_token = raw_tokens[index + consumed - 1]
             span_raw = raw[token["start"] : end_token["end"]]
             if negated:
-                if "hasDate" not in current["properties"]:
-                    current["properties"].append("hasDate")
-                if "hasDate" not in query["properties"]:
-                    query["properties"].append("hasDate")
-                current["excludedDateFilters"].append(bare_filter)
-                query["excludedDateFilters"].append(bare_filter)
+                neg_filter = {**bare_filter, "requireDate": True}
+                current["excludedDateFilters"].append(neg_filter)
+                query["excludedDateFilters"].append(neg_filter)
                 query["tokens"].append(
                     {"raw": span_raw, "value": span_raw, "kind": "excludedDate", "start": token["start"], "end": end_token["end"]}
                 )
@@ -515,8 +789,12 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
             else:
                 kind = "excluded"
                 value = body
-                current["excluded"].append(body.lower())
-                query["excluded"].append(body.lower())
+                normalized = body.lower()
+                term = {"value": normalized, "exact": False}
+                current["excluded"].append(normalized)
+                current["excludedTerms"].append(term)
+                query["excluded"].append(normalized)
+                query["excludedTerms"].append(term)
         elif value.startswith("#") and len(value) > 1:
             kind = "tag"
             value = value[1:]
@@ -528,9 +806,12 @@ def parse_query(raw: str, today: date | None = None) -> dict[str, Any]:
             current["mentions"].append(value.lower())
             query["mentions"].append(value.lower())
         else:
+            term = {"value": lower, "exact": False}
             current["text"].append(lower)
+            current["textTerms"].append(term)
             query["text"].append(lower)
-        query["tokens"].append({**token, "kind": kind, "value": value})
+            query["textTerms"].append(term)
+        query["tokens"].append(_public_token(token, kind, value))
         index += 1
     flush_branch()
     return query
@@ -624,19 +905,32 @@ def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str,
         return False
     if any(not _matches_date_filter(doc, flt) for flt in clause["dateFilters"]):
         return False
-    if any(_matches_date_filter(doc, flt) for flt in clause["excludedDateFilters"]):
+    if any(
+        (flt.get("requireDate") and not doc["dates"]) or _matches_date_filter(doc, flt)
+        for flt in clause["excludedDateFilters"]
+    ):
+        return False
+    if any(not _matches_time_filter(node, flt) for flt in clause.get("timeFilters", ())):
+        return False
+    if any(_matches_time_filter(node, flt) for flt in clause.get("excludedTimeFilters", ())):
         return False
     if any(tag not in doc["tags"] for tag in clause["tags"]):
         return False
     if any(mention not in doc["mentions"] for mention in clause["mentions"]):
         return False
-    if any(term not in doc["combinedLower"] for term in clause["text"]):
+    text_terms = clause.get("textTerms") or [{"value": t, "exact": False} for t in clause["text"]]
+    if any(not _matches_text_term(doc["combinedLower"], term["value"], term["exact"]) for term in text_terms):
         return False
-    if any(term not in doc["noteLower"] for term in clause["noteText"]):
+    note_terms = clause.get("noteTextTerms") or [{"value": t, "exact": False} for t in clause["noteText"]]
+    if any(not _matches_text_term(doc["noteLower"], term["value"], term["exact"]) for term in note_terms):
         return False
-    if any(term in doc["noteLower"] for term in clause.get("excludedNoteText", ())):
+    excl_note_terms = clause.get("excludedNoteTextTerms") or [
+        {"value": t, "exact": False} for t in clause.get("excludedNoteText", ())
+    ]
+    if any(_matches_text_term(doc["noteLower"], term["value"], term["exact"]) for term in excl_note_terms):
         return False
-    if any(term in doc["combinedLower"] for term in clause["excluded"]):
+    excl_terms = clause.get("excludedTerms") or [{"value": t, "exact": False} for t in clause["excluded"]]
+    if any(_matches_text_term(doc["combinedLower"], term["value"], term["exact"]) for term in excl_terms):
         return False
     if any(tag in doc["tags"] for tag in clause["excludedTags"]):
         return False
@@ -687,10 +981,13 @@ def _matches_node(
 def _field_has_match(doc: dict[str, Any], field: str, query: dict[str, Any]) -> bool:
     lower = doc["textLower"] if field == "text" else doc["noteLower"]
     tokens = doc["textTokens"] if field == "text" else doc["noteTokens"]
-    if any(term in lower for term in query["text"]):
+    text_terms = query.get("textTerms") or [{"value": t, "exact": False} for t in query["text"]]
+    if any(_matches_text_term(lower, term["value"], term["exact"]) for term in text_terms):
         return True
-    if field == "note" and any(term in lower for term in query["noteText"]):
-        return True
+    if field == "note":
+        note_terms = query.get("noteTextTerms") or [{"value": t, "exact": False} for t in query["noteText"]]
+        if any(_matches_text_term(lower, term["value"], term["exact"]) for term in note_terms):
+            return True
     if any(tag in tokens["tags"] for tag in query["tags"]):
         return True
     return any(mention in tokens["mentions"] for mention in query["mentions"])
@@ -714,10 +1011,11 @@ def search_workspace(
     today: date | None = None,
     root_placement_id: str | None = None,
     limit: int | None = None,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     """Project matching placements and their complete ancestor paths."""
 
-    query = parse_query(raw_query, today=today)
+    query = parse_query(raw_query, today=today, now_dt=now_dt)
     root_row = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
     workspace_root = root_row["root_placement_id"] if root_row else "home"
     root = root_placement_id or workspace_root
@@ -732,6 +1030,8 @@ def search_workspace(
             "note": json.loads(row["note_json"]),
             "completedAt": row["completed_at"],
             "layoutMode": row["layout_mode"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
         }
 
     placements: dict[str, dict[str, Any]] = {}
@@ -782,7 +1082,11 @@ def search_workspace(
         "backlinkTargetIds": backlink_target_ids,
     }
 
-    explicit_completion = bool(query["completion"] or query["excludedCompletion"])
+    explicit_completion = bool(
+        query["completion"]
+        or query["excludedCompletion"]
+        or any(flt["field"] == "completedAt" for flt in query.get("timeFilters", ()))
+    )
     docs: dict[str, dict[str, Any]] = {}
     order: list[tuple[dict[str, Any], dict[str, Any], int]] = []
     seen: set[str] = set()
@@ -851,6 +1155,8 @@ def search_workspace(
             "note": node["note"].get("text", ""),
             "completed": node["completedAt"] is not None,
             "completedAt": node["completedAt"],
+            "createdAt": node["createdAt"],
+            "updatedAt": node["updatedAt"],
             "layoutMode": node["layoutMode"],
             "matchedIn": matched_fields.get(placement_id, {"text": False, "note": False}),
         }

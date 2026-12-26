@@ -16,6 +16,20 @@ from fastapi import HTTPException
 
 ROOT_ID = "home"
 VERSION = 2
+LAYOUT_MODES = frozenset({
+    "list",
+    "numbered",
+    "todo",
+    "h1",
+    "h2",
+    "h3",
+    "paragraph",
+    "quote",
+    "divider",
+    "code",
+    "board",
+    "table",
+})
 RANK_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 SEED_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -74,16 +88,18 @@ def ensure_node(
     text: str = "",
     created_at: str | None = None,
     updated_at: str | None = None,
+    layout_mode: str = "list",
 ) -> str:
     node_id = node_id or new_id()
     if not db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone():
         timestamp = now()
         text_doc = json.dumps({"text": text if isinstance(text, str) else "", "marks": []})
         empty_doc = json.dumps({"text": "", "marks": []})
+        mode = layout_mode if layout_mode in LAYOUT_MODES else "list"
         db.execute(
-            "INSERT INTO nodes(id, text_json, note_json, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (node_id, text_doc, empty_doc, created_at or timestamp, updated_at or timestamp),
+            "INSERT INTO nodes(id, text_json, note_json, layout_mode, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (node_id, text_doc, empty_doc, mode, created_at or timestamp, updated_at or timestamp),
         )
     return node_id
 

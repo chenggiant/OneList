@@ -107,7 +107,7 @@ export function mirrorQuery(text: string, caret: number) {
 
 export function slashQuery(text: string, caret: number) {
   const prefix = text.slice(0, caret)
-  const match = /(?:^|\s)(\/((?:[a-zA-Z]+(?: [a-zA-Z]*)?)?))$/.exec(prefix)
+  const match = /(?:^|\s)(\/((?:[a-zA-Z0-9-]+(?: [a-zA-Z0-9-]*)?)?))$/.exec(prefix)
   if (!match) return null
   const raw = match[1]
   const cmd = match[2]

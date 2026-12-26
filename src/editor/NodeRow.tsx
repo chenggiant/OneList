@@ -323,6 +323,9 @@ export const NodeRow = memo(function NodeRow({
   const [menuPos, setMenuPos] = useState<{ left: number; top: number; placement: 'bottom' | 'top' } | null>(null)
   const { placement, node } = row
   const isCodeBlock = node.layoutMode === 'code'
+  const nodeTypeAttr = isCodeBlock
+    ? 'code-block'
+    : (node.layoutMode !== 'list' && node.layoutMode !== 'board' ? node.layoutMode : undefined)
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
   const existingReferenceRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference')
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
@@ -454,7 +457,7 @@ export const NodeRow = memo(function NodeRow({
       data-node-id={node.id}
       data-depth={row.depth}
       data-collapsed={placement.collapsed}
-      data-node-type={isCodeBlock ? 'code-block' : undefined}
+      data-node-type={nodeTypeAttr}
       data-selected={selected ? 'true' : undefined}
       data-board-role={chrome.boardRole}
       data-drag-kind={chrome.dragKind}

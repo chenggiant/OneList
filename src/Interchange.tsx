@@ -293,8 +293,18 @@ function InterchangeDialog({ close, onImported }: { close: () => void; onImporte
   )
 }
 
-export function Interchange({ onImported }: { onImported: (workspace: Workspace) => void }) {
-  const [open, setOpen] = useState(false)
+export function Interchange({
+  onImported,
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  onImported: (workspace: Workspace) => void
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen ?? uncontrolledOpen
+  const setOpen = onOpenChange ?? setUncontrolledOpen
   return (
     <>
       <button
@@ -305,7 +315,7 @@ export function Interchange({ onImported }: { onImported: (workspace: Workspace)
         title="Import / Export"
         onClick={() => setOpen(true)}
       >
-        <Icon name="moreVertical" size={17} />
+        <Icon name="download" size={17} />
       </button>
       {open && <InterchangeDialog close={() => setOpen(false)} onImported={onImported} />}
     </>

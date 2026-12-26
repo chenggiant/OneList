@@ -77,7 +77,7 @@ export function DateSuggestionPopup({
         onMouseDown={event => event.preventDefault()}
         onClick={onAccept}
       >
-        Press <kbd className="wf-keycap">Tab</kbd> or click here
+        Press <kbd className="wf-keycap">Enter</kbd> or <kbd className="wf-keycap">Tab</kbd> to insert
       </button>
     </div>
   )
