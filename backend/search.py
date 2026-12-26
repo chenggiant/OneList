@@ -23,6 +23,32 @@ from backend.dates import (
     parse_weekday_name,
     parse_year_token,
 )
+from backend.documents import VALID_TEXT_COLORS
+
+_URL_RE = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
+_VIDEO_HOST_RE = re.compile(
+    r"^https?://(?:(?:www\.|m\.)?youtube\.com/(?:watch\b|shorts/|embed/|live/)|youtu\.be/|(?:www\.|player\.)?vimeo\.com/\S+)",
+    re.IGNORECASE,
+)
+_VIDEO_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m4v|ogv)(?:[?#]|$)", re.IGNORECASE)
+_COLOR_ALIASES: dict[str, str] = {
+    "grey": "gray",
+    "cyan": "teal",
+}
+_TEXT_STYLE_ALIASES: dict[str, str] = {
+    "bold": "bold",
+    "italic": "italic",
+    "underline": "underline",
+    "strike": "strike",
+    "strikethrough": "strike",
+    "code": "code",
+}
+_VALID_SEARCH_COLORS: frozenset[str] = VALID_TEXT_COLORS | frozenset({"any", "brown"})
+
+
+def _is_video_url(url: str) -> bool:
+    cleaned = url.rstrip(".,;:!?)\"'")
+    return bool(_VIDEO_HOST_RE.match(cleaned) or _VIDEO_EXT_RE.search(cleaned))
 
 IGNORED_PATTERN = re.compile(
     r"(?:https?://|www\.)[^\s<>()]+|`[^`\n]*`|[\w.%+-]+@[\w.-]+\.[^\W\d_]{2,}",
@@ -180,7 +206,15 @@ def extract_tokens(text: str) -> dict[str, Any]:
     return {"tokens": tokens, "tags": tags, "mentions": mentions}
 
 
-_QUOTED_OPERATOR_PREFIXES = frozenset({"-", "in:note:", "-in:note:"})
+_QUOTED_OPERATOR_PREFIXES = frozenset({
+    "-",
+    "in:note:",
+    "-in:note:",
+    "in:backlink:",
+    "-in:backlink:",
+    "in:backlinks:",
+    "-in:backlinks:",
+})
 
 
 def _read_quoted_segment(raw: str, index: int) -> tuple[str, int]:
@@ -268,12 +302,18 @@ def _empty_clause() -> dict[str, Any]:
         "noteTextTerms": [],
         "excludedNoteText": [],
         "excludedNoteTextTerms": [],
+        "backlinkText": [],
+        "backlinkTextTerms": [],
+        "excludedBacklinkText": [],
+        "excludedBacklinkTextTerms": [],
         "tags": [],
         "mentions": [],
         "completion": [],
         "excludedCompletion": [],
         "properties": [],
         "excludedProperties": [],
+        "formatFilters": [],
+        "excludedFormatFilters": [],
         "dateFilters": [],
         "excludedDateFilters": [],
         "timeFilters": [],
@@ -293,12 +333,16 @@ def _clause_has_terms(clause: dict[str, Any]) -> bool:
             "text",
             "noteText",
             "excludedNoteText",
+            "backlinkText",
+            "excludedBacklinkText",
             "tags",
             "mentions",
             "completion",
             "excludedCompletion",
             "properties",
             "excludedProperties",
+            "formatFilters",
+            "excludedFormatFilters",
             "dateFilters",
             "excludedDateFilters",
             "timeFilters",
@@ -319,9 +363,13 @@ def _property_for(lower: str) -> str | None:
         return "hasImage"
     if lower == "has:date":
         return "hasDate"
+    if lower == "has:link":
+        return "hasLink"
+    if lower == "has:video":
+        return "hasVideo"
     if lower in {"is:mirror", "is:mirrored"}:
         return "isMirror"
-    if lower in {"is:backlinks", "is:backlink"}:
+    if lower in {"is:backlinks", "is:backlink", "in:backlink", "in:backlinks", "has:backlink", "has:backlinks"}:
         return "isBacklinks"
     if lower in {"is:todo", "is:to-do"}:
         return "isTodo"
@@ -369,7 +417,36 @@ def _iso_day_end(iso_date: str) -> str:
     return f"{iso_date}T23:59:59.999999+00:00"
 
 
-def _parse_time_filter(lower: str, now_dt: datetime, today: date) -> dict[str, Any] | None:
+def _parse_format_filter(lower: str) -> dict[str, str] | None:
+    if lower.startswith("text:") and len(lower) > 5:
+        raw_val = lower[5:]
+        if raw_val in _TEXT_STYLE_ALIASES:
+            return {"op": "textStyle", "value": _TEXT_STYLE_ALIASES[raw_val]}
+        canonical = _COLOR_ALIASES.get(raw_val, raw_val)
+        if canonical in _VALID_SEARCH_COLORS:
+            return {"op": "textColor", "value": canonical}
+        return None
+    if lower.startswith("highlight:") and len(lower) > 10:
+        raw_val = lower[10:]
+        canonical = _COLOR_ALIASES.get(raw_val, raw_val)
+        if canonical in _VALID_SEARCH_COLORS:
+            return {"op": "highlight", "value": canonical}
+        return None
+    if lower.startswith("color:") and len(lower) > 6:
+        raw_val = lower[6:]
+        canonical = _COLOR_ALIASES.get(raw_val, raw_val)
+        if canonical in _VALID_SEARCH_COLORS:
+            return {"op": "color", "value": canonical}
+        return None
+    return None
+
+
+def _parse_time_filter(
+    lower: str,
+    now_dt: datetime,
+    today: date,
+    week_start: str = "sunday",
+) -> dict[str, Any] | None:
     field: str | None = None
     spec = ""
     for prefix, target_field in _TIME_PREFIXES:
@@ -407,10 +484,10 @@ def _parse_time_filter(lower: str, now_dt: datetime, today: date) -> dict[str, A
         iso = (today - timedelta(days=1)).isoformat()
         return {"field": field, "start": _iso_day_start(iso), "end": _iso_day_end(iso)}
     if spec in {"this-week", "this_week"}:
-        lo, hi = _week_bounds(today, 0)
+        lo, hi = _week_bounds(today, 0, week_start)
         return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
     if spec in {"last-week", "last_week"}:
-        lo, hi = _week_bounds(today, -1)
+        lo, hi = _week_bounds(today, -1, week_start)
         return {"field": field, "start": _iso_day_start(lo), "end": _iso_day_end(hi)}
     if spec in {"this-month", "this_month"}:
         lo, hi = _month_bounds(today, 0)
@@ -475,19 +552,23 @@ def _matches_time_filter(node: dict[str, Any], flt: dict[str, Any]) -> bool:
     return True
 
 
-def _parse_prefixed_date_filter(lower: str, today: date) -> dict[str, Any] | None:
+def _parse_prefixed_date_filter(
+    lower: str,
+    today: date,
+    week_start: str = "sunday",
+) -> dict[str, Any] | None:
     if lower.startswith("date:") and len(lower) > 5:
-        parsed = parse_single_date_expression(lower[5:], today)
+        parsed = parse_single_date_expression(lower[5:], today, week_start=week_start)
         if parsed:
             return {"op": "range", "start": parsed[0], "end": parsed[1]}
         return None
     if lower.startswith("date-before:") and len(lower) > 12:
-        parsed = parse_single_date_expression(lower[12:], today)
+        parsed = parse_single_date_expression(lower[12:], today, week_start=week_start)
         if parsed:
             return {"op": "before", "date": parsed[0]}
         return None
     if lower.startswith("date-after:") and len(lower) > 11:
-        parsed = parse_single_date_expression(lower[11:], today)
+        parsed = parse_single_date_expression(lower[11:], today, week_start=week_start)
         if parsed:
             return {"op": "after", "date": parsed[1]}
         return None
@@ -502,7 +583,12 @@ def _parse_prefixed_date_filter(lower: str, today: date) -> dict[str, Any] | Non
 SINGLE_NATURAL_DATES = {"today", "tomorrow", "yesterday"}
 
 
-def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today: date) -> tuple[dict[str, Any], int, bool] | None:
+def _match_bare_date_phrase(
+    raw_tokens: list[dict[str, Any]],
+    index: int,
+    today: date,
+    week_start: str = "sunday",
+) -> tuple[dict[str, Any], int, bool] | None:
     first = raw_tokens[index]
     if first["raw"].startswith('"'):
         return None
@@ -524,7 +610,7 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
             if any(not is_unquoted(k) for k in range(index, sep_idx)):
                 continue
             left_text = " ".join(t["value"] for t in raw_tokens[index:sep_idx])
-            left_date = parse_single_date_expression(left_text, today)
+            left_date = parse_single_date_expression(left_text, today, week_start=week_start)
             if not left_date:
                 continue
             for right_len in (3, 2, 1):
@@ -534,7 +620,7 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
                 if any(not is_unquoted(k) for k in range(sep_idx + 1, right_end)):
                     continue
                 right_text = " ".join(t["value"] for t in raw_tokens[sep_idx + 1 : right_end])
-                right_date = parse_single_date_expression(right_text, today)
+                right_date = parse_single_date_expression(right_text, today, week_start=week_start)
                 if not right_date:
                     continue
                 start_iso = min(left_date[0], right_date[0])
@@ -544,20 +630,20 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
     # 3-token phrases
     if is_unquoted(index + 1) and is_unquoted(index + 2):
         phrase3 = f"{first_word} {raw_tokens[index + 1]['value']} {raw_tokens[index + 2]['value']}"
-        parsed3 = parse_single_date_expression(phrase3, today)
+        parsed3 = parse_single_date_expression(phrase3, today, week_start=week_start)
         if parsed3:
             return {"op": "range", "start": parsed3[0], "end": parsed3[1]}, 3, negated
 
     # 2-token phrases
     if is_unquoted(index + 1):
         phrase2 = f"{first_word} {raw_tokens[index + 1]['value']}"
-        parsed2 = parse_single_date_expression(phrase2, today)
+        parsed2 = parse_single_date_expression(phrase2, today, week_start=week_start)
         if parsed2:
             return {"op": "range", "start": parsed2[0], "end": parsed2[1]}, 2, negated
 
     lower = first_word.lower()
     if lower in SINGLE_NATURAL_DATES:
-        parsed = parse_single_date_expression(lower, today)
+        parsed = parse_single_date_expression(lower, today, week_start=week_start)
         assert parsed is not None
         return {"op": "range", "start": parsed[0], "end": parsed[1]}, 1, negated
     month = parse_month_name(first_word)
@@ -565,7 +651,7 @@ def _match_bare_date_phrase(raw_tokens: list[dict[str, Any]], index: int, today:
         return {"op": "month", "month": month}, 1, negated
     weekday = parse_weekday_name(first_word)
     if weekday is not None:
-        parsed = parse_single_date_expression(lower, today)
+        parsed = parse_single_date_expression(lower, today, week_start=week_start)
         assert parsed is not None
         return {"op": "range", "start": parsed[0], "end": parsed[1]}, 1, negated
     numeric = parse_numeric_date(first_word, today)
@@ -597,6 +683,7 @@ def parse_query(
     raw: str,
     today: date | None = None,
     now_dt: datetime | None = None,
+    week_start: str = "sunday",
 ) -> dict[str, Any]:
     if now_dt is not None:
         resolved_now = now_dt.replace(tzinfo=timezone.utc) if now_dt.tzinfo is None else now_dt.astimezone(timezone.utc)
@@ -694,6 +781,20 @@ def parse_query(
                 query["excludedNoteText"].append(body_lower)
                 query["excludedNoteTextTerms"].append(term)
                 query["tokens"].append(_public_token(token, "excludedInNote", quoted_body))
+            elif prefix_lower in {"in:backlink:", "in:backlinks:"}:
+                term = {"value": body_lower, "exact": True}
+                current["backlinkText"].append(body_lower)
+                current["backlinkTextTerms"].append(term)
+                query["backlinkText"].append(body_lower)
+                query["backlinkTextTerms"].append(term)
+                query["tokens"].append(_public_token(token, "inBacklink", quoted_body))
+            elif prefix_lower in {"-in:backlink:", "-in:backlinks:"}:
+                term = {"value": body_lower, "exact": True}
+                current["excludedBacklinkText"].append(body_lower)
+                current["excludedBacklinkTextTerms"].append(term)
+                query["excludedBacklinkText"].append(body_lower)
+                query["excludedBacklinkTextTerms"].append(term)
+                query["tokens"].append(_public_token(token, "excludedInBacklink", quoted_body))
             index += 1
             continue
 
@@ -702,10 +803,20 @@ def parse_query(
 
         prop = _property_for(lower)
         neg_prop = _property_for(lower[1:]) if lower.startswith("-") else None
-        prefixed_date = _parse_prefixed_date_filter(lower, today)
-        neg_prefixed_date = _parse_prefixed_date_filter(lower[1:], today) if lower.startswith("-") else None
-        time_filter = _parse_time_filter(lower, resolved_now, today)
-        neg_time_filter = _parse_time_filter(lower[1:], resolved_now, today) if lower.startswith("-") else None
+        fmt_filter = _parse_format_filter(lower)
+        neg_fmt_filter = _parse_format_filter(lower[1:]) if lower.startswith("-") else None
+        prefixed_date = _parse_prefixed_date_filter(lower, today, week_start=week_start)
+        neg_prefixed_date = (
+            _parse_prefixed_date_filter(lower[1:], today, week_start=week_start)
+            if lower.startswith("-")
+            else None
+        )
+        time_filter = _parse_time_filter(lower, resolved_now, today, week_start=week_start)
+        neg_time_filter = (
+            _parse_time_filter(lower[1:], resolved_now, today, week_start=week_start)
+            if lower.startswith("-")
+            else None
+        )
 
         if lower in {"is:completed", "is:complete"}:
             kind = "completed"
@@ -743,6 +854,18 @@ def parse_query(
                 current["excludedProperties"].append(neg_prop)
             if neg_prop not in query["excludedProperties"]:
                 query["excludedProperties"].append(neg_prop)
+        elif fmt_filter:
+            kind = "format"
+            if fmt_filter not in current["formatFilters"]:
+                current["formatFilters"].append(fmt_filter)
+            if fmt_filter not in query["formatFilters"]:
+                query["formatFilters"].append(fmt_filter)
+        elif neg_fmt_filter:
+            kind = "excludedFormat"
+            if neg_fmt_filter not in current["excludedFormatFilters"]:
+                current["excludedFormatFilters"].append(neg_fmt_filter)
+            if neg_fmt_filter not in query["excludedFormatFilters"]:
+                query["excludedFormatFilters"].append(neg_fmt_filter)
         elif time_filter:
             kind = "time"
             current["timeFilters"].append(time_filter)
@@ -777,7 +900,31 @@ def parse_query(
             current["excludedNoteTextTerms"].append(term)
             query["excludedNoteText"].append(normalized)
             query["excludedNoteTextTerms"].append(term)
-        elif (bare_match := _match_bare_date_phrase(raw_tokens, index, today)) is not None:
+        elif (lower.startswith("in:backlink:") and len(lower) > len("in:backlink:")) or (
+            lower.startswith("in:backlinks:") and len(lower) > len("in:backlinks:")
+        ):
+            kind = "inBacklink"
+            prefix_len = len("in:backlinks:") if lower.startswith("in:backlinks:") else len("in:backlink:")
+            value = value[prefix_len:]
+            normalized = value.lower()
+            term = {"value": normalized, "exact": False}
+            current["backlinkText"].append(normalized)
+            current["backlinkTextTerms"].append(term)
+            query["backlinkText"].append(normalized)
+            query["backlinkTextTerms"].append(term)
+        elif (lower.startswith("-in:backlink:") and len(lower) > len("-in:backlink:")) or (
+            lower.startswith("-in:backlinks:") and len(lower) > len("-in:backlinks:")
+        ):
+            kind = "excludedInBacklink"
+            prefix_len = len("-in:backlinks:") if lower.startswith("-in:backlinks:") else len("-in:backlink:")
+            value = value[prefix_len:]
+            normalized = value.lower()
+            term = {"value": normalized, "exact": False}
+            current["excludedBacklinkText"].append(normalized)
+            current["excludedBacklinkTextTerms"].append(term)
+            query["excludedBacklinkText"].append(normalized)
+            query["excludedBacklinkTextTerms"].append(term)
+        elif (bare_match := _match_bare_date_phrase(raw_tokens, index, today, week_start=week_start)) is not None:
             bare_filter, consumed, negated = bare_match
             end_token = raw_tokens[index + consumed - 1]
             span_raw = raw[token["start"] : end_token["end"]]
@@ -846,11 +993,42 @@ def _node_doc(node: dict[str, Any]) -> dict[str, Any]:
     note_tokens = extract_tokens(note)
     text_lower = text.lower()
     note_lower = note.lower()
-    dates = [
-        {"date": m["date"], "endDate": m.get("endDate")}
-        for m in [*(node["text"].get("marks") or []), *(node["note"].get("marks") or [])]
-        if isinstance(m, dict) and m.get("kind") == "date" and isinstance(m.get("date"), str)
-    ]
+    all_marks = [*(node["text"].get("marks") or []), *(node["note"].get("marks") or [])]
+    dates: list[dict[str, Any]] = []
+    style_marks: set[str] = set()
+    text_colors: set[str] = set()
+    highlight_colors: set[str] = set()
+    has_link = False
+    has_video_url = False
+    for m in all_marks:
+        if not isinstance(m, dict):
+            continue
+        kind = m.get("kind")
+        if kind == "date" and isinstance(m.get("date"), str):
+            dates.append({"date": m["date"], "endDate": m.get("endDate")})
+        elif kind in {"bold", "italic", "underline", "strike", "code"}:
+            style_marks.add(kind)
+        elif kind == "color" and isinstance(m.get("color"), str):
+            text_colors.add(m["color"].lower())
+        elif kind == "highlight" and isinstance(m.get("color"), str):
+            highlight_colors.add(m["color"].lower())
+        elif kind == "link":
+            has_link = True
+            href = m.get("href")
+            if isinstance(href, str) and _is_video_url(href):
+                has_video_url = True
+        elif kind == "reference":
+            has_link = True
+
+    if not has_link or not has_video_url:
+        for raw_field in (text, note):
+            if "http://" not in raw_field.lower() and "https://" not in raw_field.lower():
+                continue
+            for match in _URL_RE.finditer(raw_field):
+                has_link = True
+                if not has_video_url and _is_video_url(match.group(0)):
+                    has_video_url = True
+
     return {
         "text": text,
         "note": note,
@@ -862,6 +1040,11 @@ def _node_doc(node: dict[str, Any]) -> dict[str, Any]:
         "tags": text_tokens["tags"] | note_tokens["tags"],
         "mentions": text_tokens["mentions"] | note_tokens["mentions"],
         "dates": dates,
+        "styleMarks": style_marks,
+        "textColors": text_colors,
+        "highlightColors": highlight_colors,
+        "hasLink": has_link,
+        "hasVideoUrl": has_video_url,
     }
 
 
@@ -889,6 +1072,10 @@ def _has_property(node: dict[str, Any], doc: dict[str, Any], prop: str, ctx: dic
         return node["id"] in ctx["imageNodeIds"]
     if prop == "hasDate":
         return bool(doc["dates"])
+    if prop == "hasLink":
+        return bool(doc.get("hasLink"))
+    if prop == "hasVideo":
+        return node["id"] in ctx.get("videoNodeIds", ()) or bool(doc.get("hasVideoUrl"))
     if prop == "isMirror":
         return ctx["occurrenceCounts"].get(node["id"], 0) > 1
     if prop == "isBacklinks":
@@ -941,12 +1128,73 @@ def _matches_date_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
     return False
 
 
+def _matches_format_filter(doc: dict[str, Any], flt: dict[str, str], ctx: dict[str, Any]) -> bool:
+    op = flt["op"]
+    val = flt["value"]
+    if op == "textStyle":
+        return val in doc["styleMarks"]
+    if op == "textColor":
+        if val == "any":
+            return bool(doc["textColors"])
+        return val in doc["textColors"]
+    if op == "highlight":
+        if val == "any":
+            return bool(doc["highlightColors"])
+        return val in doc["highlightColors"]
+    if op == "color":
+        tag_colors = ctx.get("tagColors") or {}
+        node_tag_colors: set[str] = set()
+        if tag_colors:
+            for tag in doc["tags"]:
+                c = tag_colors.get(f"#{tag}")
+                if c:
+                    node_tag_colors.add(c)
+            for mention in doc["mentions"]:
+                c = tag_colors.get(f"@{mention}")
+                if c:
+                    node_tag_colors.add(c)
+        if val == "any":
+            return bool(doc["textColors"] or doc["highlightColors"] or node_tag_colors)
+        return val in doc["textColors"] or val in doc["highlightColors"] or val in node_tag_colors
+    return False
+
+
+def _matches_backlink_term(node_id: str, term: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    entries = (ctx.get("backlinkSourcesByTarget") or {}).get(node_id)
+    if not entries:
+        return False
+    nodes = ctx.get("nodes") or {}
+    docs = ctx.get("docs")
+    needle = term["value"]
+    exact = bool(term["exact"])
+    for source_node_id, display_lower in entries:
+        if display_lower and _matches_text_term(display_lower, needle, exact):
+            return True
+        src_node = nodes.get(source_node_id)
+        if src_node is None:
+            continue
+        if docs is not None:
+            src_doc = docs.get(source_node_id)
+            if src_doc is None:
+                src_doc = _node_doc(src_node)
+                docs[source_node_id] = src_doc
+        else:
+            src_doc = _node_doc(src_node)
+        if _matches_text_term(src_doc["combinedLower"], needle, exact):
+            return True
+    return False
+
+
 def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str, Any], ctx: dict[str, Any]) -> bool:
     if not _matches_completion(node, clause):
         return False
     if any(not _has_property(node, doc, prop, ctx) for prop in clause["properties"]):
         return False
     if any(_has_property(node, doc, prop, ctx) for prop in clause["excludedProperties"]):
+        return False
+    if any(not _matches_format_filter(doc, flt, ctx) for flt in clause.get("formatFilters", ())):
+        return False
+    if any(_matches_format_filter(doc, flt, ctx) for flt in clause.get("excludedFormatFilters", ())):
         return False
     if any(not _matches_date_filter(doc, flt) for flt in clause["dateFilters"]):
         return False
@@ -973,6 +1221,16 @@ def _matches_clause(node: dict[str, Any], doc: dict[str, Any], clause: dict[str,
         {"value": t, "exact": False} for t in clause.get("excludedNoteText", ())
     ]
     if any(_matches_text_term(doc["noteLower"], term["value"], term["exact"]) for term in excl_note_terms):
+        return False
+    bl_terms = clause.get("backlinkTextTerms") or [
+        {"value": t, "exact": False} for t in clause.get("backlinkText", ())
+    ]
+    if any(not _matches_backlink_term(node["id"], term, ctx) for term in bl_terms):
+        return False
+    excl_bl_terms = clause.get("excludedBacklinkTextTerms") or [
+        {"value": t, "exact": False} for t in clause.get("excludedBacklinkText", ())
+    ]
+    if any(_matches_backlink_term(node["id"], term, ctx) for term in excl_bl_terms):
         return False
     excl_terms = clause.get("excludedTerms") or [{"value": t, "exact": False} for t in clause["excluded"]]
     if any(_matches_text_term(doc["combinedLower"], term["value"], term["exact"]) for term in excl_terms):
@@ -1049,6 +1307,19 @@ def _empty_result(root: str, query: dict[str, Any], show_completed: bool) -> dic
     }
 
 
+def _load_week_start_setting(db: sqlite3.Connection) -> str:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").fetchone():
+        return "sunday"
+    row = db.execute("SELECT value_json FROM settings WHERE key = 'weekStart'").fetchone()
+    if not row:
+        return "sunday"
+    try:
+        val = json.loads(row["value_json"])
+    except (TypeError, ValueError):
+        return "sunday"
+    return val if val in {"sunday", "monday"} else "sunday"
+
+
 def search_workspace(
     db: sqlite3.Connection,
     raw_query: str,
@@ -1057,10 +1328,14 @@ def search_workspace(
     root_placement_id: str | None = None,
     limit: int | None = None,
     now_dt: datetime | None = None,
+    week_start: str | None = None,
 ) -> dict[str, Any]:
     """Project matching placements and their complete ancestor paths."""
 
-    query = parse_query(raw_query, today=today, now_dt=now_dt)
+    effective_week_start = (
+        week_start if week_start in {"sunday", "monday"} else _load_week_start_setting(db)
+    )
+    query = parse_query(raw_query, today=today, now_dt=now_dt, week_start=effective_week_start)
     root_row = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
     workspace_root = root_row["root_placement_id"] if root_row else "home"
     root = root_placement_id or workspace_root
@@ -1108,23 +1383,42 @@ def search_workspace(
 
     attachment_node_ids: set[str] = set()
     image_node_ids: set[str] = set()
+    video_node_ids: set[str] = set()
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").fetchone():
         for row in db.execute("SELECT node_id, mime_type FROM attachments"):
             attachment_node_ids.add(row["node_id"])
             mime = (row["mime_type"] or "").lower()
             if mime.startswith("image/") and mime != "image/svg+xml":
                 image_node_ids.add(row["node_id"])
+            elif mime.startswith("video/"):
+                video_node_ids.add(row["node_id"])
 
     backlink_target_ids: set[str] = set()
+    backlink_sources_by_target: dict[str, list[tuple[str, str]]] = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backlinks'").fetchone():
-        for row in db.execute("SELECT DISTINCT target_node_id FROM backlinks"):
-            backlink_target_ids.add(row["target_node_id"])
+        for row in db.execute("SELECT source_node_id, target_node_id, display_text FROM backlinks"):
+            target_id = row["target_node_id"]
+            backlink_target_ids.add(target_id)
+            backlink_sources_by_target.setdefault(target_id, []).append(
+                (row["source_node_id"], (row["display_text"] or "").lower())
+            )
 
+    tag_colors: dict[str, str] = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tag_colors'").fetchone():
+        for row in db.execute("SELECT tag, color FROM tag_colors"):
+            tag_colors[(row["tag"] or "").lower()] = (row["color"] or "").lower()
+
+    docs: dict[str, dict[str, Any]] = {}
     ctx = {
         "occurrenceCounts": occurrence_counts,
         "attachmentNodeIds": attachment_node_ids,
         "imageNodeIds": image_node_ids,
+        "videoNodeIds": video_node_ids,
         "backlinkTargetIds": backlink_target_ids,
+        "backlinkSourcesByTarget": backlink_sources_by_target,
+        "tagColors": tag_colors,
+        "nodes": nodes,
+        "docs": docs,
     }
 
     explicit_completion = bool(
@@ -1132,7 +1426,6 @@ def search_workspace(
         or query["excludedCompletion"]
         or any(flt["field"] == "completedAt" for flt in query.get("timeFilters", ()))
     )
-    docs: dict[str, dict[str, Any]] = {}
     order: list[tuple[dict[str, Any], dict[str, Any], int]] = []
     seen: set[str] = set()
     hits: set[str] = set()

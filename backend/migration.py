@@ -127,10 +127,22 @@ SCHEMA_STATEMENTS = [
   placement_id TEXT NULL REFERENCES placements(id) ON DELETE CASCADE,
   query TEXT NOT NULL DEFAULT '',
   label TEXT NOT NULL DEFAULT '',
+  rank INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 )""",
     """CREATE INDEX IF NOT EXISTS starred_items_kind_idx
   ON starred_items(kind, created_at)""",
+    """CREATE TABLE IF NOT EXISTS shortcuts (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL,
+  target_type TEXT NOT NULL CHECK (target_type IN ('placement', 'search')),
+  placement_id TEXT NULL REFERENCES placements(id) ON DELETE CASCADE,
+  query TEXT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS shortcuts_code_lower_idx
+  ON shortcuts(lower(code))""",
     """CREATE TABLE IF NOT EXISTS tag_colors (
   tag TEXT PRIMARY KEY,
   color TEXT NOT NULL,
@@ -157,6 +169,7 @@ REQUIRED_TABLES = {
     "backlinks",
     "attachments",
     "starred_items",
+    "shortcuts",
     "tag_colors",
     "settings",
 }
@@ -238,6 +251,8 @@ def _is_current(db: sqlite3.Connection) -> bool:
     if _nodes_has_layout_check(db):
         return False
     if "column_width" not in _columns(db, "nodes"):
+        return False
+    if "rank" not in _columns(db, "starred_items"):
         return False
     if not db.execute("SELECT 1 FROM schema_versions WHERE version = ?", (VERSION,)).fetchone():
         return False
@@ -465,6 +480,7 @@ def _migrate_legacy(db: sqlite3.Connection, tables: set[str]) -> None:
     _validate_legacy_edges(child_rows, node_ids)
 
     for table in (
+        "shortcuts",
         "starred_items",
         "attachments",
         "backlinks",
@@ -588,6 +604,13 @@ def _migrate(db: sqlite3.Connection) -> None:
         _create_schema(db)
         if "column_width" not in _columns(db, "nodes"):
             db.execute("ALTER TABLE nodes ADD COLUMN column_width INTEGER NULL")
+        if "rank" not in _columns(db, "starred_items"):
+            db.execute("ALTER TABLE starred_items ADD COLUMN rank INTEGER NOT NULL DEFAULT 0")
+            rows = db.execute(
+                "SELECT id FROM starred_items ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            for idx, row in enumerate(rows):
+                db.execute("UPDATE starred_items SET rank = ? WHERE id = ?", (idx, row["id"]))
         _ensure_root(db)
         rebuild_all_backlinks(db)
         _record_version(db)

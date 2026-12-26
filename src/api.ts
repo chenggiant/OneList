@@ -8,8 +8,11 @@ import {
   type CommandResult,
   type Cursor,
   type ExportFormat,
+  type FoundDateItem,
   type NodeId,
   type PlacementId,
+  type ShortcutItem,
+  type ShortcutTargetType,
   type StarredItem,
   type Workspace,
 } from './domain'
@@ -225,6 +228,89 @@ export async function renameStarred(starId: string, label: string): Promise<Star
 export async function deleteStarred(starId: string): Promise<void> {
   const response = await fetch('/api/starred/' + encodeURIComponent(starId), { method: 'DELETE' })
   if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to remove starred item'))
+}
+
+export async function reorderStarred(ids: string[]): Promise<StarredItem[]> {
+  const response = await fetch('/api/starred/reorder', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ ids }),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to reorder starred items'))
+  const data: unknown = await response.json()
+  return Array.isArray(data) ? (data as StarredItem[]) : []
+}
+
+export async function listShortcuts(): Promise<ShortcutItem[]> {
+  const response = await fetch('/api/shortcuts', { headers: { Accept: 'application/json' } })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load shortcuts'))
+  const data: unknown = await response.json()
+  if (Array.isArray(data)) return data as ShortcutItem[]
+  if (data && typeof data === 'object' && 'shortcuts' in data && Array.isArray((data as { shortcuts: unknown }).shortcuts)) {
+    return (data as { shortcuts: ShortcutItem[] }).shortcuts
+  }
+  return []
+}
+
+export async function createShortcut(input: {
+  code: string
+  targetType: ShortcutTargetType
+  placementId?: PlacementId | null
+  query?: string | null
+  label?: string
+}): Promise<ShortcutItem> {
+  const response = await fetch('/api/shortcuts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(input),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to create shortcut'))
+  return (await response.json()) as ShortcutItem
+}
+
+export async function updateShortcut(
+  shortcutId: string,
+  patch: {
+    code?: string
+    label?: string
+    placementId?: PlacementId | null
+    query?: string | null
+  },
+): Promise<ShortcutItem> {
+  const response = await fetch('/api/shortcuts/' + encodeURIComponent(shortcutId), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to update shortcut'))
+  return (await response.json()) as ShortcutItem
+}
+
+export async function deleteShortcut(shortcutId: string): Promise<void> {
+  const response = await fetch('/api/shortcuts/' + encodeURIComponent(shortcutId), { method: 'DELETE' })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to delete shortcut'))
+}
+
+export async function fetchFoundDates(params?: {
+  from?: string
+  to?: string
+  rootPlacementId?: PlacementId
+}): Promise<FoundDateItem[]> {
+  const search = new URLSearchParams()
+  if (params?.from) search.set('from', params.from)
+  if (params?.to) search.set('to', params.to)
+  if (params?.rootPlacementId) search.set('rootPlacementId', params.rootPlacementId)
+  const qs = search.toString()
+  const response = await fetch('/api/dates/found' + (qs ? `?${qs}` : ''), {
+    headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load found dates'))
+  const data: unknown = await response.json()
+  if (Array.isArray(data)) return data as FoundDateItem[]
+  if (data && typeof data === 'object' && 'dates' in data && Array.isArray((data as { dates: unknown }).dates)) {
+    return (data as { dates: FoundDateItem[] }).dates
+  }
+  return []
 }
 
 export async function loadTagColors(): Promise<Record<string, string>> {

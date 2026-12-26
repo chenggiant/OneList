@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { Attachment } from '../domain'
 import { Icon } from '../icons'
@@ -13,18 +14,36 @@ function isImage(attachment: Attachment): boolean {
   return attachment.mimeType.startsWith('image/') && attachment.mimeType !== 'image/svg+xml'
 }
 
+function isPdf(attachment: Attachment): boolean {
+  return attachment.mimeType === 'application/pdf' || attachment.filename.toLowerCase().endsWith('.pdf')
+}
+
+function defaultWidthForThumbnailSize(size: 'big' | 'small' = 'big'): number {
+  return size === 'small' ? 200 : 480
+}
+
 type ItemProps = {
   attachment: Attachment
+  imageThumbnailSize?: 'big' | 'small'
   onResize: (attachmentId: string, width: number) => void
   onDelete: (attachmentId: string) => void
   onOpenLightbox: (attachment: Attachment) => void
+  onOpenSettings?: () => void
 }
 
-function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }: ItemProps) {
+function ImageAttachmentCard({
+  attachment,
+  imageThumbnailSize = 'big',
+  onResize,
+  onDelete,
+  onOpenLightbox,
+  onOpenSettings,
+}: ItemProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [draftWidth, setDraftWidth] = useState<number | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
-  const effectiveWidth = draftWidth ?? attachment.displayWidth ?? 480
+  const defaultWidth = defaultWidthForThumbnailSize(imageThumbnailSize)
+  const effectiveWidth = draftWidth ?? attachment.displayWidth ?? defaultWidth
 
   useEffect(() => () => {
     resizeCleanupRef.current?.()
@@ -68,7 +87,7 @@ function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }:
       finished = true
       cleanup()
       setDraftWidth(null)
-      if (latest !== (attachment.displayWidth ?? 480)) onResize(attachment.id, latest)
+      if (latest !== (attachment.displayWidth ?? defaultWidth)) onResize(attachment.id, latest)
     }
     const onCancel = () => {
       if (finished) return
@@ -88,6 +107,7 @@ function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }:
       className="wf-image-slot"
       data-testid="attachment-item"
       data-attachment-id={attachment.id}
+      data-thumbnail-size={imageThumbnailSize}
       style={{ width: `min(100%, ${effectiveWidth}px)` }}
     >
       <div className="image-viewer" onDoubleClick={() => onOpenLightbox(attachment)}>
@@ -151,6 +171,18 @@ function ImageAttachmentCard({ attachment, onResize, onDelete, onOpenLightbox }:
               >
                 <Icon name="download" size={14} /> Download
               </a>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  data-testid="image-menu-settings"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    onOpenSettings()
+                  }}
+                >
+                  <Icon name="sliders" size={14} /> Settings
+                </button>
+              )}
               <button
                 type="button"
                 className="danger"
@@ -221,34 +253,252 @@ function FileAttachmentCard({
   )
 }
 
+function PdfAttachmentCard({
+  attachment,
+  onOpenViewer,
+  onDelete,
+}: {
+  attachment: Attachment
+  onOpenViewer: (attachment: Attachment) => void
+  onDelete: (attachmentId: string) => void
+}) {
+  return (
+    <div
+      className="wf-pdf-card"
+      data-testid="pdf-preview-card"
+      data-attachment-id={attachment.id}
+    >
+      <button
+        type="button"
+        className="wf-pdf-cover"
+        data-testid="pdf-cover-trigger"
+        aria-label={`Preview PDF ${attachment.filename}`}
+        onClick={() => onOpenViewer(attachment)}
+      >
+        <div className="wf-pdf-cover-sheet">
+          <span className="wf-pdf-badge">PDF</span>
+          <Icon name="doc" size={26} />
+          <span className="wf-pdf-cover-hint">Click to view</span>
+        </div>
+      </button>
+      <div className="wf-pdf-meta">
+        <button
+          type="button"
+          className="wf-pdf-title"
+          title={attachment.filename}
+          onClick={() => onOpenViewer(attachment)}
+        >
+          {attachment.filename}
+        </button>
+        <span className="wf-file-size">{formatSize(attachment.sizeBytes)}</span>
+        <div className="wf-pdf-actions">
+          <button
+            type="button"
+            className="wf-file-action"
+            data-testid="pdf-expand-button"
+            aria-label={`Open ${attachment.filename}`}
+            title="View PDF"
+            onClick={() => onOpenViewer(attachment)}
+          >
+            <Icon name="expandFull" size={14} />
+          </button>
+          <a
+            className="wf-file-action"
+            href={attachment.url + '?download=1'}
+            download={attachment.filename}
+            aria-label={`Download ${attachment.filename}`}
+            title="Download"
+          >
+            <Icon name="download" size={14} />
+          </a>
+          <button
+            type="button"
+            className="wf-file-action danger"
+            data-testid="attachment-delete-button"
+            aria-label={`Delete ${attachment.filename}`}
+            title="Delete"
+            onClick={() => onDelete(attachment.id)}
+          >
+            <Icon name="trash" size={14} />
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function PdfViewerModal({
+  attachment,
+  onClose,
+  onDelete,
+}: {
+  attachment: Attachment
+  onClose: () => void
+  onDelete?: (attachmentId: string) => void
+}) {
+  const modalRef = useRef<HTMLDivElement>(null)
+  const inlineUrl = `/api/attachments/${encodeURIComponent(attachment.id)}/file?inline=1`
+
+  useLayoutEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    focusFirstFocusable(modalRef.current)
+    return () => {
+      if (previous && previous !== document.body && previous.isConnected) previous.focus()
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+        return
+      }
+      trapTabKey(event, modalRef.current)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onClose])
+
+  return createPortal(
+    <div
+      ref={modalRef}
+      className="wf-lightbox wf-pdf-viewer-modal"
+      data-testid="pdf-viewer-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={attachment.filename}
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div className="wf-lightbox-bar">
+        <span className="wf-lightbox-title">{attachment.filename}</span>
+        <div className="wf-lightbox-actions">
+          <a
+            href={inlineUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="wf-lightbox-btn"
+            title="Open in new tab"
+            aria-label="Open PDF in new tab"
+          >
+            <Icon name="external" size={16} />
+          </a>
+          <a
+            href={attachment.url + '?download=1'}
+            download={attachment.filename}
+            className="wf-lightbox-btn"
+            data-testid="pdf-viewer-download"
+            title="Download"
+            aria-label="Download PDF"
+          >
+            <Icon name="download" size={16} />
+          </a>
+          {onDelete && (
+            <button
+              type="button"
+              className="wf-lightbox-btn"
+              title="Delete"
+              aria-label="Delete PDF"
+              onClick={() => {
+                onDelete(attachment.id)
+                onClose()
+              }}
+            >
+              <Icon name="trash" size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="wf-lightbox-btn"
+            data-testid="pdf-viewer-close"
+            title="Close"
+            aria-label="Close PDF viewer"
+            onClick={onClose}
+          >
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+      </div>
+      <div
+        className="wf-pdf-viewer-stage"
+        onClick={event => {
+          if (event.target === event.currentTarget) onClose()
+        }}
+      >
+        <iframe
+          className="wf-pdf-viewer-frame"
+          data-testid="pdf-viewer-frame"
+          src={inlineUrl}
+          title={attachment.filename}
+        />
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 export function AttachmentsView({
   attachments,
+  imageThumbnailSize = 'big',
   onResize,
   onDelete,
   onOpenLightbox,
+  onOpenPdf,
+  onOpenSettings,
 }: {
   attachments: readonly Attachment[]
+  imageThumbnailSize?: 'big' | 'small'
   onResize: (attachmentId: string, width: number) => void
   onDelete: (attachmentId: string) => void
   onOpenLightbox: (attachment: Attachment) => void
+  onOpenPdf?: (attachment: Attachment) => void
+  onOpenSettings?: () => void
 }) {
+  const [activePdf, setActivePdf] = useState<Attachment | null>(null)
   if (!attachments.length) return null
+
+  function handleOpenPdf(attachment: Attachment) {
+    if (onOpenPdf) onOpenPdf(attachment)
+    else setActivePdf(attachment)
+  }
+
   return (
-    <div className="file-preview" data-testid="file-preview">
-      {attachments.map(attachment =>
-        isImage(attachment) ? (
-          <ImageAttachmentCard
-            key={attachment.id}
-            attachment={attachment}
-            onResize={onResize}
-            onDelete={onDelete}
-            onOpenLightbox={onOpenLightbox}
-          />
-        ) : (
-          <FileAttachmentCard key={attachment.id} attachment={attachment} onDelete={onDelete} />
-        ),
+    <>
+      <div className="file-preview" data-testid="file-preview">
+        {attachments.map(attachment =>
+          isImage(attachment) ? (
+            <ImageAttachmentCard
+              key={attachment.id}
+              attachment={attachment}
+              imageThumbnailSize={imageThumbnailSize}
+              onResize={onResize}
+              onDelete={onDelete}
+              onOpenLightbox={onOpenLightbox}
+              onOpenSettings={onOpenSettings}
+            />
+          ) : isPdf(attachment) ? (
+            <PdfAttachmentCard
+              key={attachment.id}
+              attachment={attachment}
+              onOpenViewer={handleOpenPdf}
+              onDelete={onDelete}
+            />
+          ) : (
+            <FileAttachmentCard key={attachment.id} attachment={attachment} onDelete={onDelete} />
+          ),
+        )}
+      </div>
+      {activePdf && (
+        <PdfViewerModal
+          attachment={activePdf}
+          onClose={() => setActivePdf(null)}
+          onDelete={onDelete}
+        />
       )}
-    </div>
+    </>
   )
 }
 

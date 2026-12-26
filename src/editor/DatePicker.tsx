@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { FoundDateItem, PlacementId } from '../domain'
 import {
   addDays,
   buildCalendarMonth,
+  DATE_FORMAT_PRESETS,
+  DEFAULT_DATE_FORMAT,
   formatDateRange,
   formatIsoDate,
   normalizeDateRange,
   parseDateInput,
   parseIsoDate,
+  weekdayHeaders,
+  type WeekStart,
 } from '../dates'
 import { Icon } from '../icons'
 import { trapTabKey } from '../Modal'
@@ -17,7 +22,6 @@ const FULL_MONTH_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ]
 const FULL_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-const WEEKDAY_HEADERS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
 
 function formatFullDateLabel(iso: string): string {
   const parsed = parseIsoDate(iso)
@@ -28,17 +32,19 @@ function formatFullDateLabel(iso: string): string {
 export function DateSuggestionPopup({
   date,
   endDate,
+  dateFormat,
   rect,
   onAccept,
   onOpenPicker,
 }: {
   date: string
   endDate?: string
+  dateFormat?: string
   rect: { left: number; bottom: number }
   onAccept: () => void
   onOpenPicker: () => void
 }) {
-  const label = formatDateRange(date, endDate)
+  const label = formatDateRange(date, endDate, dateFormat)
   const left = Math.max(12, Math.min(rect.left, window.innerWidth - 230))
   const top = Math.min(rect.bottom + 6, window.innerHeight - 90)
   return (
@@ -83,21 +89,67 @@ export function DateSuggestionPopup({
   )
 }
 
+export function FoundDatesList({
+  items,
+  dateFormat,
+  onSelect,
+}: {
+  items: readonly FoundDateItem[]
+  dateFormat?: string
+  onSelect?: (placementId: PlacementId) => void
+}) {
+  if (!items.length) return null
+  return (
+    <div className="wf-found-dates" data-testid="found-dates-list">
+      <div className="wf-found-dates-header">Found Dates ({items.length})</div>
+      <div className="wf-found-dates-items">
+        {items.slice(0, 8).map((item, idx) => (
+          <button
+            key={`${item.placementId}-${item.date}-${item.source}-${idx}`}
+            type="button"
+            className={'wf-found-date-item' + (item.completed ? ' done' : '')}
+            data-testid="found-date-item"
+            data-placement-id={item.placementId}
+            onClick={() => onSelect?.(item.placementId)}
+          >
+            <span className="wf-found-date-label">
+              {formatDateRange(item.date, item.endDate ?? undefined, dateFormat)}
+            </span>
+            <span className="wf-found-date-title">{item.title || 'Untitled'}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export function DatePickerPopover({
   initialDate,
   initialEndDate,
   canRemove,
+  dateFormat = DEFAULT_DATE_FORMAT,
+  weekStart = 'sunday',
+  foundDates,
   rect,
   onConfirm,
   onRemove,
+  onChangeDateFormat,
+  onOpenFormatSettings,
+  onJumpToFoundDate,
   onClose,
 }: {
   initialDate: string
   initialEndDate?: string
   canRemove?: boolean
+  dateFormat?: string
+  weekStart?: WeekStart
+  foundDates?: readonly FoundDateItem[]
   rect: { left: number; bottom: number }
   onConfirm: (date: string, endDate?: string) => void
   onRemove?: () => void
+  onChangeDateFormat?: (format: string) => void
+  onOpenFormatSettings?: () => void
+  onJumpToFoundDate?: (placementId: PlacementId) => void
   onClose: (reason?: 'escape' | 'outside') => void
 }) {
   const popoverRef = useRef<HTMLDivElement>(null)
@@ -113,6 +165,11 @@ export function DatePickerPopover({
   const [focusedIso, setFocusedIso] = useState<string>(initialDate)
   const [viewYear, setViewYear] = useState(initial.getFullYear())
   const [viewMonth, setViewMonth] = useState(initial.getMonth())
+  const [selectedFormat, setSelectedFormat] = useState(dateFormat)
+
+  useEffect(() => {
+    setSelectedFormat(dateFormat)
+  }, [dateFormat])
 
   useEffect(() => {
     inputRef.current?.focus()
@@ -140,7 +197,8 @@ export function DatePickerPopover({
     }
   }, [onClose])
 
-  const cells = useMemo(() => buildCalendarMonth(viewYear, viewMonth), [viewYear, viewMonth])
+  const headers = useMemo(() => weekdayHeaders(weekStart), [weekStart])
+  const cells = useMemo(() => buildCalendarMonth(viewYear, viewMonth, new Date(), weekStart), [viewYear, viewMonth, weekStart])
 
   function stepMonth(delta: number) {
     const d = new Date(viewYear, viewMonth + delta, 1)
@@ -162,7 +220,7 @@ export function DatePickerPopover({
   function handleTextChange(next: string) {
     setText(next)
     setInputError('')
-    const parsed = parseDateInput(next)
+    const parsed = parseDateInput(next, new Date(), weekStart)
     if (parsed) {
       setStartIso(parsed.date)
       setEndIso(parsed.endDate)
@@ -181,7 +239,7 @@ export function DatePickerPopover({
       setInputError('Enter a valid date (e.g. 2026-12-25 or tomorrow)')
       return
     }
-    const parsed = parseDateInput(text)
+    const parsed = parseDateInput(text, new Date(), weekStart)
     if (!parsed) {
       setInputError('Unrecognized date format')
       return
@@ -197,7 +255,7 @@ export function DatePickerPopover({
     } else if (kind === 'tomorrow') {
       onConfirm(formatIsoDate(addDays(now, 1)))
     } else {
-      const nextWeek = parseDateInput('next week', now)
+      const nextWeek = parseDateInput('next week', now, weekStart)
       if (nextWeek) onConfirm(nextWeek.date, nextWeek.endDate)
     }
   }
@@ -291,8 +349,8 @@ export function DatePickerPopover({
             </button>
           </div>
         </div>
-        <div className="wf-date-picker-weekdays">
-          {WEEKDAY_HEADERS.map(day => <span key={day}>{day}</span>)}
+        <div className="wf-date-picker-weekdays" data-testid="date-picker-weekdays" data-week-start={weekStart}>
+          {headers.map(day => <span key={day}>{day}</span>)}
         </div>
         <div
           ref={gridRef}
@@ -347,10 +405,12 @@ export function DatePickerPopover({
                     moveCalendarFocus(formatIsoDate(next))
                   } else if (event.key === 'Home') {
                     event.preventDefault()
-                    moveCalendarFocus(formatIsoDate(addDays(base, -base.getDay())))
+                    const offset = weekStart === 'monday' ? (base.getDay() + 6) % 7 : base.getDay()
+                    moveCalendarFocus(formatIsoDate(addDays(base, -offset)))
                   } else if (event.key === 'End') {
                     event.preventDefault()
-                    moveCalendarFocus(formatIsoDate(addDays(base, 6 - base.getDay())))
+                    const offset = weekStart === 'monday' ? (base.getDay() + 6) % 7 : base.getDay()
+                    moveCalendarFocus(formatIsoDate(addDays(base, 6 - offset)))
                   }
                 }}
               >
@@ -386,6 +446,37 @@ export function DatePickerPopover({
             <span className="wf-switch-thumb" />
           </button>
         </label>
+        <div className="wf-date-format-row">
+          <label className="wf-date-format-label" htmlFor="wf-date-picker-format">Format</label>
+          <select
+            id="wf-date-picker-format"
+            className="wf-date-format-select"
+            data-testid="date-picker-format-select"
+            aria-label="Date format"
+            value={selectedFormat}
+            onChange={event => {
+              const next = event.target.value
+              setSelectedFormat(next)
+              onChangeDateFormat?.(next)
+            }}
+          >
+            {DATE_FORMAT_PRESETS.map(preset => (
+              <option key={preset.value} value={preset.value}>{preset.example}</option>
+            ))}
+          </select>
+          {onOpenFormatSettings && (
+            <button
+              type="button"
+              className="wf-date-format-settings-btn"
+              data-testid="date-picker-format-settings"
+              aria-label="Date settings"
+              title="Open date settings"
+              onClick={onOpenFormatSettings}
+            >
+              <Icon name="sliders" size={12} />
+            </button>
+          )}
+        </div>
         {canRemove && !rangeMode && Boolean(initialEndDate) && (
           <button
             type="button"
@@ -405,6 +496,13 @@ export function DatePickerPopover({
           >
             Remove date
           </button>
+        )}
+        {foundDates && foundDates.length > 0 && (
+          <FoundDatesList
+            items={foundDates}
+            dateFormat={selectedFormat}
+            onSelect={onJumpToFoundDate}
+          />
         )}
       </div>
     </div>

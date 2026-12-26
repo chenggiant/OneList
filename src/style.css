@@ -453,7 +453,7 @@ aside.wf-sidebar {
   display: flex;
   align-items: center;
   height: 30px;
-  padding-right: 12px;
+  padding-right: 6px;
   gap: 0;
   color: var(--wf-text-tertiary);
   font-size: 14px;
@@ -464,6 +464,83 @@ aside.wf-sidebar {
 .wf-sidebar-node:hover {
   background: var(--wf-gray-300);
   color: var(--wf-text-secondary);
+}
+
+.wf-sidebar-add-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--wf-text-tertiary);
+  opacity: 0;
+  flex: none;
+  margin-left: 2px;
+}
+
+.wf-sidebar-node:hover .wf-sidebar-add-btn,
+.wf-sidebar-node:focus-within .wf-sidebar-add-btn,
+.wf-sidebar-home-row:hover .wf-sidebar-add-btn,
+.wf-sidebar-home-row:focus-within .wf-sidebar-add-btn,
+.wf-sidebar-add-btn:focus-visible {
+  opacity: 1;
+}
+
+.wf-sidebar-add-btn:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+}
+
+.wf-sidebar-inline-create {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding-right: 10px;
+}
+
+.wf-sidebar-inline-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 18px;
+  background: var(--wf-bg-primary);
+  color: var(--wf-text-primary);
+  border: 1px solid var(--wf-text-tint);
+}
+
+.wf-sidebar-star-row {
+  position: relative;
+}
+
+.wf-sidebar-star-row.wf-star-dragging {
+  opacity: 0.45;
+}
+
+.wf-sidebar-star-row.wf-star-drop-before::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: -1px;
+  height: 2px;
+  background: var(--wf-text-tint);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.wf-sidebar-star-row.wf-star-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--wf-text-tint);
+  border-radius: 2px;
+  pointer-events: none;
 }
 
 .wf-sidebar-node.active {
@@ -617,6 +694,85 @@ main {
 
 .app.open main {
   padding-left: var(--wf-sidebar-width);
+}
+
+/* Multi-Pane Workspace Container */
+.wf-panes-container {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--wf-bg-primary);
+  transition: padding-left 0.22s ease;
+}
+
+.app.open .wf-panes-container {
+  padding-left: var(--wf-sidebar-width);
+}
+
+.wf-pane {
+  flex: 1 0 360px;
+  min-width: 320px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--wf-bg-primary);
+  border-top: 2px solid transparent;
+}
+
+.wf-pane.wf-pane-active {
+  border-top-color: var(--wf-text-tint);
+}
+
+.wf-pane > main.wf-pane-main {
+  padding-left: 0;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: auto;
+}
+
+.wf-pane article.wf-page {
+  padding: 20px 32px 120px 56px;
+  margin-top: 12px;
+}
+
+.wf-pane-resizer {
+  flex: 0 0 6px;
+  width: 6px;
+  cursor: col-resize;
+  position: relative;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+  z-index: 12;
+}
+
+.wf-pane-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--wf-border-primary);
+  transition: background-color 0.12s ease, width 0.12s ease;
+}
+
+.wf-pane-resizer:hover::after,
+.wf-pane-resizer.resizing::after {
+  left: 1px;
+  width: 3px;
+  background: var(--wf-text-tint);
+}
+
+.wf-sidebar-open-btn-active {
+  color: var(--wf-text-tint);
 }
 
 /* Top Header Bar (.wf-header) */
@@ -887,6 +1043,49 @@ article.wf-page.wf-page-table {
   padding: 24px 48px 140px 64px;
 }
 
+.wf-page-title-wrap {
+  position: relative;
+  margin: 0 0 4px 0;
+  margin-left: -4px;
+}
+
+.wf-page-title-wrap.has-preview h1.wf-page-title {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--wf-text-primary);
+}
+
+.wf-page-title-wrap.has-preview h1.wf-page-title::selection {
+  background: var(--wf-bg-selected);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.wf-page-title-preview {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  font-size: 1.424rem;
+  font-weight: 700;
+  line-height: 34px;
+  letter-spacing: 0;
+  color: var(--wf-text-primary);
+  padding: 2px 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: visible;
+}
+
+.wf-page-title-preview .inline-tag,
+.wf-page-title-preview .external-link,
+.wf-page-title-preview .internal-link,
+.wf-page-title-preview .date-tag,
+.wf-page-title-preview .tag-color-trigger,
+.wf-page-title-preview .link-edit-trigger,
+.wf-page-title-preview .link-hover-wrap {
+  pointer-events: auto;
+}
+
 h1.wf-page-title,
 .wf-page-title-input {
   display: block;
@@ -900,8 +1099,58 @@ h1.wf-page-title,
   padding: 2px 4px;
   margin-left: -4px;
   border-radius: 5px;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   transition: background-color 0.12s ease;
+}
+
+.wf-page-title-wrap h1.wf-page-title {
+  margin: 0;
+}
+
+.wf-page-note-wrap {
+  position: relative;
+  margin: 0 0 8px 0;
+  margin-left: -4px;
+}
+
+.wf-page-note-wrap.has-preview .wf-page-note {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--wf-text-secondary);
+}
+
+.wf-page-note-wrap.has-preview .wf-page-note::selection {
+  background: var(--wf-bg-selected);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.wf-page-note-preview {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  font-size: 13px;
+  line-height: 17px;
+  color: var(--wf-text-tertiary);
+  padding: 2px 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: visible;
+}
+
+.wf-page-note-preview .inline-tag,
+.wf-page-note-preview .external-link,
+.wf-page-note-preview .internal-link,
+.wf-page-note-preview .date-tag,
+.wf-page-note-preview .tag-color-trigger,
+.wf-page-note-preview .link-edit-trigger,
+.wf-page-note-preview .link-hover-wrap {
+  pointer-events: auto;
+}
+
+.wf-page-note-wrap .wf-page-note {
+  margin: 0;
 }
 
 h1.wf-page-title[contenteditable='true']:hover,
@@ -1456,7 +1705,8 @@ dialog::backdrop {
     --wf-indent: 20px;
   }
 
-  .app.open main {
+  .app.open main,
+  .app.open .wf-panes-container {
     padding-left: 0;
   }
 

@@ -769,3 +769,74 @@ test('is:todo matches layoutMode=todo (not incomplete bullets) and all node-type
   assert.deepEqual(hits('is:h1 OR is:quote'), ['p-h1', 'p-quote'])
   assert.deepEqual(hits('is:heading > is:todo'), ['p-child-todo'])
 })
+
+test('Wave 4 search operators: text:, highlight:, color:, has:link, has:video, and in:backlink: with negation', () => {
+  const mkNode = (id, text, textMarks = [], note = '', noteMarks = []) => ({
+    id,
+    text: { text, marks: textMarks },
+    note: { text: note, marks: noteMarks },
+    completedAt: null,
+    layoutMode: 'list',
+  })
+
+  const nodes = [
+    mkNode('n-bold', 'Bold title', [{ kind: 'bold', start: 0, end: 4 }]),
+    mkNode('n-note-strike', 'Plain title', [], 'Struck note', [{ kind: 'strike', start: 0, end: 6 }]),
+    mkNode('n-red', 'Red text', [{ kind: 'color', start: 0, end: 3, color: 'red' }]),
+    mkNode('n-hl', 'Highlighted', [{ kind: 'highlight', start: 0, end: 11, color: 'yellow' }]),
+    mkNode('n-tag', 'Tagged #wf item'),
+    mkNode('n-link', 'Docs site', [{ kind: 'link', start: 0, end: 4, href: 'https://example.com' }]),
+    mkNode('n-raw-url', 'See https://example.org/spec'),
+    mkNode('n-yt', 'Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+    mkNode('n-vid-file', 'Uploaded demo clip'),
+    mkNode('n-target', 'Target Specification'),
+    mkNode('n-source', 'Sprint review mentions Target', [{ kind: 'reference', start: 23, end: 29, target: 'n-target' }]),
+  ]
+
+  const workspace = makeWorkspace(nodes, [
+    makePlacement('home', null, null, 'a'),
+    ...nodes.map((n, idx) => makePlacement(`p-${n.id}`, 'home', n.id, String(idx).padStart(2, '0'))),
+  ])
+
+  const opts = {
+    tagColors: new Map([['#wf', 'blue']]),
+    videoNodeIds: new Set(['n-vid-file']),
+  }
+  const hits = (q) => [...searchRows(workspace, 'home', q, opts).hits]
+
+  // text: styles & colors
+  assert.deepEqual(hits('text:bold'), ['p-n-bold'])
+  assert.deepEqual(hits('text:strikethrough'), ['p-n-note-strike'])
+  assert.deepEqual(hits('text:strike'), ['p-n-note-strike'])
+  assert.deepEqual(hits('text:red'), ['p-n-red'])
+  assert.deepEqual(hits('text:any'), ['p-n-red'])
+  assert.equal(hits('-text:bold').includes('p-n-bold'), false)
+  assert.equal(hits('-text:bold').includes('p-n-red'), true)
+
+  // highlight:
+  assert.deepEqual(hits('highlight:yellow'), ['p-n-hl'])
+  assert.deepEqual(hits('highlight:any'), ['p-n-hl'])
+  assert.equal(hits('-highlight:yellow').includes('p-n-hl'), false)
+
+  // color: matches text color, highlight, and tagColors
+  assert.deepEqual(hits('color:red'), ['p-n-red'])
+  assert.deepEqual(hits('color:yellow'), ['p-n-hl'])
+  assert.deepEqual(hits('color:blue'), ['p-n-tag'])
+  assert.deepEqual(hits('color:any'), ['p-n-red', 'p-n-hl', 'p-n-tag'])
+  assert.equal(hits('-color:blue').includes('p-n-tag'), false)
+
+  // has:link & has:video
+  assert.deepEqual(hits('has:link'), ['p-n-link', 'p-n-raw-url', 'p-n-yt', 'p-n-source'])
+  assert.equal(hits('-has:link').includes('p-n-link'), false)
+  assert.equal(hits('-has:link').includes('p-n-bold'), true)
+  assert.deepEqual(hits('has:video'), ['p-n-yt', 'p-n-vid-file'])
+  assert.equal(hits('-has:video').includes('p-n-yt'), false)
+
+  // in:backlink: & quoted phrase & bare in:backlink
+  assert.deepEqual(hits('in:backlink:sprint'), ['p-n-target'])
+  assert.deepEqual(hits('in:backlink:"sprint review"'), ['p-n-target'])
+  assert.deepEqual(hits('in:backlink:nonexistent'), [])
+  assert.deepEqual(hits('in:backlink'), ['p-n-target'])
+  assert.equal(hits('-in:backlink:sprint').includes('p-n-target'), false)
+  assert.equal(hits('-in:backlink:sprint').includes('p-n-bold'), true)
+})

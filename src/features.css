@@ -195,6 +195,110 @@
   color: #b91c1c;
 }
 
+/* Wave 4: Inline PDF Preview Card & Full-Screen PDF Viewer Modal */
+.wf-pdf-card {
+  display: inline-flex;
+  flex-direction: column;
+  width: min(100%, 260px);
+  border: 1px solid var(--wf-border-secondary);
+  border-radius: 8px;
+  background: var(--wf-bg-secondary);
+  overflow: hidden;
+}
+
+.wf-pdf-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 112px;
+  padding: 12px;
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.08), rgba(73, 186, 242, 0.08));
+  border-bottom: 1px solid var(--wf-border-secondary);
+  cursor: pointer;
+}
+
+.wf-pdf-cover:hover {
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.14), rgba(73, 186, 242, 0.14));
+}
+
+.wf-pdf-cover-sheet {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 78px;
+  height: 88px;
+  border-radius: 6px;
+  background: var(--wf-bg-primary);
+  border: 1px solid var(--wf-border-primary);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  color: var(--wf-text-secondary);
+}
+
+.wf-pdf-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #dc2626;
+}
+
+.wf-pdf-cover-hint {
+  font-size: 10px;
+  color: var(--wf-text-tertiary);
+}
+
+.wf-pdf-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.wf-pdf-title {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--wf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+}
+
+.wf-pdf-title:hover {
+  color: var(--wf-text-sky);
+  text-decoration: underline;
+}
+
+.wf-pdf-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.wf-pdf-viewer-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 8px 24px 24px;
+}
+
+.wf-pdf-viewer-frame {
+  width: min(1040px, 100%);
+  height: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
 .row.wf-file-drop-target > .line {
   background: rgba(73, 186, 242, 0.12);
   border-radius: 6px;
@@ -431,6 +535,21 @@
   color: var(--wf-text-secondary);
 }
 
+.search-shortcut-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--wf-text-tertiary);
+  flex: none;
+}
+
+.search-shortcut-btn:hover,
+.search-shortcut-btn.active {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-tint);
+}
+
 .wf-sidebar-section {
   margin-bottom: 8px;
 }
@@ -578,6 +697,143 @@
   text-align: center;
   font-size: 14px;
   color: var(--wf-text-tertiary);
+}
+
+.wf-jump-option-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-radius: 6px;
+  padding-right: 4px;
+}
+
+.wf-jump-option-row.active,
+.wf-jump-option-row:hover {
+  background: var(--wf-gray-200);
+}
+
+.wf-jump-option-row > .wf-jump-option {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+
+.wf-jump-option-row > .wf-jump-option:hover,
+.wf-jump-option-row > .wf-jump-option.active {
+  background: transparent;
+}
+
+.wf-jump-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wf-jump-shortcut-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--wf-font-mono);
+  background: var(--wf-bg-secondary);
+  border: 1px solid var(--wf-border-primary);
+  color: var(--wf-text-tint);
+}
+
+.wf-jump-add-shortcut-btn {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--wf-text-secondary);
+  background: var(--wf-bg-primary);
+  border: 1px solid var(--wf-border-secondary);
+  opacity: 0;
+  transition: opacity 0.1s ease, background-color 0.1s ease;
+}
+
+.wf-jump-option-row:hover .wf-jump-add-shortcut-btn,
+.wf-jump-option-row.active .wf-jump-add-shortcut-btn,
+.wf-jump-add-shortcut-btn:focus-visible {
+  opacity: 1;
+}
+
+.wf-jump-add-shortcut-btn:hover {
+  color: var(--wf-text-primary);
+  border-color: var(--wf-text-tint);
+}
+
+.wf-jump-shortcut-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+.wf-jump-shortcut-input {
+  width: 116px;
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-family: var(--wf-font-mono);
+  color: var(--wf-text-primary);
+  background: var(--wf-bg-primary);
+  border: 1px solid var(--wf-text-tint);
+  border-radius: 4px;
+}
+
+.wf-jump-shortcut-save,
+.wf-jump-shortcut-delete {
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.wf-jump-shortcut-save {
+  background: var(--wf-text-tint);
+  color: #ffffff;
+}
+
+.wf-jump-shortcut-save:hover {
+  background: var(--wf-text-sky);
+}
+
+.wf-jump-shortcut-delete {
+  color: #b91c1c;
+}
+
+.wf-jump-shortcut-delete:hover {
+  background: #fef2f2;
+}
+
+.wf-jump-shortcut-error {
+  width: 100%;
+  font-size: 11px;
+  color: #b91c1c;
+}
+
+.wf-shortcut-prompt-modal {
+  width: min(420px, 92vw);
+}
+
+.wf-shortcut-prompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.wf-shortcut-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .wf-jump-option {
@@ -965,11 +1221,11 @@
 
 .tag-color-trigger {
   position: absolute;
-  bottom: calc(100% - 2px);
-  right: 0;
+  top: 50%;
+  right: 100%;
   left: auto;
-  top: auto;
-  transform: none;
+  bottom: auto;
+  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   justify-content: center;

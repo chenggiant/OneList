@@ -393,6 +393,106 @@
   background: #fef2f2;
 }
 
+.wf-date-format-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.wf-date-format-label {
+  font-size: 12px;
+  color: var(--wf-text-secondary);
+  flex: none;
+}
+
+.wf-date-format-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  font-size: 12px;
+  color: var(--wf-text-primary);
+  background: var(--wf-bg-secondary);
+  border: 1px solid var(--wf-border-secondary);
+  border-radius: 5px;
+}
+
+.wf-date-format-settings-btn {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: 4px;
+  color: var(--wf-text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wf-date-format-settings-btn:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-primary);
+}
+
+.wf-found-dates {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--wf-border-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wf-found-dates-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--wf-text-tertiary);
+}
+
+.wf-found-dates-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.wf-found-date-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--wf-text-secondary);
+  text-align: left;
+}
+
+.wf-found-date-item:hover {
+  background: var(--wf-gray-100);
+  color: var(--wf-text-primary);
+}
+
+.wf-found-date-item.done {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.wf-found-date-label {
+  font-size: 11px;
+  color: var(--wf-text-tertiary);
+  flex: none;
+}
+
+.wf-found-date-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .row .editor > .rich-preview b {
   font-weight: 400;
   -webkit-text-stroke: 0.6px currentColor;
@@ -775,28 +875,111 @@
   outline: 0;
   resize: none;
   overflow: hidden;
+  caret-color: var(--wf-text-primary);
+}
+
+.row .note-wrap.has-note-preview:not(.has-reference) > .note-editor,
+.row .note-wrap.has-note-preview:not(:focus-within) > .note-editor {
+  color: transparent;
 }
 
 .row .note-wrap.has-note-preview:not(:focus-within) > .note-editor {
-  color: transparent;
   caret-color: transparent;
+}
+
+.row .note-wrap.has-note-preview:not(.has-reference) > .note-editor::selection {
+  background: var(--wf-bg-selected);
+  color: transparent;
 }
 
 .row .note-preview {
   pointer-events: none;
+  user-select: none;
   opacity: 1;
 }
 
-.row .note-wrap.has-note-preview:focus-within > .note-preview {
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview {
   opacity: 0;
 }
 
-.row .note-wrap.has-note-preview:focus-within > .note-preview .inline-tag {
-  pointer-events: none;
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview a.external-link,
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview a.internal-link,
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview .inline-tag,
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview .tag-color-trigger {
+  pointer-events: none !important;
+}
+
+.row .note-preview b {
+  font-weight: 400;
+  -webkit-text-stroke: 0.45px currentColor;
+}
+
+.row .note-preview s {
+  text-decoration: line-through;
+}
+
+.row .note-preview u s,
+.row .note-preview s u {
+  text-decoration: underline line-through;
+}
+
+.row .note-preview .wf-text-color {
+  padding: 0;
+  margin: 0;
+}
+
+.row .note-preview .wf-highlight {
+  padding: 0;
+  margin: 0;
+  border-radius: 2px;
+}
+
+.row .note-preview code.inline-code {
+  font-family: inherit;
+  font-size: inherit;
+  background: rgba(135, 131, 120, 0.14);
+  border: 0;
+  border-radius: 3px;
+  padding: 0;
+  box-shadow: 0 0 0 1px rgba(135, 131, 120, 0.14), 0 0 0 2px rgba(135, 131, 120, 0.22);
+  color: #b91c4a;
+}
+
+.row .note-preview a.external-link {
+  pointer-events: auto;
+  color: var(--wf-text-tint);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.row .note-preview a.external-link:hover {
+  color: var(--wf-text-sky);
+}
+
+.row .note-preview a.internal-link {
+  pointer-events: auto;
+  color: var(--wf-text-tertiary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.row .note-preview a.internal-link:hover {
+  color: var(--wf-text-secondary);
+}
+
+.row .note-preview .inline-tag {
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .row .note-editor:focus {
   color: var(--wf-text-secondary);
+}
+
+.row .note-wrap.has-note-preview:not(.has-reference) > .note-editor:focus {
+  color: transparent;
 }
 
 .row .search-preview {

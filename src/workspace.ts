@@ -410,6 +410,7 @@ export function edgeForPlacement(workspace: Workspace, placement: Placement): Ch
 }
 
 const SHOW_COMPLETED_KEY = 'loomtree.showCompleted'
+const SIDEBAR_OPEN_KEY = 'loomtree.sidebarOpen'
 
 export function loadShowCompleted(): boolean {
   try {
@@ -425,5 +426,24 @@ export function saveShowCompleted(value: boolean): void {
     globalThis.localStorage?.setItem(SHOW_COMPLETED_KEY, String(value))
   } catch {
     // Private browsing or a non-browser test host can reject storage; the default stays usable.
+  }
+}
+
+export function loadSidebarOpen(): boolean | null {
+  try {
+    const stored = globalThis.localStorage?.getItem(SIDEBAR_OPEN_KEY)
+    if (stored === 'true') return true
+    if (stored === 'false') return false
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function saveSidebarOpen(value: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(SIDEBAR_OPEN_KEY, String(value))
+  } catch {
+    // Ignore storage errors in restricted contexts.
   }
 }

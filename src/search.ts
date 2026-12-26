@@ -1,4 +1,4 @@
-import type { Mark, Node, NodeId, PlacementId, Workspace } from './domain.ts'
+import type { BacklinkEntry, Mark, Node, NodeId, PlacementId, TextColorId, Workspace } from './domain.ts'
 import { placementStats, workspaceIndex, type Row } from './workspace.ts'
 import {
   dateRangeHasMonth,
@@ -10,6 +10,7 @@ import {
   parseSingleDateExpression,
   parseWeekdayName,
   parseYearToken,
+  type WeekStart,
 } from './dates.ts'
 
 export type CompletionOperator = 'completed' | 'incomplete'
@@ -18,6 +19,8 @@ export type PropertyOperator =
   | 'hasFile'
   | 'hasImage'
   | 'hasDate'
+  | 'hasLink'
+  | 'hasVideo'
   | 'isMirror'
   | 'isBacklinks'
   | 'isTodo'
@@ -33,6 +36,12 @@ export type PropertyOperator =
   | 'isTable'
   | 'isCodeBlock'
   | 'isBullet'
+export type FormatStyleValue = 'bold' | 'italic' | 'underline' | 'strike' | 'code'
+export type FormatFilter =
+  | { kind: 'textStyle'; style: FormatStyleValue }
+  | { kind: 'textColor'; color: TextColorId | 'any' }
+  | { kind: 'highlight'; color: TextColorId | 'any' }
+  | { kind: 'color'; color: TextColorId | 'any' }
 export type TextTerm = { value: string; exact: boolean }
 export type TimeFilterField = 'createdAt' | 'updatedAt' | 'completedAt'
 export type TimeFilter = {
@@ -54,6 +63,7 @@ export type QueryTokenKind =
   | 'completed'
   | 'incomplete'
   | 'property'
+  | 'format'
   | 'date'
   | 'time'
   | 'excluded'
@@ -61,10 +71,13 @@ export type QueryTokenKind =
   | 'excludedMention'
   | 'excludedCompletion'
   | 'excludedProperty'
+  | 'excludedFormat'
   | 'excludedDate'
   | 'excludedTime'
   | 'inNote'
   | 'excludedInNote'
+  | 'inBacklink'
+  | 'excludedInBacklink'
   | 'or'
   | 'nested'
 
@@ -76,12 +89,18 @@ export type QueryClause = {
   noteTerms: TextTerm[]
   excludedNoteText: string[]
   excludedNoteTerms: TextTerm[]
+  backlinkText: string[]
+  backlinkTerms: TextTerm[]
+  excludedBacklinkText: string[]
+  excludedBacklinkTerms: TextTerm[]
   tags: string[]
   mentions: string[]
   completion: CompletionOperator[]
   excludedCompletion: CompletionOperator[]
   properties: PropertyOperator[]
   excludedProperties: PropertyOperator[]
+  formatFilters: FormatFilter[]
+  excludedFormatFilters: FormatFilter[]
   dateFilters: DateFilter[]
   excludedDateFilters: DateFilter[]
   timeFilters: TimeFilter[]
@@ -140,7 +159,11 @@ export type SearchOptions = {
   keepPlacementIds?: ReadonlySet<PlacementId>
   attachmentNodeIds?: ReadonlySet<NodeId>
   imageNodeIds?: ReadonlySet<NodeId>
+  videoNodeIds?: ReadonlySet<NodeId>
   backlinkTargetIds?: ReadonlySet<NodeId>
+  backlinks?: readonly BacklinkEntry[]
+  tagColors?: ReadonlyMap<string, string> | Readonly<Record<string, string>>
+  weekStart?: WeekStart
   now?: Date
 }
 export type MatchedFields = { text: boolean; note: boolean }
@@ -274,12 +297,18 @@ function emptyClause(): QueryClause {
     noteTerms: [],
     excludedNoteText: [],
     excludedNoteTerms: [],
+    backlinkText: [],
+    backlinkTerms: [],
+    excludedBacklinkText: [],
+    excludedBacklinkTerms: [],
     tags: [],
     mentions: [],
     completion: [],
     excludedCompletion: [],
     properties: [],
     excludedProperties: [],
+    formatFilters: [],
+    excludedFormatFilters: [],
     dateFilters: [],
     excludedDateFilters: [],
     timeFilters: [],
@@ -297,12 +326,16 @@ function clauseHasTerms(clause: QueryClause): boolean {
     clause.text.length > 0
     || clause.noteText.length > 0
     || clause.excludedNoteText.length > 0
+    || clause.backlinkText.length > 0
+    || clause.excludedBacklinkText.length > 0
     || clause.tags.length > 0
     || clause.mentions.length > 0
     || clause.completion.length > 0
     || clause.excludedCompletion.length > 0
     || clause.properties.length > 0
     || clause.excludedProperties.length > 0
+    || clause.formatFilters.length > 0
+    || clause.excludedFormatFilters.length > 0
     || clause.dateFilters.length > 0
     || clause.excludedDateFilters.length > 0
     || clause.timeFilters.length > 0
@@ -318,8 +351,10 @@ function propertyFor(lower: string): PropertyOperator | null {
   if (lower === 'has:file' || lower === 'has:attachment') return 'hasFile'
   if (lower === 'has:image') return 'hasImage'
   if (lower === 'has:date') return 'hasDate'
+  if (lower === 'has:link' || lower === 'has:links') return 'hasLink'
+  if (lower === 'has:video' || lower === 'has:videos') return 'hasVideo'
   if (lower === 'is:mirror' || lower === 'is:mirrored') return 'isMirror'
-  if (lower === 'is:backlinks' || lower === 'is:backlink') return 'isBacklinks'
+  if (lower === 'is:backlinks' || lower === 'is:backlink' || lower === 'in:backlink' || lower === 'has:backlink' || lower === 'has:backlinks') return 'isBacklinks'
   if (lower === 'is:todo' || lower === 'is:to-do') return 'isTodo'
   if (lower === 'is:numbered' || lower === 'is:number') return 'isNumbered'
   if (lower === 'is:h1') return 'isH1'
@@ -336,19 +371,71 @@ function propertyFor(lower: string): PropertyOperator | null {
   return null
 }
 
-function parsePrefixedDateFilter(lower: string, now: Date): DateFilter | null {
+const VALID_COLOR_MAP: Record<string, TextColorId> = {
+  red: 'red',
+  orange: 'orange',
+  yellow: 'yellow',
+  green: 'green',
+  teal: 'teal',
+  cyan: 'teal',
+  sky: 'sky',
+  blue: 'blue',
+  purple: 'purple',
+  pink: 'pink',
+  gray: 'gray',
+  grey: 'gray',
+}
+
+const FORMAT_STYLE_MAP: Record<string, FormatStyleValue> = {
+  bold: 'bold',
+  italic: 'italic',
+  underline: 'underline',
+  strike: 'strike',
+  strikethrough: 'strike',
+  code: 'code',
+}
+
+function parseColorValue(raw: string): TextColorId | 'any' | null {
+  if (raw === 'any') return 'any'
+  return VALID_COLOR_MAP[raw] ?? null
+}
+
+function parseFormatFilter(lower: string): FormatFilter | null {
+  if (lower.startsWith('text:') && lower.length > 5) {
+    const spec = lower.slice(5)
+    if (spec in FORMAT_STYLE_MAP) {
+      return { kind: 'textStyle', style: FORMAT_STYLE_MAP[spec] }
+    }
+    const color = parseColorValue(spec)
+    if (color) return { kind: 'textColor', color }
+    return null
+  }
+  if (lower.startsWith('highlight:') && lower.length > 10) {
+    const color = parseColorValue(lower.slice(10))
+    if (color) return { kind: 'highlight', color }
+    return null
+  }
+  if (lower.startsWith('color:') && lower.length > 6) {
+    const color = parseColorValue(lower.slice(6))
+    if (color) return { kind: 'color', color }
+    return null
+  }
+  return null
+}
+
+function parsePrefixedDateFilter(lower: string, now: Date, weekStart: WeekStart = 'sunday'): DateFilter | null {
   if (lower.startsWith('date:') && lower.length > 5) {
-    const parsed = parseSingleDateExpression(lower.slice(5), now)
+    const parsed = parseSingleDateExpression(lower.slice(5), now, weekStart)
     if (parsed) return { op: 'range', start: parsed.date, end: parsed.endDate ?? parsed.date }
     return null
   }
   if (lower.startsWith('date-before:') && lower.length > 12) {
-    const parsed = parseSingleDateExpression(lower.slice(12), now)
+    const parsed = parseSingleDateExpression(lower.slice(12), now, weekStart)
     if (parsed) return { op: 'before', date: parsed.date }
     return null
   }
   if (lower.startsWith('date-after:') && lower.length > 11) {
-    const parsed = parseSingleDateExpression(lower.slice(11), now)
+    const parsed = parseSingleDateExpression(lower.slice(11), now, weekStart)
     if (parsed) return { op: 'after', date: parsed.endDate ?? parsed.date }
     return null
   }
@@ -371,7 +458,7 @@ function parseIsoUtcBounds(iso: string): { startMs: number; endMs: number } | nu
   }
 }
 
-function parseTimeframeSpec(spec: string, now: Date): { startMs: number; endMs: number | null } | null {
+function parseTimeframeSpec(spec: string, now: Date, weekStart: WeekStart = 'sunday'): { startMs: number; endMs: number | null } | null {
   if (!spec) return null
   const rel = /^(\d+)(mins|min|mo|m|hrs|hr|h|d|w|y)$/.exec(spec)
   if (rel) {
@@ -400,7 +487,8 @@ function parseTimeframeSpec(spec: string, now: Date): { startMs: number; endMs: 
   }
   if (spec === 'this-week') {
     const dow = now.getUTCDay()
-    const startDay = d - dow
+    const offsetFromStart = weekStart === 'monday' ? (dow + 6) % 7 : dow
+    const startDay = d - offsetFromStart
     return {
       startMs: Date.UTC(y, m, startDay, 0, 0, 0, 0),
       endMs: Date.UTC(y, m, startDay + 6, 23, 59, 59, 999),
@@ -408,7 +496,8 @@ function parseTimeframeSpec(spec: string, now: Date): { startMs: number; endMs: 
   }
   if (spec === 'last-week') {
     const dow = now.getUTCDay()
-    const startDay = d - dow - 7
+    const offsetFromStart = weekStart === 'monday' ? (dow + 6) % 7 : dow
+    const startDay = d - offsetFromStart - 7
     return {
       startMs: Date.UTC(y, m, startDay, 0, 0, 0, 0),
       endMs: Date.UTC(y, m, startDay + 6, 23, 59, 59, 999),
@@ -457,7 +546,7 @@ function parseTimeframeSpec(spec: string, now: Date): { startMs: number; endMs: 
   return null
 }
 
-function parsePrefixedTimeFilter(lower: string, now: Date): TimeFilter | null {
+function parsePrefixedTimeFilter(lower: string, now: Date, weekStart: WeekStart = 'sunday'): TimeFilter | null {
   let field: TimeFilterField | null = null
   let spec = ''
   if (lower.startsWith('created:') && lower.length > 8) {
@@ -474,7 +563,7 @@ function parsePrefixedTimeFilter(lower: string, now: Date): TimeFilter | null {
     spec = lower.slice(10)
   }
   if (!field) return null
-  const bounds = parseTimeframeSpec(spec, now)
+  const bounds = parseTimeframeSpec(spec, now, weekStart)
   if (!bounds) return null
   return { field, startMs: bounds.startMs, endMs: bounds.endMs }
 }
@@ -491,7 +580,12 @@ type BareDateMatch = {
   negated: boolean
 }
 
-function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Date): BareDateMatch | null {
+function matchBareDatePhrase(
+  rawTokens: RawQueryToken[],
+  index: number,
+  now: Date,
+  weekStart: WeekStart = 'sunday',
+): BareDateMatch | null {
   const first = rawTokens[index]
   if (!first || first.quoted || first.raw.startsWith('"')) return null
   const negated = first.value.startsWith('-') && first.value.length > 1
@@ -514,7 +608,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
       }
       if (!leftUnquoted) continue
       const leftText = rawTokens.slice(index, sepIdx).map(t => t.value).join(' ')
-      const leftDate = parseSingleDateExpression(leftText, now)
+      const leftDate = parseSingleDateExpression(leftText, now, weekStart)
       if (!leftDate) continue
       for (const rightLen of [3, 2, 1]) {
         const rightEnd = sepIdx + 1 + rightLen
@@ -525,7 +619,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
         }
         if (!allUnquoted) continue
         const rightText = rawTokens.slice(sepIdx + 1, rightEnd).map(t => t.value).join(' ')
-        const rightDate = parseSingleDateExpression(rightText, now)
+        const rightDate = parseSingleDateExpression(rightText, now, weekStart)
         if (!rightDate) continue
         const leftEndIso = leftDate.endDate ?? leftDate.date
         const rightEndIso = rightDate.endDate ?? rightDate.date
@@ -539,7 +633,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
   // 3-token phrases: `in 2 days`, `2 days ago`, `next 7 days`, `last 7 days`, `Dec 25, 2026`, `25 Dec 2026`
   if (isUnquoted(index + 1) && isUnquoted(index + 2)) {
     const phrase3 = `${firstWord} ${rawTokens[index + 1].value} ${rawTokens[index + 2].value}`
-    const parsed3 = parseSingleDateExpression(phrase3, now)
+    const parsed3 = parseSingleDateExpression(phrase3, now, weekStart)
     if (parsed3) {
       return {
         filter: { op: 'range', start: parsed3.date, end: parsed3.endDate ?? parsed3.date },
@@ -552,7 +646,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
   // 2-token phrases: `this week`, `next month`, `next friday`, `Dec 25`, `25 Dec`, `Dec 2026`
   if (isUnquoted(index + 1)) {
     const phrase2 = `${firstWord} ${rawTokens[index + 1].value}`
-    const parsed2 = parseSingleDateExpression(phrase2, now)
+    const parsed2 = parseSingleDateExpression(phrase2, now, weekStart)
     if (parsed2) {
       return {
         filter: { op: 'range', start: parsed2.date, end: parsed2.endDate ?? parsed2.date },
@@ -565,7 +659,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
   // 1-token semantic date expressions
   const lower = firstWord.toLowerCase()
   if (SINGLE_NATURAL_DATES.has(lower)) {
-    const parsed = parseSingleDateExpression(lower, now)!
+    const parsed = parseSingleDateExpression(lower, now, weekStart)!
     return { filter: { op: 'range', start: parsed.date, end: parsed.endDate ?? parsed.date }, consumed: 1, negated }
   }
   const month = parseMonthName(firstWord)
@@ -574,7 +668,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
   }
   const weekday = parseWeekdayName(firstWord)
   if (weekday !== null) {
-    const parsed = parseSingleDateExpression(lower, now)!
+    const parsed = parseSingleDateExpression(lower, now, weekStart)!
     return { filter: { op: 'range', start: parsed.date, end: parsed.date }, consumed: 1, negated }
   }
   const numeric = parseNumericDate(firstWord, now)
@@ -594,7 +688,7 @@ function matchBareDatePhrase(rawTokens: RawQueryToken[], index: number, now: Dat
   return null
 }
 
-export function parseQuery(raw: string, now: Date = new Date()): Query {
+export function parseQuery(raw: string, now: Date = new Date(), weekStart: WeekStart = 'sunday'): Query {
   const query: Query = {
     raw,
     ...emptyClause(),
@@ -672,6 +766,34 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
       query.tokens.push({ raw: token.raw, value, kind, start: token.start, end: token.end })
       continue
     }
+    if (qpLower === 'in:backlink:') {
+      const qv = token.quotedValue ?? ''
+      if (!qv) continue
+      kind = 'inBacklink'
+      value = qv
+      const normalized = qv.toLowerCase()
+      const term: TextTerm = { value: normalized, exact: true }
+      current.backlinkText.push(normalized)
+      current.backlinkTerms.push(term)
+      query.backlinkText.push(normalized)
+      query.backlinkTerms.push(term)
+      query.tokens.push({ raw: token.raw, value, kind, start: token.start, end: token.end })
+      continue
+    }
+    if (qpLower === '-in:backlink:') {
+      const qv = token.quotedValue ?? ''
+      if (!qv) continue
+      kind = 'excludedInBacklink'
+      value = qv
+      const normalized = qv.toLowerCase()
+      const term: TextTerm = { value: normalized, exact: true }
+      current.excludedBacklinkText.push(normalized)
+      current.excludedBacklinkTerms.push(term)
+      query.excludedBacklinkText.push(normalized)
+      query.excludedBacklinkTerms.push(term)
+      query.tokens.push({ raw: token.raw, value, kind, start: token.start, end: token.end })
+      continue
+    }
     if (qpLower === '-') {
       const qv = token.quotedValue ?? ''
       if (!qv) continue
@@ -698,10 +820,12 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
 
     const prop = !isQuoted ? propertyFor(lower) : null
     const negProp = !isQuoted && lower.startsWith('-') ? propertyFor(lower.slice(1)) : null
-    const prefixedDate = !isQuoted ? parsePrefixedDateFilter(lower, now) : null
-    const negPrefixedDate = !isQuoted && lower.startsWith('-') ? parsePrefixedDateFilter(lower.slice(1), now) : null
-    const prefixedTime = !isQuoted ? parsePrefixedTimeFilter(lower, now) : null
-    const negPrefixedTime = !isQuoted && lower.startsWith('-') ? parsePrefixedTimeFilter(lower.slice(1), now) : null
+    const fmtFilter = !isQuoted ? parseFormatFilter(lower) : null
+    const negFmtFilter = !isQuoted && lower.startsWith('-') ? parseFormatFilter(lower.slice(1)) : null
+    const prefixedDate = !isQuoted ? parsePrefixedDateFilter(lower, now, weekStart) : null
+    const negPrefixedDate = !isQuoted && lower.startsWith('-') ? parsePrefixedDateFilter(lower.slice(1), now, weekStart) : null
+    const prefixedTime = !isQuoted ? parsePrefixedTimeFilter(lower, now, weekStart) : null
+    const negPrefixedTime = !isQuoted && lower.startsWith('-') ? parsePrefixedTimeFilter(lower.slice(1), now, weekStart) : null
 
     if (!isQuoted && (lower === 'is:completed' || lower === 'is:complete')) {
       kind = 'completed'
@@ -727,6 +851,14 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
       kind = 'excludedProperty'
       pushUnique(current.excludedProperties, negProp)
       pushUnique(query.excludedProperties, negProp)
+    } else if (fmtFilter) {
+      kind = 'format'
+      current.formatFilters.push(fmtFilter)
+      query.formatFilters.push(fmtFilter)
+    } else if (negFmtFilter) {
+      kind = 'excludedFormat'
+      current.excludedFormatFilters.push(negFmtFilter)
+      query.excludedFormatFilters.push(negFmtFilter)
     } else if (prefixedDate) {
       kind = 'date'
       current.dateFilters.push(prefixedDate)
@@ -761,8 +893,26 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
       current.excludedNoteTerms.push(term)
       query.excludedNoteText.push(normalized)
       query.excludedNoteTerms.push(term)
+    } else if (!isQuoted && lower.startsWith('in:backlink:') && lower.length > 'in:backlink:'.length) {
+      kind = 'inBacklink'
+      value = token.value.slice('in:backlink:'.length)
+      const normalized = value.toLowerCase()
+      const term: TextTerm = { value: normalized, exact: false }
+      current.backlinkText.push(normalized)
+      current.backlinkTerms.push(term)
+      query.backlinkText.push(normalized)
+      query.backlinkTerms.push(term)
+    } else if (!isQuoted && lower.startsWith('-in:backlink:') && lower.length > '-in:backlink:'.length) {
+      kind = 'excludedInBacklink'
+      value = token.value.slice('-in:backlink:'.length)
+      const normalized = value.toLowerCase()
+      const term: TextTerm = { value: normalized, exact: false }
+      current.excludedBacklinkText.push(normalized)
+      current.excludedBacklinkTerms.push(term)
+      query.excludedBacklinkText.push(normalized)
+      query.excludedBacklinkTerms.push(term)
     } else {
-      const bare = !isQuoted ? matchBareDatePhrase(rawTokens, index, now) : null
+      const bare = !isQuoted ? matchBareDatePhrase(rawTokens, index, now, weekStart) : null
       if (bare) {
         const endToken = rawTokens[index + bare.consumed - 1]
         const spanRaw = raw.slice(token.start, endToken.end)
@@ -916,6 +1066,9 @@ export function trailingToken(textBeforeCaret: string): {
   }
 }
 
+const RAW_URL_RE = /https?:\/\/[^\s<>()]+/i
+const VIDEO_URL_RE = /(?:https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch|shorts|embed|live)|youtu\.be\/|vimeo\.com\/|player\.vimeo\.com\/|loom\.com\/share\/|dailymotion\.com\/video\/)[^\s<>()]*|https?:\/\/[^\s<>()]+\.(?:mp4|webm|mov|m4v|ogv|ogg)(?:[?#][^\s<>()]*)?)/i
+
 type NodeDoc = {
   text: string
   note: string
@@ -926,7 +1079,13 @@ type NodeDoc = {
   noteTokens: Extracted
   tags: Set<string>
   mentions: Set<string>
+  rawTagTokens: Set<string>
   dates: Array<{ date: string; endDate?: string }>
+  styles: Set<FormatStyleValue>
+  textColors: Set<TextColorId>
+  highlights: Set<TextColorId>
+  hasLink: boolean
+  hasVideoUrl: boolean
 }
 
 const nodeDocs = new WeakMap<Node, NodeDoc>()
@@ -940,11 +1099,37 @@ function nodeDoc(node: Node): NodeDoc {
   const noteTokens = extractTokens(note)
   const tags = new Set([...textTokens.tags, ...noteTokens.tags])
   const mentions = new Set([...textTokens.mentions, ...noteTokens.mentions])
+  const rawTagTokens = new Set<string>()
+  for (const t of [...textTokens.tokens, ...noteTokens.tokens]) {
+    rawTagTokens.add(t.raw.toLowerCase())
+  }
   const dates: Array<{ date: string; endDate?: string }> = []
+  const styles = new Set<FormatStyleValue>()
+  const textColors = new Set<TextColorId>()
+  const highlights = new Set<TextColorId>()
+  let hasLink = RAW_URL_RE.test(text) || RAW_URL_RE.test(note)
+  let hasVideoUrl = VIDEO_URL_RE.test(text) || VIDEO_URL_RE.test(note)
   for (const mark of [...node.text.marks, ...node.note.marks]) {
     if (mark.kind === 'date') {
       const dm = mark as Extract<Mark, { kind: 'date' }>
       dates.push({ date: dm.date, endDate: dm.endDate })
+    } else if (
+      mark.kind === 'bold'
+      || mark.kind === 'italic'
+      || mark.kind === 'underline'
+      || mark.kind === 'strike'
+      || mark.kind === 'code'
+    ) {
+      if (mark.end > mark.start) styles.add(mark.kind)
+    } else if (mark.kind === 'color') {
+      if (mark.end > mark.start && mark.color) textColors.add(mark.color)
+    } else if (mark.kind === 'highlight') {
+      if (mark.end > mark.start && mark.color) highlights.add(mark.color)
+    } else if (mark.kind === 'link') {
+      hasLink = true
+      if (VIDEO_URL_RE.test(mark.href)) hasVideoUrl = true
+    } else if (mark.kind === 'reference') {
+      hasLink = true
     }
   }
   const textLower = text.toLowerCase()
@@ -959,7 +1144,13 @@ function nodeDoc(node: Node): NodeDoc {
     noteTokens,
     tags,
     mentions,
+    rawTagTokens,
     dates,
+    styles,
+    textColors,
+    highlights,
+    hasLink,
+    hasVideoUrl,
   }
   nodeDocs.set(node, doc)
   return doc
@@ -982,7 +1173,10 @@ type MatchContext = {
   occurrenceCounts: ReadonlyMap<NodeId, number>
   attachmentNodeIds?: ReadonlySet<NodeId>
   imageNodeIds?: ReadonlySet<NodeId>
+  videoNodeIds?: ReadonlySet<NodeId>
   backlinkTargetIds?: ReadonlySet<NodeId>
+  backlinkTextsByTarget?: ReadonlyMap<NodeId, readonly string[]>
+  tagColors?: ReadonlyMap<string, string>
 }
 
 function hasProperty(node: Node, doc: NodeDoc, prop: PropertyOperator, ctx: MatchContext): boolean {
@@ -995,10 +1189,14 @@ function hasProperty(node: Node, doc: NodeDoc, prop: PropertyOperator, ctx: Matc
       return Boolean(ctx.imageNodeIds?.has(node.id))
     case 'hasDate':
       return doc.dates.length > 0
+    case 'hasLink':
+      return doc.hasLink
+    case 'hasVideo':
+      return doc.hasVideoUrl || Boolean(ctx.videoNodeIds?.has(node.id))
     case 'isMirror':
       return (ctx.occurrenceCounts.get(node.id) ?? 0) > 1
     case 'isBacklinks':
-      return Boolean(ctx.backlinkTargetIds?.has(node.id))
+      return Boolean(ctx.backlinkTargetIds?.has(node.id) || (ctx.backlinkTextsByTarget?.get(node.id)?.length ?? 0) > 0)
     case 'isTodo':
       return node.layoutMode === 'todo'
     case 'isNumbered':
@@ -1026,6 +1224,45 @@ function hasProperty(node: Node, doc: NodeDoc, prop: PropertyOperator, ctx: Matc
     case 'isBullet':
       return (node.layoutMode ?? 'list') === 'list'
   }
+}
+
+function matchesTagColor(doc: NodeDoc, color: TextColorId | 'any', tagColors?: ReadonlyMap<string, string>): boolean {
+  if (!tagColors || tagColors.size === 0 || doc.rawTagTokens.size === 0) return false
+  for (const token of doc.rawTagTokens) {
+    const c = tagColors.get(token)
+    if (!c) continue
+    if (color === 'any') return true
+    const normalized = VALID_COLOR_MAP[c.toLowerCase()] ?? c.toLowerCase()
+    if (normalized === color) return true
+  }
+  return false
+}
+
+function matchesFormatFilter(doc: NodeDoc, filter: FormatFilter, ctx: MatchContext): boolean {
+  if (filter.kind === 'textStyle') {
+    return doc.styles.has(filter.style)
+  }
+  if (filter.kind === 'textColor') {
+    return filter.color === 'any' ? doc.textColors.size > 0 : doc.textColors.has(filter.color)
+  }
+  if (filter.kind === 'highlight') {
+    return filter.color === 'any' ? doc.highlights.size > 0 : doc.highlights.has(filter.color)
+  }
+  // color: matches text color, highlight color, or tag_colors
+  if (filter.color === 'any') {
+    return doc.textColors.size > 0 || doc.highlights.size > 0 || matchesTagColor(doc, 'any', ctx.tagColors)
+  }
+  return (
+    doc.textColors.has(filter.color)
+    || doc.highlights.has(filter.color)
+    || matchesTagColor(doc, filter.color, ctx.tagColors)
+  )
+}
+
+function matchesBacklinkTerm(node: Node, term: TextTerm, ctx: MatchContext): boolean {
+  const texts = ctx.backlinkTextsByTarget?.get(node.id)
+  if (!texts || texts.length === 0) return false
+  return texts.some((haystack) => matchesTextTerm(haystack, term))
 }
 
 function dateEntryMatchesFilter(entry: { date: string; endDate?: string }, filter: DateFilter): boolean {
@@ -1109,6 +1346,14 @@ function clauseExcludedNoteTerms(clause: QueryClause): TextTerm[] {
   return clause.excludedNoteTerms.length ? clause.excludedNoteTerms : clause.excludedNoteText.map(value => ({ value, exact: false }))
 }
 
+function clauseBacklinkTerms(clause: QueryClause): TextTerm[] {
+  return clause.backlinkTerms.length ? clause.backlinkTerms : clause.backlinkText.map(value => ({ value, exact: false }))
+}
+
+function clauseExcludedBacklinkTerms(clause: QueryClause): TextTerm[] {
+  return clause.excludedBacklinkTerms.length ? clause.excludedBacklinkTerms : clause.excludedBacklinkText.map(value => ({ value, exact: false }))
+}
+
 function matchesDateFilter(doc: NodeDoc, filter: DateFilter): boolean {
   if (doc.dates.some((entry) => dateEntryMatchesFilter(entry, filter))) return true
   if (filter.op === 'range' && filter.allowTextFallback && doc.combinedLower.includes(filter.allowTextFallback)) {
@@ -1121,6 +1366,8 @@ function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause, ctx: Match
   if (!matchesCompletion(node, clause)) return false
   if (clause.properties.some((prop) => !hasProperty(node, doc, prop, ctx))) return false
   if (clause.excludedProperties.some((prop) => hasProperty(node, doc, prop, ctx))) return false
+  if (clause.formatFilters.some((filter) => !matchesFormatFilter(doc, filter, ctx))) return false
+  if (clause.excludedFormatFilters.some((filter) => matchesFormatFilter(doc, filter, ctx))) return false
   if (clause.dateFilters.some((filter) => !matchesDateFilter(doc, filter))) return false
   if (clause.excludedDateFilters.some((filter) => (filter.requireDate && doc.dates.length === 0) || matchesDateFilter(doc, filter))) return false
   if (clause.timeFilters.some((filter) => !matchesTimeFilter(node, filter))) return false
@@ -1130,6 +1377,8 @@ function matchesClause(node: Node, doc: NodeDoc, clause: QueryClause, ctx: Match
   if (clauseTextTerms(clause).some((term) => !matchesTextTerm(doc.combinedLower, term))) return false
   if (clauseNoteTerms(clause).some((term) => !matchesTextTerm(doc.noteLower, term))) return false
   if (clauseExcludedNoteTerms(clause).some((term) => matchesTextTerm(doc.noteLower, term))) return false
+  if (clauseBacklinkTerms(clause).some((term) => !matchesBacklinkTerm(node, term, ctx))) return false
+  if (clauseExcludedBacklinkTerms(clause).some((term) => matchesBacklinkTerm(node, term, ctx))) return false
   if (clauseExcludedTerms(clause).some((term) => matchesTextTerm(doc.combinedLower, term))) return false
   if (clause.excludedTags.some((tag) => doc.tags.has(tag))) return false
   if (clause.excludedMentions.some((mention) => doc.mentions.has(mention))) return false
@@ -1179,13 +1428,65 @@ function fieldHasMatchInClauses(doc: NodeDoc, field: 'text' | 'note', clauses: r
   return false
 }
 
+function normalizeTagColors(
+  input?: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+): ReadonlyMap<string, string> | undefined {
+  if (!input) return undefined
+  if (input instanceof Map) {
+    const normalized = new Map<string, string>()
+    for (const [k, v] of input.entries()) normalized.set(k.toLowerCase(), v)
+    return normalized
+  }
+  const normalized = new Map<string, string>()
+  for (const [k, v] of Object.entries(input)) {
+    if (typeof v === 'string') normalized.set(k.toLowerCase(), v)
+  }
+  return normalized
+}
+
+function buildBacklinkTextsByTarget(
+  workspace: Workspace,
+  nodesById: ReadonlyMap<NodeId, Node>,
+  backlinks?: readonly BacklinkEntry[],
+): Map<NodeId, string[]> {
+  const byTarget = new Map<NodeId, Set<string>>()
+  const addText = (targetId: NodeId, text: string) => {
+    if (!text) return
+    let bucket = byTarget.get(targetId)
+    if (!bucket) {
+      bucket = new Set<string>()
+      byTarget.set(targetId, bucket)
+    }
+    bucket.add(text)
+  }
+  for (const node of workspace.nodes) {
+    for (const mark of [...node.text.marks, ...node.note.marks]) {
+      if (mark.kind === 'reference') {
+        addText(mark.target, nodeDoc(node).combinedLower)
+      }
+    }
+  }
+  if (backlinks) {
+    for (const entry of backlinks) {
+      const source = nodesById.get(entry.source_node_id)
+      if (source) addText(entry.target_node_id, nodeDoc(source).combinedLower)
+      if (entry.display_text) addText(entry.target_node_id, entry.display_text.toLowerCase())
+    }
+  }
+  const result = new Map<NodeId, string[]>()
+  for (const [targetId, bucket] of byTarget.entries()) {
+    result.set(targetId, [...bucket])
+  }
+  return result
+}
+
 export function searchRows(
   workspace: Workspace,
   rootId: PlacementId,
   raw: string,
   options: SearchOptions = {},
 ): SearchResult {
-  const query = parseQuery(raw, options.now)
+  const query = parseQuery(raw, options.now, options.weekStart ?? 'sunday')
   const empty: SearchResult = { query, rows: [], hits: new Set(), matchedFields: new Map() }
   if (!raw.trim() || query.tokens.length === 0) return empty
   const index = workspaceIndex(workspace)
@@ -1195,11 +1496,31 @@ export function searchRows(
     || query.excludedCompletion.length > 0
     || query.timeFilters.some((f) => f.field === 'completedAt')
   const { occurrenceCounts } = placementStats(workspace)
+  const needsBacklinkIndex =
+    query.backlinkText.length > 0
+    || query.excludedBacklinkText.length > 0
+    || query.properties.includes('isBacklinks')
+    || query.excludedProperties.includes('isBacklinks')
+    || query.branches.some(
+      (b) =>
+        b.ancestors.some(
+          (a) =>
+            a.backlinkText.length > 0
+            || a.excludedBacklinkText.length > 0
+            || a.properties.includes('isBacklinks')
+            || a.excludedProperties.includes('isBacklinks'),
+        ),
+    )
   const ctx: MatchContext = {
     occurrenceCounts,
     attachmentNodeIds: options.attachmentNodeIds,
     imageNodeIds: options.imageNodeIds,
+    videoNodeIds: options.videoNodeIds,
     backlinkTargetIds: options.backlinkTargetIds,
+    backlinkTextsByTarget: needsBacklinkIndex
+      ? buildBacklinkTextsByTarget(workspace, index.nodes, options.backlinks)
+      : undefined,
+    tagColors: normalizeTagColors(options.tagColors),
   }
   const keepIds = new Set<PlacementId>()
   if (options.keepPlacementId) keepIds.add(options.keepPlacementId)

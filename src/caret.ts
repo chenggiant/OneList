@@ -2,14 +2,46 @@ function escapeAttribute(value: string) {
   return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
 }
 
-export function contentFor(id: string) {
-  const row = document.getElementById('item-' + id)
-    ?? document.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+export type CaretScope = ParentNode | string | null | undefined
+
+export function activePaneIdForElement(el: Element | null): string | null {
+  const pane = el?.closest<HTMLElement>('[data-pane-id]')
+  return pane?.dataset.paneId ?? null
+}
+
+function resolveScope(scope?: CaretScope): ParentNode {
+  if (typeof scope === 'string' && scope) {
+    const pane = document.querySelector<HTMLElement>(`[data-pane-id="${escapeAttribute(scope)}"]`)
+    if (pane) return pane
+  } else if (scope && typeof scope !== 'string') {
+    return scope
+  }
+  const activePane = document.querySelector<HTMLElement>('[data-testid="workspace-pane"][data-pane-active="true"]')
+  if (activePane) return activePane
+  return document
+}
+
+export function rowFor(id: string, scope?: CaretScope): HTMLElement | null {
+  const root = resolveScope(scope)
+  if (root !== document) {
+    return root.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+  }
+  const multiPane = Boolean(document.querySelector('[data-testid="workspace-pane"]'))
+  if (!multiPane) {
+    const byId = document.getElementById('item-' + id)
+    if (byId) return byId
+  }
+  return document.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+}
+
+export function contentFor(id: string, scope?: CaretScope) {
+  const row = rowFor(id, scope)
   return row?.querySelector<HTMLElement>('[data-testid="node-content"]') ?? null
 }
 
-export function noteFor(id: string) {
-  return document.querySelector<HTMLTextAreaElement>(
+export function noteFor(id: string, scope?: CaretScope) {
+  const root = resolveScope(scope)
+  return root.querySelector<HTMLTextAreaElement>(
     `[data-testid="node-note"][data-note-placement-id="${escapeAttribute(id)}"]`,
   )
 }
@@ -54,10 +86,10 @@ function locate(root: HTMLElement, nodes: Text[], offset: number): { node: Node;
   return { node: last, offset: last.length }
 }
 
-export function restoreCaret(id: string, offset?: number, end?: number) {
-  const content = contentFor(id)
+export function restoreCaret(id: string, offset?: number, end?: number, scope?: CaretScope) {
+  const content = contentFor(id, scope)
   if (!content) {
-    return restoreNoteCaret(id, offset, end)
+    return restoreNoteCaret(id, offset, end, scope)
   }
   content.focus({ preventScroll: true })
   const nodes = textNodes(content)
@@ -73,18 +105,17 @@ export function restoreCaret(id: string, offset?: number, end?: number) {
   const selection = window.getSelection()
   selection?.removeAllRanges()
   selection?.addRange(range)
-  const rowEl = document.getElementById('item-' + id)
-    ?? document.querySelector<HTMLElement>(`[data-testid="node-row"][data-placement-id="${escapeAttribute(id)}"]`)
+  const rowEl = rowFor(id, scope)
   rowEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   return true
 }
 
-export function focusPlacementEdge(id: string, edge: 'start' | 'end' = 'start') {
-  return edge === 'start' ? restoreCaret(id, 0, 0) : restoreCaret(id)
+export function focusPlacementEdge(id: string, edge: 'start' | 'end' = 'start', scope?: CaretScope) {
+  return edge === 'start' ? restoreCaret(id, 0, 0, scope) : restoreCaret(id, undefined, undefined, scope)
 }
 
-export function restoreNoteCaret(id: string, start?: number, end?: number) {
-  const note = noteFor(id)
+export function restoreNoteCaret(id: string, start?: number, end?: number, scope?: CaretScope) {
+  const note = noteFor(id, scope)
   if (!note) return false
   note.focus({ preventScroll: true })
   const length = note.value.length

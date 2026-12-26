@@ -84,6 +84,7 @@ def starred_item_dto(row: sqlite3.Row) -> dict[str, Any]:
         "placementId": row["placement_id"],
         "query": row["query"],
         "label": row["label"],
+        "rank": row["rank"],
         "createdAt": row["created_at"],
     }
 
@@ -284,6 +285,7 @@ _CAPTURE_SETUP = [
       placement_id TEXT,
       query TEXT,
       label TEXT,
+      rank INTEGER,
       created_at TEXT
     )""",
     """CREATE TEMP TRIGGER _lt_trg_nodes_i AFTER INSERT ON main.nodes BEGIN
@@ -348,12 +350,12 @@ _CAPTURE_SETUP = [
       INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed) VALUES (NEW.id, 0);
     END""",
     """CREATE TEMP TRIGGER _lt_trg_starred_u BEFORE UPDATE ON main.starred_items BEGIN
-      INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed, kind, placement_id, query, label, created_at)
-      VALUES (OLD.id, 1, OLD.kind, OLD.placement_id, OLD.query, OLD.label, OLD.created_at);
+      INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed, kind, placement_id, query, label, rank, created_at)
+      VALUES (OLD.id, 1, OLD.kind, OLD.placement_id, OLD.query, OLD.label, OLD.rank, OLD.created_at);
     END""",
     """CREATE TEMP TRIGGER _lt_trg_starred_d BEFORE DELETE ON main.starred_items BEGIN
-      INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed, kind, placement_id, query, label, created_at)
-      VALUES (OLD.id, 1, OLD.kind, OLD.placement_id, OLD.query, OLD.label, OLD.created_at);
+      INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed, kind, placement_id, query, label, rank, created_at)
+      VALUES (OLD.id, 1, OLD.kind, OLD.placement_id, OLD.query, OLD.label, OLD.rank, OLD.created_at);
     END""",
 ]
 
@@ -836,13 +838,14 @@ def apply_delta(db: sqlite3.Connection, delta: dict[str, Any]) -> None:
     starred_upserts = delta.get("starredItems", {}).get("upsert") or []
     if starred_upserts:
         db.executemany(
-            "INSERT INTO starred_items(id, kind, placement_id, query, label, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO starred_items(id, kind, placement_id, query, label, rank, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "kind = excluded.kind, "
             "placement_id = excluded.placement_id, "
             "query = excluded.query, "
             "label = excluded.label, "
+            "rank = excluded.rank, "
             "created_at = excluded.created_at",
             [
                 (
@@ -851,6 +854,7 @@ def apply_delta(db: sqlite3.Connection, delta: dict[str, Any]) -> None:
                     item.get("placementId"),
                     item.get("query", ""),
                     item.get("label", ""),
+                    item.get("rank", 0),
                     item.get("createdAt") or timestamp,
                 )
                 for item in starred_upserts

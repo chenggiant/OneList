@@ -6,7 +6,8 @@ import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
-import { referenceTitle } from './richText'
+import { formatDateRange } from '../dates'
+import { referenceTitle, type FormatKind } from './richText'
 import { CodeSearchPreview, RichPreview } from './RichPreview'
 import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './PlainTextEditor'
 import { NoteEditor } from './NoteEditor'
@@ -72,10 +73,14 @@ type Props = {
   searchHit: boolean
   chrome?: NodeRowChrome
   numberedIndex?: number
+  dateFormat?: string
+  imageThumbnailSize?: 'big' | 'small'
   mirrorMenuOpen: boolean
   suggestions?: RowSuggestions
   onToggleCollapse: (placementId: PlacementId) => void
   onZoom: (placementId: PlacementId) => void
+  onOpenInPane?: (placementId: PlacementId) => void
+  onOpenSettings?: () => void
   onToggleMirrorMenu: (placementId: PlacementId) => void
   onCopyInternalLink: (placementId: PlacementId) => void
   onCreateMirror: (row: Row) => void
@@ -121,6 +126,14 @@ type Props = {
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
   onNoteBlur?: (placementId: PlacementId, node: Node) => void
+  onNoteFormat?: (placementId: PlacementId, node: Node, kind: FormatKind, range: { start: number; end: number }) => void
+  onNoteColorLast?: (placementId: PlacementId, node: Node, range: { start: number; end: number }) => void
+  onNoteRequestLink?: (placementId: PlacementId, node: Node, range: { start: number; end: number }) => void
+  onNoteLinkQuery?: (state: LinkQueryState | null) => void
+  onNoteSuggest?: (placementId: PlacementId, text: string, caret: number, rect: { left: number; bottom: number } | null) => void
+  onNotePasteText?: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
+  onNoteKeyDownExtra?: (event: KeyboardEvent<HTMLTextAreaElement>, row: Row) => boolean
+  onOpenNoteLinkPopover?: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onEditBacklink?: (nodeId: NodeId, newText: string) => void
@@ -230,11 +243,15 @@ function propsEqual(prev: Props, next: Props): boolean {
     || prev.searchHit !== next.searchHit
     || prev.searchQuery !== next.searchQuery
     || prev.tagColors !== next.tagColors
-    || prev.numberedIndex !== next.numberedIndex) return false
+    || prev.numberedIndex !== next.numberedIndex
+    || prev.dateFormat !== next.dateFormat
+    || prev.imageThumbnailSize !== next.imageThumbnailSize) return false
   if (next.backlinks.length > 0 && !sameBacklinkSources(next.backlinks, prev.nodes, next.nodes)) return false
   if (!sameChrome(prev.chrome, next.chrome) || !sameSuggestions(prev.suggestions, next.suggestions)) return false
   return prev.onToggleCollapse === next.onToggleCollapse
     && prev.onZoom === next.onZoom
+    && prev.onOpenInPane === next.onOpenInPane
+    && prev.onOpenSettings === next.onOpenSettings
     && prev.onToggleMirrorMenu === next.onToggleMirrorMenu
     && prev.onCopyInternalLink === next.onCopyInternalLink
     && prev.onCreateMirror === next.onCreateMirror
@@ -280,6 +297,14 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onNoteExit === next.onNoteExit
     && prev.onNoteNavigate === next.onNoteNavigate
     && prev.onNoteBlur === next.onNoteBlur
+    && prev.onNoteFormat === next.onNoteFormat
+    && prev.onNoteColorLast === next.onNoteColorLast
+    && prev.onNoteRequestLink === next.onNoteRequestLink
+    && prev.onNoteLinkQuery === next.onNoteLinkQuery
+    && prev.onNoteSuggest === next.onNoteSuggest
+    && prev.onNotePasteText === next.onNotePasteText
+    && prev.onNoteKeyDownExtra === next.onNoteKeyDownExtra
+    && prev.onOpenNoteLinkPopover === next.onOpenNoteLinkPopover
     && prev.onNavigate === next.onNavigate
     && prev.onOpenBacklinkSource === next.onOpenBacklinkSource
     && prev.onEditBacklink === next.onEditBacklink
@@ -314,10 +339,14 @@ export const NodeRow = memo(function NodeRow({
   searchHit,
   chrome = {},
   numberedIndex,
+  dateFormat,
+  imageThumbnailSize,
   mirrorMenuOpen,
   suggestions,
   onToggleCollapse,
   onZoom,
+  onOpenInPane,
+  onOpenSettings,
   onToggleMirrorMenu,
   onCopyInternalLink,
   onCreateMirror,
@@ -363,6 +392,14 @@ export const NodeRow = memo(function NodeRow({
   onNoteExit,
   onNoteNavigate,
   onNoteBlur,
+  onNoteFormat,
+  onNoteColorLast,
+  onNoteRequestLink,
+  onNoteLinkQuery,
+  onNoteSuggest,
+  onNotePasteText,
+  onNoteKeyDownExtra,
+  onOpenNoteLinkPopover,
   onNavigate,
   onOpenBacklinkSource,
   onEditBacklink,
@@ -406,9 +443,15 @@ export const NodeRow = memo(function NodeRow({
   const hasCodeSearchHighlight = isCodeBlock && searchHit && searchQuery.text.length > 0
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
   const hasBracketedReference = !isCodeBlock && displayDoc.marks.some(mark => {
-    if (mark.kind !== 'reference') return false
-    const raw = displayDoc.text.slice(mark.start, mark.end)
-    return raw.startsWith('[[') && raw.endsWith(']]')
+    if (mark.kind === 'reference') {
+      const raw = displayDoc.text.slice(mark.start, mark.end)
+      return raw.startsWith('[[') && raw.endsWith(']]')
+    }
+    if (mark.kind === 'date' && dateFormat) {
+      const raw = displayDoc.text.slice(mark.start, mark.end)
+      return formatDateRange(mark.date, mark.endDate, dateFormat) !== raw
+    }
+    return false
   })
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
@@ -683,6 +726,10 @@ export const NodeRow = memo(function NodeRow({
           onClick={event => {
             if (event.metaKey || event.ctrlKey) return
             event.preventDefault()
+            if (event.altKey && event.shiftKey && onOpenInPane) {
+              onOpenInPane(placement.id)
+              return
+            }
             if (event.altKey) onSelectRow(placement.id, 'toggle')
             else if (event.shiftKey) onSelectRow(placement.id, 'range')
             else onZoom(placement.id)
@@ -769,6 +816,7 @@ export const NodeRow = memo(function NodeRow({
                   placementByNode={placementByNode}
                   tagColors={tagColors}
                   searchQuery={searchHit ? searchQuery : undefined}
+                  dateFormat={dateFormat}
                   onNavigate={onNavigate}
                   onToggleTag={onToggleTag}
                   onOpenTagColor={onOpenTagColor}
@@ -811,7 +859,12 @@ export const NodeRow = memo(function NodeRow({
           {noteVisible && (
             <NoteEditor
               placementId={placement.id}
+              nodeId={node.id}
               text={node.note.text}
+              doc={node.note}
+              nodes={nodes}
+              placementByNode={placementByNode}
+              dateFormat={dateFormat}
               searchQuery={searchHit ? searchQuery : undefined}
               tagColors={tagColors}
               onChange={(value, after) => onNoteChange(placement.id, node, value, after)}
@@ -820,14 +873,29 @@ export const NodeRow = memo(function NodeRow({
               onBlur={() => onNoteBlur?.(placement.id, node)}
               onToggleTag={onToggleTag}
               onOpenTagColor={onOpenTagColor}
+              onNavigateLink={onNavigate}
+              onOpenLinkPopover={
+                onOpenNoteLinkPopover
+                  ? (mark, rect) => onOpenNoteLinkPopover(placement.id, node.id, mark, rect)
+                  : undefined
+              }
+              onFormat={onNoteFormat ? (kind, range) => onNoteFormat(placement.id, node, kind, range) : undefined}
+              onColorLast={onNoteColorLast ? (range) => onNoteColorLast(placement.id, node, range) : undefined}
+              onRequestLink={onNoteRequestLink ? (range) => onNoteRequestLink(placement.id, node, range) : undefined}
+              onLinkQuery={onNoteLinkQuery}
+              onSuggest={onNoteSuggest ? (val, caret, rect) => onNoteSuggest(placement.id, val, caret, rect) : undefined}
+              onPasteText={onNotePasteText ? (val, sel) => onNotePasteText(placement.id, node, val, sel) : undefined}
+              onKeyDownExtra={onNoteKeyDownExtra ? (event) => onNoteKeyDownExtra(event, row) : undefined}
             />
           )}
           {attachments.length > 0 && (
             <AttachmentsView
               attachments={attachments}
+              imageThumbnailSize={imageThumbnailSize}
               onResize={onResizeAttachment}
               onDelete={onDeleteAttachment}
               onOpenLightbox={onOpenLightbox}
+              onOpenSettings={onOpenSettings}
             />
           )}
           {searchHit && !isCodeBlock && <SearchPreview node={node} query={searchQuery} onFilter={onFilterToken} />}
@@ -1110,6 +1178,21 @@ export const NodeRow = memo(function NodeRow({
             >
               <Icon name="expandFull" size={14} />
               <span>Zoom in</span>
+            </button>
+          )}
+          {onOpenInPane && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-open-pane"
+              aria-label="Open in new pane"
+              onClick={() => {
+                onToggleMirrorMenu(placement.id)
+                onOpenInPane(placement.id)
+              }}
+            >
+              <Icon name="panel" size={14} />
+              <span>Open in new pane</span>
             </button>
           )}
           <button

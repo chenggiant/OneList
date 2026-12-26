@@ -3,6 +3,18 @@
  * and calendar helpers for OneList.
  */
 
+export type WeekStart = 'sunday' | 'monday'
+
+export const DEFAULT_DATE_FORMAT = 'YYYY-MM-DD'
+
+export const DATE_FORMAT_PRESETS: ReadonlyArray<{ value: string; label: string; example: string }> = [
+  { value: 'YYYY-MM-DD', label: 'YYYY-MM-DD', example: '2026-12-25' },
+  { value: 'MMM D, YYYY', label: 'MMM D, YYYY', example: 'Dec 25, 2026' },
+  { value: 'ddd, MMM D, YYYY', label: 'ddd, MMM D, YYYY', example: 'Fri, Dec 25, 2026' },
+  { value: 'MM/DD/YYYY', label: 'MM/DD/YYYY', example: '12/25/2026' },
+  { value: 'DD/MM/YYYY', label: 'DD/MM/YYYY', example: '25/12/2026' },
+]
+
 export type DateRange = {
   date: string
   endDate?: string
@@ -111,6 +123,19 @@ export const DAY_OF_WEEK_NAMES = [
   'Saturday',
 ] as const
 
+const SHORT_WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+const SHORT_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
+const FULL_MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const
+
+export function weekdayHeaders(weekStart: WeekStart = 'sunday'): readonly string[] {
+  return weekStart === 'monday'
+    ? ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su']
+    : ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
+}
+
 export function pad2(n: number): string {
   return n < 10 ? '0' + n : String(n)
 }
@@ -139,9 +164,39 @@ export function addDays(base: Date, days: number): Date {
   return new Date(base.getFullYear(), base.getMonth(), base.getDate() + days)
 }
 
-export function formatDateRange(date: string, endDate?: string): string {
-  if (endDate && endDate !== date) return `${date} - ${endDate}`
-  return date
+export function formatDateWithPattern(iso: string, format: string = DEFAULT_DATE_FORMAT): string {
+  const pattern = format?.trim() || DEFAULT_DATE_FORMAT
+  if (pattern === 'YYYY-MM-DD') return iso
+  const parsed = parseIsoDate(iso)
+  if (!parsed) return iso
+  const year = parsed.getFullYear()
+  const monthIdx = parsed.getMonth()
+  const month = monthIdx + 1
+  const day = parsed.getDate()
+  const dow = parsed.getDay()
+  return pattern.replace(/YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|DD|D/g, (token) => {
+    switch (token) {
+      case 'YYYY': return String(year)
+      case 'YY': return pad2(year % 100)
+      case 'MMMM': return FULL_MONTH_NAMES[monthIdx]
+      case 'MMM': return SHORT_MONTH_NAMES[monthIdx]
+      case 'MM': return pad2(month)
+      case 'M': return String(month)
+      case 'dddd': return DAY_OF_WEEK_NAMES[dow]
+      case 'ddd': return SHORT_WEEKDAY_NAMES[dow]
+      case 'DD': return pad2(day)
+      case 'D': return String(day)
+      default: return token
+    }
+  })
+}
+
+export function formatDateRange(date: string, endDate?: string, dateFormat: string = DEFAULT_DATE_FORMAT): string {
+  const startLabel = formatDateWithPattern(date, dateFormat)
+  if (endDate && endDate !== date) {
+    return `${startLabel} - ${formatDateWithPattern(endDate, dateFormat)}`
+  }
+  return startLabel
 }
 
 export function normalizeDateRange(a: string, b?: string): DateRange {
@@ -178,9 +233,10 @@ export function parseNumericDate(raw: string, now: Date = new Date()): string | 
   return null
 }
 
-function weekBounds(base: Date, offsetWeeks: number): DateRange {
+function weekBounds(base: Date, offsetWeeks: number, weekStart: WeekStart = 'sunday'): DateRange {
   const dayOfWeek = base.getDay() // 0 = Sunday .. 6 = Saturday
-  const start = addDays(base, -dayOfWeek + offsetWeeks * 7)
+  const offsetFromStart = weekStart === 'monday' ? (dayOfWeek + 6) % 7 : dayOfWeek
+  const start = addDays(base, -offsetFromStart + offsetWeeks * 7)
   const end = addDays(start, 6)
   return { date: formatIsoDate(start), endDate: formatIsoDate(end) }
 }
@@ -218,7 +274,11 @@ function resolveWeekday(targetDay: number, modifier: '' | 'next' | 'last', base:
  * Parse a single date expression (natural language OR numeric) into a DateRange.
  * Does NOT match ranges with ` - `; use `parseDateInput` for single OR range.
  */
-export function parseSingleDateExpression(raw: string, now: Date = new Date()): DateRange | null {
+export function parseSingleDateExpression(
+  raw: string,
+  now: Date = new Date(),
+  weekStart: WeekStart = 'sunday',
+): DateRange | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   const lower = trimmed.toLowerCase().replace(/\s+/g, ' ')
@@ -227,9 +287,9 @@ export function parseSingleDateExpression(raw: string, now: Date = new Date()): 
   if (lower === 'tomorrow') return { date: formatIsoDate(addDays(now, 1)) }
   if (lower === 'yesterday') return { date: formatIsoDate(addDays(now, -1)) }
 
-  if (lower === 'this week') return weekBounds(now, 0)
-  if (lower === 'next week') return weekBounds(now, 1)
-  if (lower === 'last week') return weekBounds(now, -1)
+  if (lower === 'this week') return weekBounds(now, 0, weekStart)
+  if (lower === 'next week') return weekBounds(now, 1, weekStart)
+  if (lower === 'last week') return weekBounds(now, -1, weekStart)
 
   if (lower === 'this month') return monthBounds(now, 0)
   if (lower === 'next month') return monthBounds(now, 1)
@@ -295,15 +355,19 @@ export function parseSingleDateExpression(raw: string, now: Date = new Date()): 
 }
 
 /** Parse either a single date expression or a range separated by ` - ` (or ` to `). */
-export function parseDateInput(raw: string, now: Date = new Date()): DateRange | null {
+export function parseDateInput(
+  raw: string,
+  now: Date = new Date(),
+  weekStart: WeekStart = 'sunday',
+): DateRange | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   const rangeSep = /\s+(?:-|to)\s+/i.exec(trimmed)
   if (rangeSep && rangeSep.index !== undefined) {
     const leftRaw = trimmed.slice(0, rangeSep.index)
     const rightRaw = trimmed.slice(rangeSep.index + rangeSep[0].length)
-    const left = parseSingleDateExpression(leftRaw, now)
-    const right = parseSingleDateExpression(rightRaw, now)
+    const left = parseSingleDateExpression(leftRaw, now, weekStart)
+    const right = parseSingleDateExpression(rightRaw, now, weekStart)
     if (left && right) {
       const leftEnd = left.endDate ?? left.date
       const rightEnd = right.endDate ?? right.date
@@ -312,7 +376,7 @@ export function parseDateInput(raw: string, now: Date = new Date()): DateRange |
       return normalizeDateRange(startIso, endIso)
     }
   }
-  return parseSingleDateExpression(trimmed, now)
+  return parseSingleDateExpression(trimmed, now, weekStart)
 }
 
 export function parseWeekdayName(raw: string): number | null {
@@ -379,6 +443,7 @@ export function dateQuery(
   caret: number,
   existingDateRanges?: ReadonlyArray<{ start: number; end: number }>,
   now: Date = new Date(),
+  weekStart: WeekStart = 'sunday',
 ): InlineDateMatch | null {
   if (caret <= 0) return null
   if (existingDateRanges?.some(range => caret > range.start && caret <= range.end)) {
@@ -404,7 +469,7 @@ export function dateQuery(
     if (existingDateRanges?.some(range => tokenStart < range.end && caret > range.start)) {
       return null
     }
-    const parsed = parseDateInput(raw, now)
+    const parsed = parseDateInput(raw, now, weekStart)
     if (!parsed) continue
     return {
       tokenStart,
@@ -425,10 +490,15 @@ export type CalendarCell = {
   isToday: boolean
 }
 
-export function buildCalendarMonth(year: number, monthIndex: number, now: Date = new Date()): CalendarCell[] {
+export function buildCalendarMonth(
+  year: number,
+  monthIndex: number,
+  now: Date = new Date(),
+  weekStart: WeekStart = 'sunday',
+): CalendarCell[] {
   const todayIso = formatIsoDate(now)
   const firstOfMonth = new Date(year, monthIndex, 1)
-  const startOffset = firstOfMonth.getDay() // Sunday-first grid
+  const startOffset = weekStart === 'monday' ? (firstOfMonth.getDay() + 6) % 7 : firstOfMonth.getDay()
   const startDate = addDays(firstOfMonth, -startOffset)
   const cells: CalendarCell[] = []
   for (let i = 0; i < 42; i++) {

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { contentFor, focusPlacementEdge, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, selectionOffset, selectionRect } from './caret'
+import { activePaneIdForElement, contentFor, focusPlacementEdge, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, rowFor, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import {
   loadAllBacklinks,
@@ -12,6 +12,12 @@ import {
   createStarred,
   renameStarred,
   deleteStarred,
+  reorderStarred,
+  listShortcuts,
+  createShortcut,
+  updateShortcut,
+  deleteShortcut,
+  fetchFoundDates,
   loadTagColors,
   saveTagColor,
   loadSettings,
@@ -25,6 +31,7 @@ import {
   type Command,
   type CommandResult,
   type Cursor,
+  type FoundDateItem,
   type LayoutMode,
   type Mark,
   type Node,
@@ -32,23 +39,24 @@ import {
   type Placement,
   type PlacementId,
   type RichText,
+  type ShortcutItem,
   type SortBy,
   type StarredItem,
   type TextColorId,
   type Workspace,
 } from './domain'
-import { applyCommandResult, applyWorkspaceDelta, children, loadShowCompleted, path, saveShowCompleted, visible, workspaceIndex, type Row } from './workspace'
+import { applyCommandResult, applyWorkspaceDelta, children, loadShowCompleted, loadSidebarOpen, path, saveShowCompleted, saveSidebarOpen, visible, workspaceIndex, type Row } from './workspace'
 import { rankBetween } from './rank'
-import { parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken } from './search'
+import { extractTokens, parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken, type Query } from './search'
 import { CrumbChevron, ExpandTriangle, Icon } from './icons'
 import { cleanTemplateTitle, hasTemplateTag, NodeRow, type NodeRowChrome } from './editor/NodeRow'
-import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
+import { SelectionToolbar, type ToolbarSelection, type ToolbarSelectionTarget } from './editor/SelectionToolbar'
 import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
-import { formatIsoDate } from './dates'
-import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
-import { renderInlineRichText } from './editor/RichPreview'
+import { DEFAULT_DATE_FORMAT, formatIsoDate, type WeekStart } from './dates'
+import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { renderInlineRichText, RichPreview } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
@@ -56,12 +64,13 @@ import { Board, type BoardMode, type BoardRowView } from './Board'
 import { type TableCallbacks, type TableCellSlot, type TableResizeTarget } from './Table'
 import { beginPointerDrag, resolveDrop, type DragSelection, type ResolvedMove } from './drag'
 import { computeNumberedIndices, deriveWorkspace } from './derived'
-import { SearchControls } from './SearchControls'
+import { EditorSuggestions, SearchControls } from './SearchControls'
 import { Interchange, type ExportScope } from './Interchange'
 import { SettingsModal } from './SettingsModal'
 import { ModalFrame } from './Modal'
 import {
   QuickJumpModal,
+  ShortcutPromptModal,
   ShortcutsDrawer,
   InlineMirrorPicker,
   SlashCommandMenu,
@@ -273,11 +282,30 @@ type PendingLayout = { version: number; value: LayoutMode }
 type PendingColumnWidth = { version: number; value: number | null }
 type PendingNode = { text?: PendingField; note?: PendingField; layoutMode?: PendingLayout; columnWidth?: PendingColumnWidth }
 type PendingMap = Record<string, PendingNode>
-type PendingFocus = { placementId: PlacementId; start?: number; end?: number; target: 'content' | 'note' }
+type PendingFocus = { placementId: PlacementId; start?: number; end?: number; target: 'content' | 'note'; paneId?: string }
 type PickerState = Omit<LinkQueryState, 'placementId' | 'nodeId'> & {
   placementId: PlacementId
   nodeId: NodeId
   active: number
+  target?: ToolbarSelectionTarget
+}
+type PaneState = {
+  id: string
+  rootId: PlacementId
+  query: string
+  showCompleted: boolean
+  historyStack: PlacementId[]
+  historyIndex: number
+  widthPx: number | null
+}
+type ShortcutPromptState = {
+  title: string
+  targetType: 'placement' | 'search'
+  placementId: PlacementId | null
+  query: string | null
+  label: string
+  existingId?: string
+  initialCode?: string
 }
 type MirrorTriggerState = Omit<MirrorQueryState, 'placementId' | 'nodeId'> & {
   placementId: PlacementId
@@ -314,6 +342,8 @@ type EditorSuggestion = {
   items: string[]
   index: number
   rect?: { left: number; bottom: number }
+  target?: ToolbarSelectionTarget
+  nodeId?: NodeId
 }
 type QueueMeta = {
   upTo?: number
@@ -352,6 +382,8 @@ type QueueJobInput = Omit<QueueJob, 'epoch'>
 type RowHandlers = {
   onToggleCollapse: (placementId: PlacementId) => void
   onZoom: (placementId: PlacementId) => void
+  onOpenInPane: (placementId: PlacementId) => void
+  onOpenSettings: () => void
   onToggleMirrorMenu: (placementId: PlacementId) => void
   onCopyInternalLink: (placementId: PlacementId) => void
   onCreateMirror: (row: Row) => void
@@ -397,6 +429,14 @@ type RowHandlers = {
   onNoteExit: (placementId: PlacementId, node: Node, reason: 'escape' | 'shiftEnter') => void
   onNoteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
   onNoteBlur: (placementId: PlacementId, node: Node) => void
+  onNoteFormat: (placementId: PlacementId, node: Node, kind: FormatKind, range: { start: number; end: number }) => void
+  onNoteColorLast: (placementId: PlacementId, node: Node, range: { start: number; end: number }) => void
+  onNoteRequestLink: (placementId: PlacementId, node: Node, range: { start: number; end: number }) => void
+  onNoteLinkQuery: (state: LinkQueryState | null) => void
+  onNoteSuggest: (placementId: PlacementId, text: string, caret: number, rect: { left: number; bottom: number } | null) => void
+  onNotePasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
+  onNoteKeyDownExtra: (event: KeyboardEvent<HTMLTextAreaElement>, row: Row) => boolean
+  onOpenNoteLinkPopover: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
   onNavigate: (nodeId: NodeId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onEditBacklink: (nodeId: NodeId, newText: string) => void
@@ -418,6 +458,8 @@ type SuggestionHandlers = {
 type AppActions = {
   toggleCollapse: (placementId: PlacementId) => void
   zoom: (placementId: PlacementId) => void
+  openInPane: (placementId: PlacementId) => void
+  openSettings: () => void
   toggleMirrorMenu: (placementId: PlacementId) => void
   copyInternalLink: (placementId: PlacementId) => void
   createMirror: (row: Row) => void
@@ -472,6 +514,14 @@ type AppActions = {
   noteExit: (placementId: PlacementId, node: Node) => void
   noteNavigate: (placementId: PlacementId, node: Node, direction: 'up' | 'down' | 'left' | 'right', column: number) => void
   noteBlur: (placementId: PlacementId, node: Node) => void
+  noteFormat: RowHandlers['onNoteFormat']
+  noteColorLast: RowHandlers['onNoteColorLast']
+  noteRequestLink: RowHandlers['onNoteRequestLink']
+  noteLinkQuery: RowHandlers['onNoteLinkQuery']
+  noteSuggest: RowHandlers['onNoteSuggest']
+  notePasteText: RowHandlers['onNotePasteText']
+  noteKeyDownExtra: RowHandlers['onNoteKeyDownExtra']
+  openNoteLinkPopover: RowHandlers['onOpenNoteLinkPopover']
   navigate: (nodeId: NodeId) => void
   openBacklinkSource: (nodeId: NodeId) => void
   editBacklink: (nodeId: NodeId, newText: string) => void
@@ -514,6 +564,11 @@ type AppActions = {
   zoomOut: () => void
   toggleShowCompleted: () => void
   toggleStarPage: () => void
+  toggleSidebar: () => void
+  splitNewPane: () => void
+  focusOrOpenPane: (paneNumber: number) => void
+  openFocusedInPane: (paneNumber: number) => void
+  closeActivePane: () => void
   returnFocusToOutline: () => void
 }
 
@@ -601,7 +656,7 @@ function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, spli
 }
 
 function mirrorMenuButton(placementId: PlacementId) {
-  return document.getElementById('item-' + placementId)?.querySelector<HTMLElement>('[data-testid="mirror-menu-button"]') ?? null
+  return rowFor(placementId)?.querySelector<HTMLElement>('[data-testid="mirror-menu-button"]') ?? null
 }
 
 function MirrorPicker({
@@ -689,18 +744,112 @@ function MirrorPicker({
   </ModalFrame>
 }
 
+function headingSelectionOffset(container: HTMLElement): { start: number; end: number } {
+  const sel = window.getSelection()
+  if (!sel?.rangeCount || !sel.anchorNode || !sel.focusNode) return { start: 0, end: 0 }
+  if (!container.contains(sel.anchorNode) || !container.contains(sel.focusNode)) return { start: 0, end: 0 }
+  const offset = (node: globalThis.Node, at: number) => {
+    const range = document.createRange()
+    range.selectNodeContents(container)
+    range.setEnd(node, at)
+    return range.toString().length
+  }
+  const a = offset(sel.anchorNode, sel.anchorOffset)
+  const b = offset(sel.focusNode, sel.focusOffset)
+  return { start: Math.min(a, b), end: Math.max(a, b) }
+}
+
+function headingCaretRect(container: HTMLElement): { left: number; top: number; bottom: number; right: number; width: number; height: number } {
+  const sel = window.getSelection()
+  if (sel?.rangeCount) {
+    const rect = sel.getRangeAt(0).getBoundingClientRect()
+    if (rect.width || rect.height) {
+      return { left: rect.left, top: rect.top, bottom: rect.bottom, right: rect.right, width: rect.width, height: rect.height }
+    }
+  }
+  const box = container.getBoundingClientRect()
+  return { left: box.left, top: box.top, bottom: box.bottom, right: box.right, width: box.width, height: box.height }
+}
+
+function docNeedsRichPreview(doc: RichText, query?: Query): boolean {
+  if (!doc.text) return false
+  if (doc.marks.length > 0) return true
+  if (doc.text.includes('#') || doc.text.includes('@')) return true
+  if (query && (query.text.length > 0 || query.tags.length > 0 || query.mentions.length > 0 || query.noteText.length > 0)) return true
+  return false
+}
+
+function withInlineTokenMarks(doc: RichText): RichText {
+  if (!doc.text.includes('#') && !doc.text.includes('@')) return doc
+  const extracted = extractTokens(doc.text)
+  if (extracted.tokens.length === 0) return doc
+  const extra: Mark[] = extracted.tokens.map(token => ({
+    kind: token.kind,
+    start: token.start,
+    end: token.end,
+    value: token.raw,
+  }))
+  return { text: doc.text, marks: normalizeMarks([...doc.marks, ...extra], doc.text.length) }
+}
+
 function EditablePageHeading({
+  placementId,
   node,
+  displayDoc,
+  nodes,
+  placementByNode,
+  tagColors,
+  dateFormat,
+  searchQuery,
+  titleSuggestions,
+  noteSuggestions,
   onEditTitle,
   onEnterTitle,
   onShiftEnterTitle,
   onEditNote,
+  onFormat,
+  onColorLast,
+  onRequestLink,
+  onPasteText,
+  onLinkQuery,
+  onSuggest,
+  onKeyDownExtra,
+  onToggleTag,
+  onOpenTagColor,
+  onNavigate,
+  onOpenLinkPopover,
+  onEditDate,
+  onSearchDate,
+  onRemoveDate,
 }: {
+  placementId: PlacementId
   node: Node
+  displayDoc: RichText
+  nodes: ReadonlyMap<NodeId, Node>
+  placementByNode: ReadonlyMap<NodeId, PlacementId>
+  tagColors: ReadonlyMap<string, string>
+  dateFormat?: string
+  searchQuery?: Query
+  titleSuggestions?: { items: string[]; activeIndex: number; rect?: { left: number; bottom: number }; onPick: (item: string) => void; onHover: (index: number) => void }
+  noteSuggestions?: { items: string[]; activeIndex: number; rect?: { left: number; bottom: number }; onPick: (item: string) => void; onHover: (index: number) => void }
   onEditTitle: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
   onEnterTitle: () => void
   onShiftEnterTitle: () => void
   onEditNote: (value: string, after: { start: number; end: number }) => void
+  onFormat: (target: 'page-title' | 'page-note', kind: FormatKind, range: { start: number; end: number }) => void
+  onColorLast: (target: 'page-title' | 'page-note', range: { start: number; end: number }) => void
+  onRequestLink: (target: 'page-title' | 'page-note', range: { start: number; end: number }) => void
+  onPasteText: (target: 'page-title' | 'page-note', text: string, selection: { start: number; end: number }) => boolean
+  onLinkQuery: (target: 'page-title' | 'page-note', state: LinkQueryState | null) => void
+  onSuggest: (target: 'page-title' | 'page-note', text: string, caret: number, rect: { left: number; bottom: number } | null) => void
+  onKeyDownExtra: (target: 'page-title' | 'page-note', event: KeyboardEvent<HTMLElement>) => boolean
+  onToggleTag: (token: string) => void
+  onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
+  onNavigate: (nodeId: NodeId) => void
+  onOpenLinkPopover: (target: 'page-title' | 'page-note', mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
+  onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
   const noteRef = useRef<HTMLParagraphElement>(null)
@@ -730,87 +879,242 @@ function EditablePageHeading({
   }, [node.id])
 
   const showNote = Boolean(node.note.text) || noteOpen
+  const titleDisplayDoc = useMemo(() => withInlineTokenMarks(displayDoc), [displayDoc])
+  const noteDisplayDoc = useMemo(() => withInlineTokenMarks(node.note), [node.note])
+  const hasTitlePreview = Boolean(node.text.text) && docNeedsRichPreview(titleDisplayDoc, searchQuery)
+  const hasNotePreview = Boolean(node.note.text) && docNeedsRichPreview(noteDisplayDoc, searchQuery)
+
+  function handleRichShortcuts(
+    target: 'page-title' | 'page-note',
+    event: KeyboardEvent<HTMLElement>,
+  ): boolean {
+    const mod = event.metaKey || event.ctrlKey
+    const key = event.key.toLowerCase()
+    const range = headingSelectionOffset(event.currentTarget)
+    if (mod && event.shiftKey && !event.altKey && (key === 'h' || event.code === 'KeyH')) {
+      if (range.end > range.start) {
+        event.preventDefault()
+        onColorLast(target, range)
+        return true
+      }
+      return false
+    }
+    if (mod && !event.altKey && !event.shiftKey && key === 'k' && range.end > range.start) {
+      event.preventDefault()
+      event.stopPropagation()
+      onRequestLink(target, range)
+      return true
+    }
+    const isStrike = (mod && event.shiftKey && !event.altKey && (key === 'x' || event.code === 'KeyX'))
+      || (event.altKey && event.shiftKey && !mod && (event.code === 'Digit5' || event.key === '5' || event.key === '%'))
+    if (
+      isStrike
+      || (mod && !event.altKey && !event.shiftKey && (key === 'b' || key === 'i' || key === 'u'))
+      || (mod && event.shiftKey && !event.altKey && key === 'c')
+    ) {
+      if (range.end > range.start) {
+        event.preventDefault()
+        const kind: FormatKind = isStrike ? 'strike' : key === 'b' ? 'bold' : key === 'i' ? 'italic' : key === 'u' ? 'underline' : 'code'
+        onFormat(target, kind, range)
+        return true
+      }
+    }
+    return false
+  }
+
+  function reportTriggers(target: 'page-title' | 'page-note', el: HTMLElement, value: string, caret: number) {
+    const lq = linkQuery(value, caret)
+    if (lq) {
+      onLinkQuery(target, {
+        placementId,
+        nodeId: node.id,
+        tokenStart: lq.tokenStart,
+        tokenEnd: lq.tokenEnd,
+        query: lq.query,
+        rect: headingCaretRect(el),
+      })
+      onSuggest(target, '', 0, null)
+      return
+    }
+    onLinkQuery(target, null)
+    const caretBox = headingCaretRect(el)
+    onSuggest(target, value, caret, { left: caretBox.left, bottom: caretBox.bottom })
+  }
 
   return (
     <>
-      <h1
-        ref={titleRef}
-        className="wf-page-title"
-        contentEditable
-        suppressContentEditableWarning
-        role="textbox"
-        aria-label="Page title"
-        spellCheck={false}
-        onFocus={event => {
-          if (!node.text.text && event.currentTarget.textContent === 'Untitled') {
-            event.currentTarget.textContent = ''
-          }
-        }}
-        onBlur={event => {
-          if (!event.currentTarget.textContent) {
-            event.currentTarget.textContent = 'Untitled'
-          }
-        }}
-        onCompositionStart={() => { titleComposing.current = true }}
-        onCompositionEnd={event => {
-          titleComposing.current = false
-          const value = event.currentTarget.textContent ?? ''
-          onEditTitle(value, undefined, { start: value.length, end: value.length })
-        }}
-        onInput={event => {
-          if (titleComposing.current) return
-          const value = event.currentTarget.textContent ?? ''
-          onEditTitle(value, undefined, { start: value.length, end: value.length })
-        }}
-        onKeyDown={event => {
-          if (titleComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-          if (event.key === 'Enter' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-            event.preventDefault()
-            setNoteOpen(true)
-            onShiftEnterTitle()
-            requestAnimationFrame(() => noteRef.current?.focus())
-            return
-          }
-          if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-            event.preventDefault()
-            onEnterTitle()
-          }
-        }}
-      />
-      {showNote && (
-        <p
-          ref={noteRef}
-          className="wf-page-note"
-          data-testid="page-note"
+      <div className={'wf-page-title-wrap' + (hasTitlePreview ? ' has-preview' : '')}>
+        <h1
+          ref={titleRef}
+          className="wf-page-title"
+          data-testid="page-title"
+          data-placement-id={placementId}
+          data-node-id={node.id}
           contentEditable
           suppressContentEditableWarning
           role="textbox"
-          aria-label="Page note"
+          aria-label="Page title"
           spellCheck={false}
-          onBlur={event => {
-            if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
+          onFocus={event => {
+            if (!node.text.text && event.currentTarget.textContent === 'Untitled') {
+              event.currentTarget.textContent = ''
+            }
           }}
-          onCompositionStart={() => { noteComposing.current = true }}
+          onBlur={event => {
+            if (!event.currentTarget.textContent) {
+              event.currentTarget.textContent = 'Untitled'
+            }
+            onSuggest('page-title', '', 0, null)
+            onLinkQuery('page-title', null)
+          }}
+          onPaste={event => {
+            const pasted = event.clipboardData?.getData('text/plain') ?? ''
+            if (!pasted) return
+            const sel = headingSelectionOffset(event.currentTarget)
+            if (onPasteText('page-title', pasted, sel)) {
+              event.preventDefault()
+            }
+          }}
+          onCompositionStart={() => { titleComposing.current = true }}
           onCompositionEnd={event => {
-            noteComposing.current = false
+            titleComposing.current = false
             const value = event.currentTarget.textContent ?? ''
-            onEditNote(value, { start: value.length, end: value.length })
+            const sel = headingSelectionOffset(event.currentTarget)
+            onEditTitle(value, undefined, sel)
+            reportTriggers('page-title', event.currentTarget, value, sel.end)
           }}
           onInput={event => {
-            if (noteComposing.current) return
+            if (titleComposing.current) return
             const value = event.currentTarget.textContent ?? ''
-            onEditNote(value, { start: value.length, end: value.length })
+            const sel = headingSelectionOffset(event.currentTarget)
+            onEditTitle(value, undefined, sel)
+            reportTriggers('page-title', event.currentTarget, value, sel.end)
           }}
           onKeyDown={event => {
-            if (noteComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-            if (event.key === 'Escape') {
+            if (titleComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (onKeyDownExtra('page-title', event)) return
+            if (handleRichShortcuts('page-title', event)) return
+            if (event.key === 'Enter' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
               event.preventDefault()
-              event.stopPropagation()
-              if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
-              titleRef.current?.focus()
+              setNoteOpen(true)
+              onShiftEnterTitle()
+              requestAnimationFrame(() => noteRef.current?.focus())
+              return
+            }
+            if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+              event.preventDefault()
+              onEnterTitle()
             }
           }}
         />
+        {hasTitlePreview && (
+          <div className="wf-page-title-preview" data-testid="page-title-preview" aria-hidden="true">
+            <RichPreview
+              doc={titleDisplayDoc}
+              nodes={nodes}
+              placementByNode={placementByNode}
+              tagColors={tagColors}
+              dateFormat={dateFormat}
+              searchQuery={searchQuery}
+              onToggleTag={onToggleTag}
+              onOpenTagColor={onOpenTagColor}
+              onNavigate={onNavigate}
+              onOpenLinkPopover={(mark, rect) => onOpenLinkPopover('page-title', mark, rect)}
+              onEditDate={onEditDate}
+              onSearchDate={onSearchDate}
+              onRemoveDate={onRemoveDate}
+            />
+          </div>
+        )}
+        {titleSuggestions && titleSuggestions.items.length > 0 && (
+          <EditorSuggestions
+            items={titleSuggestions.items}
+            activeIndex={titleSuggestions.activeIndex}
+            rect={titleSuggestions.rect}
+            onPick={titleSuggestions.onPick}
+            onHover={titleSuggestions.onHover}
+          />
+        )}
+      </div>
+      {showNote && (
+        <div className={'wf-page-note-wrap' + (hasNotePreview ? ' has-preview' : '')}>
+          <p
+            ref={noteRef}
+            className="wf-page-note"
+            data-testid="page-note"
+            data-placement-id={placementId}
+            data-node-id={node.id}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-label="Page note"
+            spellCheck={false}
+            onBlur={event => {
+              if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
+              onSuggest('page-note', '', 0, null)
+              onLinkQuery('page-note', null)
+            }}
+            onPaste={event => {
+              const pasted = event.clipboardData?.getData('text/plain') ?? ''
+              if (!pasted) return
+              const sel = headingSelectionOffset(event.currentTarget)
+              if (onPasteText('page-note', pasted, sel)) {
+                event.preventDefault()
+              }
+            }}
+            onCompositionStart={() => { noteComposing.current = true }}
+            onCompositionEnd={event => {
+              noteComposing.current = false
+              const value = event.currentTarget.textContent ?? ''
+              const sel = headingSelectionOffset(event.currentTarget)
+              onEditNote(value, sel)
+              reportTriggers('page-note', event.currentTarget, value, sel.end)
+            }}
+            onInput={event => {
+              if (noteComposing.current) return
+              const value = event.currentTarget.textContent ?? ''
+              const sel = headingSelectionOffset(event.currentTarget)
+              onEditNote(value, sel)
+              reportTriggers('page-note', event.currentTarget, value, sel.end)
+            }}
+            onKeyDown={event => {
+              if (noteComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (onKeyDownExtra('page-note', event)) return
+              if (handleRichShortcuts('page-note', event)) return
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
+                titleRef.current?.focus()
+              }
+            }}
+          />
+          {hasNotePreview && (
+            <div className="wf-page-note-preview" data-testid="page-note-preview" aria-hidden="true">
+              <RichPreview
+                doc={noteDisplayDoc}
+                nodes={nodes}
+                placementByNode={placementByNode}
+                tagColors={tagColors}
+                dateFormat={dateFormat}
+                searchQuery={searchQuery}
+                onToggleTag={onToggleTag}
+                onOpenTagColor={onOpenTagColor}
+                onNavigate={onNavigate}
+                onOpenLinkPopover={(mark, rect) => onOpenLinkPopover('page-note', mark, rect)}
+              />
+            </div>
+          )}
+          {noteSuggestions && noteSuggestions.items.length > 0 && (
+            <EditorSuggestions
+              items={noteSuggestions.items}
+              activeIndex={noteSuggestions.activeIndex}
+              rect={noteSuggestions.rect}
+              onPick={noteSuggestions.onPick}
+              onHover={noteSuggestions.onHover}
+            />
+          )}
+        </div>
       )}
     </>
   )
@@ -868,14 +1172,38 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const pendingRef = useRef<PendingMap>({})
   const [optimisticSplits, setOptimisticSplits] = useState<OptimisticSplit[]>([])
   const optimisticSplitsRef = useRef<OptimisticSplit[]>([])
-  const [rootId, setRootId] = useState<PlacementId>(getRoute())
-  const [historyState, setHistoryState] = useState<{ stack: PlacementId[]; index: number }>(() => {
+  const [panes, setPanes] = useState<PaneState[]>(() => {
     const initialRoute = getRoute()
     const initialCanonical = initialRoute === ('root-placement' as PlacementId)
       ? db.initial.rootPlacementId
       : (workspaceIndex(db.initial).placements.has(initialRoute) ? initialRoute : db.initial.rootPlacementId)
-    return { stack: [initialCanonical], index: 0 }
+    return [{
+      id: 'pane-1',
+      rootId: initialCanonical,
+      query: getInitialQuery(),
+      showCompleted: loadShowCompleted(),
+      historyStack: [initialCanonical],
+      historyIndex: 0,
+      widthPx: null,
+    }]
   })
+  const panesRef = useRef<PaneState[]>(panes)
+  panesRef.current = panes
+  const [activePaneId, setActivePaneId] = useState<string>('pane-1')
+  const activePaneIdRef = useRef<string>(activePaneId)
+  activePaneIdRef.current = activePaneId
+  const nextPaneNumRef = useRef<number>(2)
+  const activePane = useMemo(
+    () => panes.find(p => p.id === activePaneId) ?? panes[0],
+    [panes, activePaneId],
+  )
+  const rootId = activePane.rootId
+  const query = activePane.query
+  const showCompleted = activePane.showCompleted
+  const historyState = useMemo(
+    () => ({ stack: activePane.historyStack, index: activePane.historyIndex }),
+    [activePane.historyStack, activePane.historyIndex],
+  )
   const historyStateRef = useRef(historyState)
   historyStateRef.current = historyState
   const [settings, setSettings] = useState<AppSettings>({})
@@ -901,7 +1229,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     nodeId: NodeId
     mark: Extract<Mark, { kind: 'link' }>
     rect: { left: number; bottom: number }
+    target?: ToolbarSelectionTarget
   } | null>(null)
+  const [shortcuts, setShortcuts] = useState<ShortcutItem[]>([])
+  const [shortcutPrompt, setShortcutPrompt] = useState<ShortcutPromptState | null>(null)
+  const [foundDates, setFoundDates] = useState<FoundDateItem[]>([])
+  const [sidebarInlineCreateParent, setSidebarInlineCreateParent] = useState<PlacementId | null>(null)
+  const [sidebarInlineCreateText, setSidebarInlineCreateText] = useState('')
+  const sidebarInlineComposingRef = useRef(false)
+  const [draggingStarId, setDraggingStarId] = useState<string | null>(null)
+  const [starDropTarget, setStarDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null)
+  const [resizingPaneIndex, setResizingPaneIndex] = useState<number | null>(null)
   const copiedMirrorRef = useRef<{ nodeId: NodeId; placementId: PlacementId; marker: string; copiedAt: number } | null>(null)
   const lastToggleRef = useRef<{ placementId: PlacementId; prevCollapsed: boolean; at: number } | null>(null)
   const [toastVariant, setToastVariant] = useState<'default' | 'success'>('default')
@@ -912,10 +1250,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [pendingFocus, setPendingFocus] = useState<PendingFocus | null>(null)
   const [error, setError] = useState('')
   const [openNotes, setOpenNotes] = useState<Set<PlacementId>>(new Set())
-  const [query, setQuery] = useState<string>(() => getInitialQuery())
   const [editingPlacementId, setEditingPlacementId] = useState<PlacementId | null>(null)
   const [createdInSearchIds, setCreatedInSearchIds] = useState<Set<PlacementId>>(() => new Set())
-  const [showCompleted, setShowCompleted] = useState<boolean>(() => loadShowCompleted())
   const [picker, setPicker] = useState<PickerState | null>(null)
   const [createLinkDest, setCreateLinkDest] = useState<{
     placementId: PlacementId
@@ -923,6 +1259,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     tokenStart: number
     tokenEnd: number
     title: string
+    target?: ToolbarSelectionTarget
   } | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -935,7 +1272,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [batchMoveOpen, setBatchMoveOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<Row | null>(null)
   const suppressBulletClickRef = useRef<PlacementId | null>(null)
-  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 760) return false
+    return loadSidebarOpen() === true
+  })
   const sidebarOpenRef = useRef(sidebarOpen)
   sidebarOpenRef.current = sidebarOpen
   const [sidebarHomeOpen, setSidebarHomeOpen] = useState(true)
@@ -984,6 +1324,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const rowHandlers = useMemo<RowHandlers>(() => ({
     onToggleCollapse: placementId => actionsRef.current!.toggleCollapse(placementId),
     onZoom: placementId => actionsRef.current!.zoom(placementId),
+    onOpenInPane: placementId => actionsRef.current!.openInPane(placementId),
+    onOpenSettings: () => actionsRef.current!.openSettings(),
     onToggleMirrorMenu: placementId => actionsRef.current!.toggleMirrorMenu(placementId),
     onCopyInternalLink: placementId => actionsRef.current!.copyInternalLink(placementId),
     onCreateMirror: row => actionsRef.current!.createMirror(row),
@@ -1029,6 +1371,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onNoteExit: (placementId, node) => actionsRef.current!.noteExit(placementId, node),
     onNoteNavigate: (placementId, node, direction, column) => actionsRef.current!.noteNavigate(placementId, node, direction, column),
     onNoteBlur: (placementId, node) => actionsRef.current!.noteBlur(placementId, node),
+    onNoteFormat: (placementId, node, kind, range) => actionsRef.current!.noteFormat(placementId, node, kind, range),
+    onNoteColorLast: (placementId, node, range) => actionsRef.current!.noteColorLast(placementId, node, range),
+    onNoteRequestLink: (placementId, node, range) => actionsRef.current!.noteRequestLink(placementId, node, range),
+    onNoteLinkQuery: state => actionsRef.current!.noteLinkQuery(state),
+    onNoteSuggest: (placementId, text, caret, rect) => actionsRef.current!.noteSuggest(placementId, text, caret, rect),
+    onNotePasteText: (placementId, node, value, selection) => actionsRef.current!.notePasteText(placementId, node, value, selection),
+    onNoteKeyDownExtra: (event, row) => actionsRef.current!.noteKeyDownExtra(event, row),
+    onOpenNoteLinkPopover: (placementId, nodeId, mark, rect) => actionsRef.current!.openNoteLinkPopover(placementId, nodeId, mark, rect),
     onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
     onOpenBacklinkSource: nodeId => actionsRef.current!.openBacklinkSource(nodeId),
     onEditBacklink: (nodeId, newText) => actionsRef.current!.editBacklink(nodeId, newText),
@@ -1105,10 +1455,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const rootNode = root === workspace.rootPlacementId || !rootPlacement?.nodeId
     ? null
     : effectiveNodes.get(rootPlacement.nodeId) ?? null
-  const parsedQuery = useMemo(() => parseQuery(query), [query])
+  const activeDateFormat = settings.dateFormat || DEFAULT_DATE_FORMAT
+  const activeWeekStart: WeekStart = settings.weekStart === 'monday' ? 'monday' : 'sunday'
+  const activeImageThumbnailSize: 'big' | 'small' =
+    (settings.imageThumbnailSize ?? settings.imageThumbSize) === 'small' ? 'small' : 'big'
+  const tagColors = useMemo(() => new Map<string, string>(Object.entries(tagColorMap)), [tagColorMap])
+  const parsedQuery = useMemo(() => parseQuery(query, undefined, activeWeekStart), [query, activeWeekStart])
   const attachmentNodeIds = useMemo(() => new Set<NodeId>(attachments.map(a => a.nodeId)), [attachments])
   const imageNodeIds = useMemo(
     () => new Set<NodeId>(attachments.filter(a => a.mimeType.startsWith('image/')).map(a => a.nodeId)),
+    [attachments],
+  )
+  const videoNodeIds = useMemo(
+    () => new Set<NodeId>(attachments.filter(a => a.mimeType.startsWith('video/')).map(a => a.nodeId)),
     [attachments],
   )
   const backlinkTargetIds = useMemo(
@@ -1129,10 +1488,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           keepPlacementIds,
           attachmentNodeIds,
           imageNodeIds,
+          videoNodeIds,
           backlinkTargetIds,
+          backlinks: allBacklinks,
+          tagColors,
+          weekStart: activeWeekStart,
         })
       : null,
-    [effectiveWorkspace, root, query, showCompleted, keepPlacementIds, attachmentNodeIds, imageNodeIds, backlinkTargetIds],
+    [effectiveWorkspace, root, query, showCompleted, keepPlacementIds, attachmentNodeIds, imageNodeIds, videoNodeIds, backlinkTargetIds, allBacklinks, tagColors, activeWeekStart],
   )
   const displayRows = filtered ? filtered.rows : baseRows
   const numberedIndices = useMemo(() => computeNumberedIndices(displayRows), [displayRows])
@@ -1200,17 +1563,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return map
   }, [effectiveWorkspace.rootPlacementId, effectiveWorkspace.placements, derived.index.childrenByParent])
 
-  const tagColors = useMemo(() => new Map<string, string>(Object.entries(tagColorMap)), [tagColorMap])
-  const rootLayoutMode: LayoutMode = rootNode
-    ? rootNode.layoutMode
-    : (settings.homeLayoutMode ?? 'list')
-  const isBoardRoot = Boolean(rootPlacement && rootLayoutMode === 'board')
-  const isTableRoot = Boolean(rootPlacement && rootLayoutMode === 'table')
-  const boardViewMode: BoardMode = rootLayoutMode === 'board'
-    ? 'board'
-    : rootLayoutMode === 'table'
-      ? 'table'
-      : 'list'
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
   const pickerTotalItems = picker ? pickerItemCount(pickerCandidates.length, picker.query) : 0
   const activePickerIndex = picker && pickerTotalItems ? Math.min(picker.active, pickerTotalItems - 1) : 0
@@ -1243,22 +1595,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     attachmentsByNode,
     backlinksByNode,
     tagColors,
-  }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery, selectedIds, attachmentsByNode, backlinksByNode, tagColors, numberedSig])
+  }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery, selectedIds, attachmentsByNode, backlinksByNode, tagColors, numberedSig, activeDateFormat, activeImageThumbnailSize])
 
-  const trimmedQuery = query.trim()
   const currentPageStar = useMemo(
     () => starred.find(item => item.kind === 'page' && item.placementId === root),
     [starred, root],
-  )
-  const currentSearchStar = useMemo(
-    () => trimmedQuery
-      ? starred.find(item =>
-          item.kind === 'search'
-          && item.query === trimmedQuery
-          && (item.placementId ?? workspace.rootPlacementId) === root,
-        )
-      : undefined,
-    [starred, trimmedQuery, root, workspace.rootPlacementId],
   )
 
   const inlineMirrorCandidates = useMemo<InlineMirrorCandidate[]>(() => {
@@ -1398,6 +1739,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           if (result.refreshMeta || job.meta.refreshMeta) {
             loadAttachments().then(setAttachments).catch(() => {})
             loadStarred().then(setStarred).catch(() => {})
+            listShortcuts().then(setShortcuts).catch(() => {})
+            fetchFoundDates().then(setFoundDates).catch(() => {})
           }
           const activeEl = document.activeElement
           const inNonOutlineInput = activeEl instanceof HTMLElement
@@ -1445,9 +1788,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               let skipRestore = false
               if (job.meta.preserveSelection) {
                 const active = document.activeElement
-                const content = active instanceof HTMLElement ? active.closest<HTMLElement>('[data-testid="node-content"]') : null
-                const activePlacement = content?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
-                if (content && activePlacement === result.cursor.placementId) {
+                const selector = wantTarget === 'note' ? '[data-testid="node-note"]' : '[data-testid="node-content"]'
+                const targetEl = active instanceof HTMLElement ? active.closest<HTMLElement>(selector) : null
+                const activePlacement = targetEl?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
+                if (targetEl && activePlacement === result.cursor.placementId) {
                   skipRestore = true
                 }
               }
@@ -1587,26 +1931,27 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const previousRows = lastRowsRef.current
     lastRowsRef.current = displayRows
     const nextIds = new Set(displayRows.map(row => row.placement.id))
+    const scopePaneId = pendingFocus?.paneId ?? activePaneIdRef.current
     if (!pendingFocus) {
       const active = document.activeElement
       if (editingPlacementId
         && !nextIds.has(editingPlacementId)
         && (!active || active === document.body)) {
         const fallback = fallbackRowAfter(editingPlacementId, previousRows, displayRows)
-        if (fallback) restoreCaret(fallback.placement.id)
+        if (fallback) restoreCaret(fallback.placement.id, undefined, undefined, scopePaneId)
       }
       return
     }
     const focus = pendingFocus
     setPendingFocus(null)
-    if (focus.target === 'note' && noteFor(focus.placementId)) {
-      restoreNoteCaret(focus.placementId, focus.start, focus.end)
+    if (focus.target === 'note' && noteFor(focus.placementId, scopePaneId)) {
+      restoreNoteCaret(focus.placementId, focus.start, focus.end, scopePaneId)
       return
     }
-    if (restoreCaret(focus.placementId, focus.start, focus.end)) return
+    if (restoreCaret(focus.placementId, focus.start, focus.end, scopePaneId)) return
     const fallback = fallbackRowAfter(focus.placementId, previousRows, displayRows)
-    if (fallback) restoreCaret(fallback.placement.id, focus.start, focus.end)
-  }, [workspace, pending, pendingFocus, openNotes, rootId, query, showCompleted, displayRows, editingPlacementId])
+    if (fallback) restoreCaret(fallback.placement.id, focus.start, focus.end, scopePaneId)
+  }, [workspace, pending, pendingFocus, openNotes, rootId, query, showCompleted, displayRows, editingPlacementId, activePaneId])
 
   const displayRowsRef = useRef<Row[]>(displayRows)
   displayRowsRef.current = displayRows
@@ -1767,8 +2112,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     let active = true
     loadAttachments().then(items => { if (active) setAttachments(items) }).catch(() => {})
     loadStarred().then(items => { if (active) setStarred(items) }).catch(() => {})
+    listShortcuts().then(items => { if (active) setShortcuts(items) }).catch(() => {})
+    fetchFoundDates().then(items => { if (active) setFoundDates(items) }).catch(() => {})
     loadTagColors().then(colors => { if (active) setTagColorMap(colors) }).catch(() => {})
-    loadSettings().then(loaded => { if (active) setSettings(loaded) }).catch(() => {})
+    loadSettings().then(loaded => {
+      if (!active) return
+      setSettings(loaded)
+      if (typeof window !== 'undefined' && window.innerWidth > 760 && loadSidebarOpen() === null) {
+        if (loaded.sidebarOpen === 'true') setSidebarOpen(true)
+        else if (loaded.sidebarOpen === 'false') setSidebarOpen(false)
+      }
+    }).catch(() => {})
     loadAllBacklinks().then(items => {
       if (!active) return
       setAllBacklinks(items)
@@ -1788,6 +2142,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         if (!active) return
         setAllBacklinks(items)
         setAllBacklinksLoaded(true)
+      }).catch(() => {})
+      fetchFoundDates().then(items => {
+        if (active) setFoundDates(items)
       }).catch(() => {})
     }, 120)
     return () => {
@@ -1814,10 +2171,81 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [selectedIds.size])
 
+  function setSidebarOpenPersisted(next: boolean) {
+    setSidebarOpen(next)
+    if (typeof window !== 'undefined' && window.innerWidth > 760) {
+      saveSidebarOpen(next)
+      void handleUpdateSettings({ sidebarOpen: next ? 'true' : 'false' })
+    }
+  }
+
+  function updatePane(paneId: string, updater: (pane: PaneState) => PaneState) {
+    setPanes(previous => {
+      let changed = false
+      const next = previous.map(pane => {
+        if (pane.id !== paneId) return pane
+        const updated = updater(pane)
+        if (updated !== pane) changed = true
+        return updated
+      })
+      if (changed) panesRef.current = next
+      return changed ? next : previous
+    })
+  }
+
+  function activatePane(paneId: string) {
+    if (activePaneIdRef.current === paneId) return
+    activePaneIdRef.current = paneId
+    setActivePaneId(paneId)
+    const target = panesRef.current.find(p => p.id === paneId)
+    if (target) {
+      const nextHash = '#/' + target.rootId
+      const clean = location.pathname + cleanSearchWithQuery(target.query) + nextHash
+      const currentHref = location.pathname + location.search + location.hash
+      if (clean !== currentHref) {
+        history.replaceState({ wfHistoryIndex: target.historyIndex }, '', clean)
+      }
+    }
+  }
+
+  function setShowCompletedForPane(paneId: string, next: boolean | ((previous: boolean) => boolean)) {
+    const currentPane = panesRef.current.find(p => p.id === paneId) ?? panesRef.current[0]
+    const resolvedValue = typeof next === 'function' ? next(currentPane?.showCompleted ?? true) : next
+    saveShowCompleted(resolvedValue)
+    updatePane(paneId, pane => (
+      pane.showCompleted === resolvedValue ? pane : { ...pane, showCompleted: resolvedValue }
+    ))
+  }
+
+  function setShowCompleted(next: boolean | ((previous: boolean) => boolean)) {
+    setShowCompletedForPane(activePaneIdRef.current, next)
+  }
+
+  function updatePaneQuery(paneId: string, next: string | ((previous: string) => string)) {
+    focusVersionRef.current += 1
+    const currentPane = panesRef.current.find(p => p.id === paneId) ?? panesRef.current[0]
+    const resolved = typeof next === 'function' ? next(currentPane?.query ?? '') : next
+    if (paneId === activePaneIdRef.current) {
+      syncUrlQuery(resolved)
+      if (!resolved.trim()) {
+        setCreatedInSearchIds(currentIds => currentIds.size ? new Set() : currentIds)
+      }
+    }
+    updatePane(paneId, pane => (pane.query === resolved ? pane : { ...pane, query: resolved }))
+  }
+
+  function updateQuery(next: string | ((previous: string) => string)) {
+    updatePaneQuery(activePaneIdRef.current, next)
+  }
+
   useEffect(() => {
     const syncHash = () => {
       typing.current.boundary()
-      setRootId(getRoute())
+      const nextRoute = getRoute()
+      const canonical = nextRoute === ('root-placement' as PlacementId)
+        ? current.current.rootPlacementId
+        : (workspaceIndex(current.current).placements.has(nextRoute) ? nextRoute : current.current.rootPlacementId)
+      updatePane(activePaneIdRef.current, pane => (pane.rootId === canonical ? pane : { ...pane, rootId: canonical }))
       setPicker(null)
       setMirrorTrigger(null)
       setSlashTrigger(null)
@@ -1830,7 +2258,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     const syncPop = (event: PopStateEvent) => {
       syncHash()
-      setQuery(getInitialQuery())
+      const nextQuery = getInitialQuery()
       const nextRoute = getRoute()
       const canonical = nextRoute === ('root-placement' as PlacementId)
         ? current.current.rootPlacementId
@@ -1838,17 +2266,23 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const stateIdx = event.state && typeof event.state === 'object' && 'wfHistoryIndex' in event.state
         ? (event.state as { wfHistoryIndex?: unknown }).wfHistoryIndex
         : undefined
-      const cur = historyStateRef.current
-      if (typeof stateIdx === 'number' && stateIdx >= 0 && stateIdx < cur.stack.length) {
-        const next = { stack: cur.stack, index: stateIdx }
-        historyStateRef.current = next
-        setHistoryState(next)
-      } else if (cur.stack[cur.index] !== canonical) {
-        const nextStack = [...cur.stack.slice(0, cur.index + 1), canonical]
-        const next = { stack: nextStack, index: nextStack.length - 1 }
-        historyStateRef.current = next
-        setHistoryState(next)
-      }
+      updatePane(activePaneIdRef.current, pane => {
+        let nextStack = pane.historyStack
+        let nextIndex = pane.historyIndex
+        if (typeof stateIdx === 'number' && stateIdx >= 0 && stateIdx < pane.historyStack.length) {
+          nextIndex = stateIdx
+        } else if (pane.historyStack[pane.historyIndex] !== canonical) {
+          nextStack = [...pane.historyStack.slice(0, pane.historyIndex + 1), canonical]
+          nextIndex = nextStack.length - 1
+        }
+        return {
+          ...pane,
+          rootId: canonical,
+          query: nextQuery,
+          historyStack: nextStack,
+          historyIndex: nextIndex,
+        }
+      })
     }
     window.addEventListener('hashchange', syncHash)
     window.addEventListener('popstate', syncPop)
@@ -1891,18 +2325,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [moreMenuOpen])
 
-  function updateQuery(next: string | ((previous: string) => string)) {
-    focusVersionRef.current += 1
-    setQuery(previous => {
-      const resolved = typeof next === 'function' ? next(previous) : next
-      syncUrlQuery(resolved)
-      if (!resolved.trim()) {
-        setCreatedInSearchIds(currentIds => currentIds.size ? new Set() : currentIds)
-      }
-      return resolved
-    })
-  }
-
   useEffect(() => {
     if (!mirrorMenuFor) return
     const closeMenu = (event: globalThis.PointerEvent) => {
@@ -1937,6 +2359,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               return
             }
           }
+          if (activeElement instanceof HTMLTextAreaElement && activeElement.dataset.testid === 'node-note') {
+            if ((activeElement.selectionEnd ?? 0) > (activeElement.selectionStart ?? 0)) {
+              setLinkTriggerToken(previous => previous + 1)
+              return
+            }
+          }
+          if (activeElement instanceof HTMLElement && (activeElement.dataset.testid === 'page-title' || activeElement.dataset.testid === 'page-note')) {
+            const sel = headingSelectionOffset(activeElement)
+            if (sel.end > sel.start) {
+              setLinkTriggerToken(previous => previous + 1)
+              return
+            }
+          }
         }
         setPicker(null)
         setMirrorTrigger(null)
@@ -1948,7 +2383,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (mod && !event.altKey && !event.shiftKey && key === 'f') {
         const hasDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]'))
         if (!hasDialog) {
-          const searchInput = document.querySelector<HTMLInputElement>('[data-testid="search-input"]')
+          const activePaneEl = document.querySelector<HTMLElement>('[data-testid="workspace-pane"][data-pane-active="true"]') ?? document
+          const searchInput = activePaneEl.querySelector<HTMLInputElement>('[data-testid="search-input"]')
           if (searchInput) {
             event.preventDefault()
             searchInput.focus()
@@ -2020,7 +2456,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           updateQuery('')
           return
         }
-        const searchInput = document.querySelector<HTMLInputElement>('[data-testid="search-input"]')
+        const activePaneEl = document.querySelector<HTMLElement>('[data-testid="workspace-pane"][data-pane-active="true"]') ?? document
+        const searchInput = activePaneEl.querySelector<HTMLInputElement>('[data-testid="search-input"]')
         if (searchInput) {
           event.preventDefault()
           searchInput.focus()
@@ -2035,6 +2472,54 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const hasBlockingDialog = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]'))
 
       if (!hasBlockingDialog && (!editable || onNodeContent || onNodeNote)) {
+        // Sidebar toggle: Ctrl+L / Alt+L (GAP-01-03)
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.metaKey && !event.ctrlKey))
+          && (key === 'l' || event.code === 'KeyL')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.toggleSidebar()
+          return
+        }
+        // Multi-pane: Ctrl+R / Alt+R opens a new pane (GAP-01-10)
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.metaKey && !event.ctrlKey))
+          && (key === 'r' || event.code === 'KeyR')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.splitNewPane()
+          return
+        }
+        // Multi-pane: Ctrl+Cmd+W / Alt+Ctrl+W closes the active pane (GAP-01-10)
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.ctrlKey && event.metaKey && !event.altKey) || (event.altKey && event.ctrlKey && !event.metaKey))
+          && (key === 'w' || event.code === 'KeyW')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.closeActivePane()
+          return
+        }
+        // Multi-pane: Ctrl+1..8 / Alt+1..8 focus/open pane, +Shift open focused item in pane (GAP-01-10)
+        if (
+          !event.defaultPrevented
+          && !event.metaKey
+          && ((event.ctrlKey && !event.altKey) || (event.altKey && !event.ctrlKey))
+        ) {
+          const digitMatch = /^Digit([1-8])$/.exec(event.code)
+          const num = digitMatch ? Number(digitMatch[1]) : (/^[1-8]$/.test(event.key) ? Number(event.key) : 0)
+          if (num >= 1 && num <= 8) {
+            event.preventDefault()
+            if (event.shiftKey) actionsRef.current?.openFocusedInPane(num)
+            else actionsRef.current?.focusOrOpenPane(num)
+            return
+          }
+        }
         if (
           !event.defaultPrevented
           && !event.shiftKey
@@ -2148,29 +2633,39 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  function go(id: PlacementId, options: { clearQuery?: boolean; fromHistory?: boolean } = {}) {
+  function goInPane(paneId: string, id: PlacementId, options: { clearQuery?: boolean; fromHistory?: boolean } = {}) {
     typing.current.boundary()
     focusVersionRef.current += 1
     const canonicalId = id === ('root-placement' as PlacementId) ? current.current.rootPlacementId : id
-    if (!options.fromHistory) {
-      const cur = historyStateRef.current
-      if (cur.stack[cur.index] !== canonicalId) {
-        const nextStack = [...cur.stack.slice(0, cur.index + 1), canonicalId]
-        const nextState = { stack: nextStack, index: nextStack.length - 1 }
-        historyStateRef.current = nextState
-        setHistoryState(nextState)
+    let nextHistoryIndex = 0
+    let activeQuery = ''
+    updatePane(paneId, pane => {
+      let nextStack = pane.historyStack
+      let nextIndex = pane.historyIndex
+      if (!options.fromHistory && pane.historyStack[pane.historyIndex] !== canonicalId) {
+        nextStack = [...pane.historyStack.slice(0, pane.historyIndex + 1), canonicalId]
+        nextIndex = nextStack.length - 1
+      }
+      nextHistoryIndex = nextIndex
+      activeQuery = options.clearQuery ? '' : pane.query
+      return {
+        ...pane,
+        rootId: canonicalId,
+        query: activeQuery,
+        historyStack: nextStack,
+        historyIndex: nextIndex,
+      }
+    })
+    if (paneId === activePaneIdRef.current) {
+      const nextHash = '#/' + canonicalId
+      const clean = location.pathname + cleanSearchWithQuery(activeQuery) + nextHash
+      const currentHref = location.pathname + location.search + location.hash
+      if (clean !== currentHref) {
+        const statePayload = { wfHistoryIndex: nextHistoryIndex }
+        if (options.fromHistory) history.replaceState(statePayload, '', clean)
+        else history.pushState(statePayload, '', clean)
       }
     }
-    const nextHash = '#/' + canonicalId
-    const activeQuery = options.clearQuery ? '' : query
-    const clean = location.pathname + cleanSearchWithQuery(activeQuery) + nextHash
-    const currentHref = location.pathname + location.search + location.hash
-    if (clean !== currentHref) {
-      const statePayload = { wfHistoryIndex: historyStateRef.current.index }
-      if (options.fromHistory) history.replaceState(statePayload, '', clean)
-      else history.pushState(statePayload, '', clean)
-    }
-    setRootId(canonicalId)
     setEditingPlacementId(null)
     setCreatedInSearchIds(currentIds => currentIds.size ? new Set() : currentIds)
     setPicker(null)
@@ -2183,44 +2678,196 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (window.innerWidth <= 760) setSidebarOpen(false)
   }
 
-  function navigateBack() {
-    const cur = historyStateRef.current
-    if (cur.index <= 0) return
+  function go(id: PlacementId, options: { clearQuery?: boolean; fromHistory?: boolean } = {}) {
+    goInPane(activePaneIdRef.current, id, options)
+  }
+
+  function navigateBackInPane(paneId: string) {
+    const targetPane = panesRef.current.find(p => p.id === paneId)
+    if (!targetPane || targetPane.historyIndex <= 0) return
     const latestIndex = workspaceIndex(current.current)
-    let targetIdx = cur.index - 1
+    let targetIdx = targetPane.historyIndex - 1
     while (targetIdx >= 0) {
-      const candidate = cur.stack[targetIdx]
+      const candidate = targetPane.historyStack[targetIdx]
       if (candidate === current.current.rootPlacementId || latestIndex.placements.has(candidate)) {
-        const next = { stack: cur.stack, index: targetIdx }
-        historyStateRef.current = next
-        setHistoryState(next)
-        go(candidate, { fromHistory: true })
+        updatePane(paneId, pane => ({ ...pane, historyIndex: targetIdx }))
+        goInPane(paneId, candidate, { fromHistory: true })
         return
       }
       targetIdx -= 1
     }
-    const fallback = { stack: [current.current.rootPlacementId], index: 0 }
-    historyStateRef.current = fallback
-    setHistoryState(fallback)
-    go(current.current.rootPlacementId, { fromHistory: true })
+    updatePane(paneId, pane => ({ ...pane, historyStack: [current.current.rootPlacementId], historyIndex: 0 }))
+    goInPane(paneId, current.current.rootPlacementId, { fromHistory: true })
   }
 
-  function navigateForward() {
-    const cur = historyStateRef.current
-    if (cur.index >= cur.stack.length - 1) return
+  function navigateForwardInPane(paneId: string) {
+    const targetPane = panesRef.current.find(p => p.id === paneId)
+    if (!targetPane || targetPane.historyIndex >= targetPane.historyStack.length - 1) return
     const latestIndex = workspaceIndex(current.current)
-    let targetIdx = cur.index + 1
-    while (targetIdx < cur.stack.length) {
-      const candidate = cur.stack[targetIdx]
+    let targetIdx = targetPane.historyIndex + 1
+    while (targetIdx < targetPane.historyStack.length) {
+      const candidate = targetPane.historyStack[targetIdx]
       if (candidate === current.current.rootPlacementId || latestIndex.placements.has(candidate)) {
-        const next = { stack: cur.stack, index: targetIdx }
-        historyStateRef.current = next
-        setHistoryState(next)
-        go(candidate, { fromHistory: true })
+        updatePane(paneId, pane => ({ ...pane, historyIndex: targetIdx }))
+        goInPane(paneId, candidate, { fromHistory: true })
         return
       }
       targetIdx += 1
     }
+  }
+
+  function openPlacementInNewPane(placementId: PlacementId, afterPaneId?: string) {
+    const canonicalId = placementId === ('root-placement' as PlacementId)
+      ? current.current.rootPlacementId
+      : placementId
+    const curPanes = panesRef.current
+    if (curPanes.length >= 8) {
+      const last = curPanes[curPanes.length - 1]
+      activatePane(last.id)
+      goInPane(last.id, canonicalId)
+      return
+    }
+    const newId = `pane-${nextPaneNumRef.current++}`
+    const sourcePane = curPanes.find(p => p.id === (afterPaneId ?? activePaneIdRef.current)) ?? curPanes[curPanes.length - 1]
+    const insertAfterIdx = curPanes.findIndex(p => p.id === sourcePane.id)
+    const newPane: PaneState = {
+      id: newId,
+      rootId: canonicalId,
+      query: '',
+      showCompleted: sourcePane.showCompleted,
+      historyStack: [canonicalId],
+      historyIndex: 0,
+      widthPx: null,
+    }
+    const nextPanes = [
+      ...curPanes.slice(0, insertAfterIdx + 1),
+      newPane,
+      ...curPanes.slice(insertAfterIdx + 1),
+    ]
+    panesRef.current = nextPanes
+    setPanes(nextPanes)
+    activePaneIdRef.current = newId
+    setActivePaneId(newId)
+    setMirrorMenuFor(null)
+    if (window.innerWidth <= 760) setSidebarOpen(false)
+  }
+
+  function splitNewPane(fromPaneId?: string) {
+    const curPanes = panesRef.current
+    const sourcePane = curPanes.find(p => p.id === (fromPaneId ?? activePaneIdRef.current)) ?? curPanes[curPanes.length - 1]
+    if (!sourcePane) return
+    if (curPanes.length >= 8) {
+      activatePane(curPanes[curPanes.length - 1].id)
+      return
+    }
+    const newId = `pane-${nextPaneNumRef.current++}`
+    const newPane: PaneState = {
+      id: newId,
+      rootId: sourcePane.rootId,
+      query: '',
+      showCompleted: sourcePane.showCompleted,
+      historyStack: [sourcePane.rootId],
+      historyIndex: 0,
+      widthPx: null,
+    }
+    const nextPanes = [...curPanes, newPane]
+    panesRef.current = nextPanes
+    setPanes(nextPanes)
+    activePaneIdRef.current = newId
+    setActivePaneId(newId)
+  }
+
+  function focusOrOpenPaneByNumber(paneNumber: number) {
+    const idx = paneNumber - 1
+    const curPanes = panesRef.current
+    if (idx < curPanes.length) {
+      const target = curPanes[idx]
+      activatePane(target.id)
+      const firstRow = visible(effectiveWorkspace, target.rootId, { showCompleted: target.showCompleted })[0]
+      if (firstRow) {
+        setPendingFocus({ placementId: firstRow.placement.id, start: 0, end: 0, target: 'content', paneId: target.id })
+      }
+      return
+    }
+    splitNewPane()
+  }
+
+  function openFocusedInPaneByNumber(paneNumber: number) {
+    const activeEl = document.activeElement instanceof Element ? document.activeElement : null
+    const focusedPid = (activeEl?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId as PlacementId | undefined)
+      ?? editingPlacementId
+      ?? lastOutlineFocusRef.current
+    const curActive = panesRef.current.find(p => p.id === activePaneIdRef.current) ?? panesRef.current[0]
+    const targetRoot = focusedPid ?? curActive.rootId
+    const idx = paneNumber - 1
+    const curPanes = panesRef.current
+    if (idx < curPanes.length) {
+      const target = curPanes[idx]
+      activatePane(target.id)
+      goInPane(target.id, targetRoot)
+      return
+    }
+    openPlacementInNewPane(targetRoot, curPanes[curPanes.length - 1].id)
+  }
+
+  function closePane(paneId: string) {
+    const curPanes = panesRef.current
+    if (curPanes.length <= 1) return
+    const idx = curPanes.findIndex(p => p.id === paneId)
+    if (idx < 0) return
+    const nextPanes = curPanes.filter(p => p.id !== paneId)
+    panesRef.current = nextPanes
+    setPanes(nextPanes)
+    if (activePaneIdRef.current === paneId) {
+      const fallbackPane = nextPanes[Math.min(idx, nextPanes.length - 1)] ?? nextPanes[0]
+      activePaneIdRef.current = fallbackPane.id
+      setActivePaneId(fallbackPane.id)
+      const clean = location.pathname + cleanSearchWithQuery(fallbackPane.query) + '#/' + fallbackPane.rootId
+      history.replaceState({ wfHistoryIndex: fallbackPane.historyIndex }, '', clean)
+    }
+  }
+
+  function startPaneResize(event: ReactPointerEvent<HTMLDivElement>, leftIndex: number) {
+    event.preventDefault()
+    event.stopPropagation()
+    const container = event.currentTarget.closest<HTMLElement>('.wf-panes-container')
+    if (!container) return
+    const paneEls = [...container.querySelectorAll<HTMLElement>(':scope > [data-testid="workspace-pane"]')]
+    const leftEl = paneEls[leftIndex]
+    const rightEl = paneEls[leftIndex + 1]
+    if (!leftEl || !rightEl) return
+    const leftPane = panesRef.current[leftIndex]
+    const rightPane = panesRef.current[leftIndex + 1]
+    if (!leftPane || !rightPane) return
+    const startX = event.clientX
+    const startLeftW = leftEl.getBoundingClientRect().width
+    const startRightW = rightEl.getBoundingClientRect().width
+    const minW = 320
+    setResizingPaneIndex(leftIndex)
+    const onMove = (moveEvent: globalThis.PointerEvent) => {
+      const dx = moveEvent.clientX - startX
+      const maxLeft = Math.max(minW, startLeftW + startRightW - minW)
+      const nextLeft = Math.round(Math.max(minW, Math.min(maxLeft, startLeftW + dx)))
+      const nextRight = Math.round(Math.max(minW, startLeftW + startRightW - nextLeft))
+      setPanes(prev => {
+        const updated = prev.map((pane, idx) => {
+          if (idx === leftIndex) return { ...pane, widthPx: nextLeft }
+          if (idx === leftIndex + 1) return { ...pane, widthPx: nextRight }
+          return pane
+        })
+        panesRef.current = updated
+        return updated
+      })
+    }
+    const onUp = () => {
+      setResizingPaneIndex(null)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
   }
 
   function rememberLinkParent(parentId: PlacementId) {
@@ -2229,12 +2876,44 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     saveLastLinkParent(parentId)
   }
 
+  function reformatAllWorkspaceDates(nextDateFormat: string) {
+    const commands: Command[] = []
+    const version = ++localVersion.current
+    for (const node of effectiveWorkspace.nodes) {
+      const hasTextDate = node.text.marks.some(mark => mark.kind === 'date')
+      if (hasTextDate) {
+        const reformatted = reformatDocDates(node.text, nextDateFormat)
+        if (reformatted.text !== node.text.text) {
+          setPendingField(node.id, 'text', reformatted, version)
+          commands.push({ op: 'editText', nodeId: node.id, text: reformatted })
+        }
+      }
+      const hasNoteDate = node.note.marks.some(mark => mark.kind === 'date')
+      if (hasNoteDate) {
+        const reformattedNote = reformatDocDates(node.note, nextDateFormat)
+        if (reformattedNote.text !== node.note.text) {
+          setPendingField(node.id, 'note', reformattedNote, version)
+          commands.push({ op: 'editNote', nodeId: node.id, note: reformattedNote })
+        }
+      }
+    }
+    if (!commands.length) return
+    commit(
+      commands.length > 1 ? { op: 'batch', commands } : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
   async function handleUpdateSettings(patch: Partial<AppSettings>) {
     let previousSettings: AppSettings | null = null
     setSettings(previous => {
       previousSettings = previous
       return { ...previous, ...patch }
     })
+    if (patch.dateFormat && patch.dateFormat !== settings.dateFormat) {
+      reformatAllWorkspaceDates(patch.dateFormat)
+    }
     try {
       const updated = await saveSettings(patch)
       setSettings(updated)
@@ -2407,17 +3086,28 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setEditingPlacementId(null)
     const keepRoot = imported.placements.some(p => p.id === root)
     const nextRoot = keepRoot ? root : imported.rootPlacementId
-    setRootId(nextRoot)
+    const resetPanes: PaneState[] = [{
+      id: 'pane-1',
+      rootId: nextRoot,
+      query: '',
+      showCompleted,
+      historyStack: [nextRoot],
+      historyIndex: 0,
+      widthPx: null,
+    }]
+    panesRef.current = resetPanes
+    setPanes(resetPanes)
+    activePaneIdRef.current = 'pane-1'
+    setActivePaneId('pane-1')
     if (!keepRoot) {
-      const resetHistory = { stack: [imported.rootPlacementId], index: 0 }
-      historyStateRef.current = resetHistory
-      setHistoryState(resetHistory)
       history.replaceState({ wfHistoryIndex: 0 }, '', '#/' + imported.rootPlacementId)
     }
     setError('')
     loadAttachments().then(setAttachments).catch(() => {})
     loadAllBacklinks().then(setAllBacklinks).catch(() => {})
     loadStarred().then(setStarred).catch(() => {})
+    listShortcuts().then(setShortcuts).catch(() => {})
+    fetchFoundDates().then(setFoundDates).catch(() => {})
     loadTagColors().then(setTagColorMap).catch(() => {})
   }
 
@@ -2520,6 +3210,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setMirrorTrigger(null)
       setSlashTrigger(null)
       setEditorSuggestions(previous => previous?.placementId === state.placementId ? null : previous)
+      fetchFoundDates().then(setFoundDates).catch(() => {})
       setDatePicker({
         mode: 'insert',
         placementId: state.placementId as PlacementId,
@@ -2544,7 +3235,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setDateSuggest(null)
       return
     }
-    const inserted = insertDateMark(sourceNode.text, active.tokenStart, active.tokenEnd, active.date, active.endDate)
+    const inserted = insertDateMark(sourceNode.text, active.tokenStart, active.tokenEnd, active.date, active.endDate, activeDateFormat)
     const doc = reconcileReferences(inserted.doc, currentNodeList())
     const version = ++localVersion.current
     setPendingField(sourceNode.id, 'text', doc, version)
@@ -2567,6 +3258,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!dateSuggest) return
     const active = dateSuggest
     setDateSuggest(null)
+    fetchFoundDates().then(setFoundDates).catch(() => {})
     setDatePicker({
       mode: 'insert',
       placementId: active.placementId as PlacementId,
@@ -2589,8 +3281,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? { placementId: currentPicker.placementId, start: currentPicker.tokenStart, end: currentPicker.tokenEnd, target: 'content' }
       : { placementId: currentPicker.placementId, start: currentPicker.mark.start, end: currentPicker.mark.end, target: 'content' }
     const result = currentPicker.mode === 'insert'
-      ? insertDateMark(sourceNode.text, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate)
-      : replaceDateMark(sourceNode.text, currentPicker.mark, date, endDate)
+      ? insertDateMark(sourceNode.text, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate, activeDateFormat)
+      : replaceDateMark(sourceNode.text, currentPicker.mark, date, endDate, activeDateFormat)
     const doc = reconcileReferences(result.doc, currentNodeList())
     const version = ++localVersion.current
     setPendingField(sourceNode.id, 'text', doc, version)
@@ -2708,28 +3400,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
   }
 
-  async function toggleStarSearch() {
-    const q = query.trim()
-    if (!q) return
-    if (currentSearchStar) {
-      const removed = currentSearchStar
-      setStarred(previous => previous.filter(item => item.id !== removed.id))
-      try {
-        await deleteStarred(removed.id)
-      } catch (caught) {
-        setStarred(previous => previous.some(item => item.id === removed.id) ? previous : [...previous, removed])
-        setError(caught instanceof Error ? caught.message : 'Unstar search failed')
-      }
-      return
-    }
-    try {
-      const created = await createStarred({ kind: 'search', placementId: root, query: q, label: '' })
-      setStarred(previous => previous.some(item => item.id === created.id) ? previous : [...previous, created])
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Star search failed')
-    }
-  }
-
   function openStarredSearch(star: StarredItem) {
     const targetRoot = star.placementId ?? workspace.rootPlacementId
     if (targetRoot !== root) go(targetRoot)
@@ -2766,6 +3436,113 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (previousItems) setStarred(previousItems)
       setError(caught instanceof Error ? caught.message : 'Unstar failed')
     }
+  }
+
+  async function handleReorderStarred(sourceId: string, targetId: string, position: 'before' | 'after') {
+    if (sourceId === targetId) return
+    const prev = starred
+    const fromIdx = prev.findIndex(item => item.id === sourceId)
+    if (fromIdx < 0) return
+    const next = prev.slice()
+    const [moved] = next.splice(fromIdx, 1)
+    const targetIdx = next.findIndex(item => item.id === targetId)
+    if (targetIdx < 0) return
+    const insertAt = position === 'before' ? targetIdx : targetIdx + 1
+    next.splice(insertAt, 0, moved)
+    setStarred(next)
+    try {
+      const saved = await reorderStarred(next.map(item => item.id))
+      if (saved.length) setStarred(saved)
+    } catch (caught) {
+      setStarred(prev)
+      setError(caught instanceof Error ? caught.message : 'Unable to reorder starred items')
+    }
+  }
+
+  async function handleSaveShortcut(input: {
+    existingId?: string
+    code: string
+    targetType: 'placement' | 'search'
+    placementId: PlacementId | null
+    query: string | null
+    label: string
+  }) {
+    if (input.existingId) {
+      const updated = await updateShortcut(input.existingId, {
+        code: input.code,
+        label: input.label,
+        placementId: input.placementId,
+        query: input.query,
+      })
+      setShortcuts(prev => prev.map(item => item.id === updated.id ? updated : item))
+      showToast(`Shortcut "${updated.code}" updated`, 'success')
+      return updated
+    }
+    const created = await createShortcut({
+      code: input.code,
+      targetType: input.targetType,
+      placementId: input.placementId,
+      query: input.query,
+      label: input.label,
+    })
+    setShortcuts(prev => [...prev.filter(item => item.id !== created.id), created])
+    showToast(`Shortcut "${created.code}" saved`, 'success')
+    return created
+  }
+
+  async function handleDeleteShortcut(shortcutId: string) {
+    await deleteShortcut(shortcutId)
+    setShortcuts(prev => prev.filter(item => item.id !== shortcutId))
+    showToast('Shortcut removed')
+  }
+
+  function handleOpenShortcut(shortcut: ShortcutItem) {
+    if (shortcut.targetType === 'search') {
+      const targetRoot = (shortcut.placementId ?? workspace.rootPlacementId) as PlacementId
+      if (targetRoot !== root) go(targetRoot)
+      else if (window.innerWidth <= 760) setSidebarOpen(false)
+      updateQuery(shortcut.query ?? '')
+      return
+    }
+    if (shortcut.placementId) {
+      go(shortcut.placementId)
+    }
+  }
+
+  function openSidebarInlineCreate(parentId: PlacementId) {
+    if (parentId === workspace.rootPlacementId) {
+      setSidebarHomeOpen(true)
+    } else {
+      setSidebarExpanded(previous => new Set(previous).add(parentId))
+      sidebarCollapsedRef.current.delete(parentId)
+    }
+    setSidebarInlineCreateParent(parentId)
+    setSidebarInlineCreateText('')
+  }
+
+  function commitSidebarInlineCreate(parentId: PlacementId, rawText: string) {
+    const trimmed = rawText.trim()
+    setSidebarInlineCreateParent(null)
+    setSidebarInlineCreateText('')
+    if (!trimmed) return
+    const existing = children(current.current, parentId)
+    const rank = rankBetween(existing.at(-1)?.rank, undefined)
+    const parentPlacement = current.current.placements.find(p => p.id === parentId)
+    const commands: Command[] = []
+    if (parentPlacement?.collapsed && parentId !== current.current.rootPlacementId) {
+      commands.push({ op: 'setCollapsed', placementId: parentId, value: false })
+    }
+    commands.push({
+      op: 'createPlacement',
+      parentPlacementId: parentId,
+      rank,
+      text: { text: trimmed, marks: [] },
+    })
+    commit(
+      commands.length > 1 ? { op: 'batch', commands } : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
   }
 
   function chooseInlineMirror(target: Node) {
@@ -3106,7 +3883,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (commandId === 'upload') {
       requestUploadForNode(trigger.nodeId)
+    } else if (commandId === 'shortcut') {
+      const existing = shortcuts.find(sc => sc.targetType === 'placement' && sc.placementId === trigger.placementId)
+      setShortcutPrompt({
+        title: cleanedDoc?.text.trim() || sourceNode?.text.text.trim() || 'Untitled',
+        targetType: 'placement',
+        placementId: trigger.placementId,
+        query: null,
+        label: cleanedDoc?.text.trim() || sourceNode?.text.text.trim() || 'Untitled',
+        existingId: existing?.id,
+        initialCode: existing?.code ?? '',
+      })
     } else if (commandId === 'date' && sourceNode) {
+      fetchFoundDates().then(setFoundDates).catch(() => {})
       const insertAt = cleanedLength
       setDatePicker({
         mode: 'insert',
@@ -4072,20 +4861,43 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setLinkPopover(null)
     if (!active) return
     const node = effectiveNodeById(active.nodeId)
-    if (!node || node.layoutMode === 'code') return
-    const start = Math.max(0, Math.min(active.mark.start, node.text.text.length))
-    const end = Math.max(start, Math.min(active.mark.end, node.text.text.length))
-    const updatedText = node.text.text.slice(0, start) + nextText + node.text.text.slice(end)
-    const edited = applyTextEdit(node.text, updatedText, { start, end })
+    if (!node) return
+    const isNote = active.target === 'note' || active.target === 'page-note'
+    if (!isNote && node.layoutMode === 'code') return
+    const baseDoc = isNote ? node.note : node.text
+    const start = Math.max(0, Math.min(active.mark.start, baseDoc.text.length))
+    const end = Math.max(start, Math.min(active.mark.end, baseDoc.text.length))
+    const updatedText = baseDoc.text.slice(0, start) + nextText + baseDoc.text.slice(end)
+    const edited = applyTextEdit(baseDoc, updatedText, { start, end }, activeDateFormat)
     const newEnd = start + nextText.length
     const linked = applyLink(edited, start, newEnd, nextHref)
     if (!linked) return
     const doc = reconcileWithCurrent(linked)
+    const version = ++localVersion.current
+    if (isNote) {
+      setPendingField(node.id, 'note', doc, version)
+      if (active.target === 'note') {
+        setPendingFocus({ placementId: active.placementId, start: newEnd, end: newEnd, target: 'note' })
+      }
+      commit(
+        {
+          op: 'editNote',
+          nodeId: node.id,
+          note: doc,
+          placementId: active.placementId,
+          beforeCursor: { placementId: active.placementId, start, end, target: 'note' },
+        },
+        { placementId: active.placementId, start: newEnd, end: newEnd, target: 'note' },
+        { target: 'note', restore: active.target === 'note', focusSelection: { start: newEnd, end: newEnd } },
+      )
+      return
+    }
     const el = contentFor(active.placementId)
     if (el) syncPlainContentDom(el, doc.text, false)
-    const version = ++localVersion.current
     setPendingField(node.id, 'text', doc, version)
-    setPendingFocus({ placementId: active.placementId, start: newEnd, end: newEnd, target: 'content' })
+    if (active.target !== 'page-title') {
+      setPendingFocus({ placementId: active.placementId, start: newEnd, end: newEnd, target: 'content' })
+    }
     commit(
       {
         op: 'editText',
@@ -4095,7 +4907,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         beforeCursor: { placementId: active.placementId, start, end, target: 'content' },
       },
       { placementId: active.placementId, start: newEnd, end: newEnd, target: 'content' },
-      { focusSelection: { start: newEnd, end: newEnd } },
+      { restore: active.target !== 'page-title', focusSelection: { start: newEnd, end: newEnd } },
     )
   }
 
@@ -4104,13 +4916,36 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setLinkPopover(null)
     if (!active) return
     const node = effectiveNodeById(active.nodeId)
-    if (!node || node.layoutMode === 'code') return
-    const doc = applyLink(node.text, active.mark.start, active.mark.end, null)
+    if (!node) return
+    const isNote = active.target === 'note' || active.target === 'page-note'
+    if (!isNote && node.layoutMode === 'code') return
+    const baseDoc = isNote ? node.note : node.text
+    const doc = applyLink(baseDoc, active.mark.start, active.mark.end, null)
     if (!doc) return
     const version = ++localVersion.current
-    setPendingField(node.id, 'text', doc, version)
     const caretPos = Math.min(active.mark.end, doc.text.length)
-    setPendingFocus({ placementId: active.placementId, start: caretPos, end: caretPos, target: 'content' })
+    if (isNote) {
+      setPendingField(node.id, 'note', doc, version)
+      if (active.target === 'note') {
+        setPendingFocus({ placementId: active.placementId, start: caretPos, end: caretPos, target: 'note' })
+      }
+      commit(
+        {
+          op: 'editNote',
+          nodeId: node.id,
+          note: doc,
+          placementId: active.placementId,
+          beforeCursor: { placementId: active.placementId, start: active.mark.start, end: active.mark.end, target: 'note' },
+        },
+        { placementId: active.placementId, start: caretPos, end: caretPos, target: 'note' },
+        { target: 'note', restore: active.target === 'note', focusSelection: { start: caretPos, end: caretPos } },
+      )
+      return
+    }
+    setPendingField(node.id, 'text', doc, version)
+    if (active.target !== 'page-title') {
+      setPendingFocus({ placementId: active.placementId, start: caretPos, end: caretPos, target: 'content' })
+    }
     commit(
       {
         op: 'editText',
@@ -4120,7 +4955,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         beforeCursor: { placementId: active.placementId, start: active.mark.start, end: active.mark.end, target: 'content' },
       },
       { placementId: active.placementId, start: caretPos, end: caretPos, target: 'content' },
-      { focusSelection: { start: caretPos, end: caretPos } },
+      { restore: active.target !== 'page-title', focusSelection: { start: caretPos, end: caretPos } },
     )
   }
 
@@ -4639,8 +5474,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function openDatePickerForRow(row: Row) {
     setMirrorMenuFor(null)
+    fetchFoundDates().then(setFoundDates).catch(() => {})
     const currentNode = effectiveNodeById(row.node.id) ?? row.node
-    const contentEl = contentFor(row.placement.id) ?? document.getElementById('item-' + row.placement.id)
+    const contentEl = contentFor(row.placement.id) ?? rowFor(row.placement.id)
     const rect = contentEl?.getBoundingClientRect()
     const anchor = rect ? { left: rect.left, bottom: rect.bottom } : { left: 160, bottom: 160 }
     const insertAt = currentNode.text.text.length
@@ -4771,15 +5607,38 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? derived.index.placements.get(targetPlacementId)?.parentPlacementId
       : null
     if (targetParentId) rememberLinkParent(targetParentId)
-    const end = Math.max(picker.tokenStart, Math.min(picker.tokenEnd, sourceNode.text.text.length))
-    const inserted = insertReference(sourceNode.text, picker.tokenStart, end, target.id, target.text.text || 'Untitled')
+    const isNote = picker.target === 'note' || picker.target === 'page-note'
+    const baseDoc = isNote ? sourceNode.note : sourceNode.text
+    const end = Math.max(picker.tokenStart, Math.min(picker.tokenEnd, baseDoc.text.length))
+    const inserted = insertReference(baseDoc, picker.tokenStart, end, target.id, target.text.text || 'Untitled')
     const doc = reconcileWithCurrent(inserted.doc)
     const version = ++localVersion.current
-    setPendingField(sourceNode.id, 'text', doc, version)
-    const cursor: Cursor = { placementId: picker.placementId, start: inserted.caret, end: inserted.caret }
     setPicker(null)
     setEditorSuggestions(null)
-    setPendingFocus({ placementId: picker.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    if (isNote) {
+      setPendingField(sourceNode.id, 'note', doc, version)
+      const cursor: Cursor = { placementId: picker.placementId, start: inserted.caret, end: inserted.caret, target: 'note' }
+      if (picker.target === 'note') {
+        setPendingFocus({ placementId: picker.placementId, start: inserted.caret, end: inserted.caret, target: 'note' })
+      }
+      commit(
+        {
+          op: 'editNote',
+          nodeId: sourceNode.id,
+          note: doc,
+          placementId: picker.placementId,
+          beforeCursor: { placementId: picker.placementId, start: picker.tokenStart, end, target: 'note' },
+        },
+        cursor,
+        { target: 'note', restore: picker.target === 'note', focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      return
+    }
+    setPendingField(sourceNode.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: picker.placementId, start: inserted.caret, end: inserted.caret }
+    if (picker.target !== 'page-title') {
+      setPendingFocus({ placementId: picker.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    }
     commit(
       {
         op: 'editText',
@@ -4789,14 +5648,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         beforeCursor: { placementId: picker.placementId, start: picker.tokenStart, end },
       },
       cursor,
-      { focusSelection: { start: inserted.caret, end: inserted.caret } },
+      { restore: picker.target !== 'page-title', focusSelection: { start: inserted.caret, end: inserted.caret } },
     )
   }
 
   function createAndLinkReference(
     rawTitle: string,
     parentPlacementId: PlacementId,
-    triggerOverride?: { placementId: PlacementId; nodeId: NodeId; tokenStart: number; tokenEnd: number },
+    triggerOverride?: { placementId: PlacementId; nodeId: NodeId; tokenStart: number; tokenEnd: number; target?: ToolbarSelectionTarget },
   ) {
     const title = rawTitle.trim()
     const trigger = triggerOverride ?? picker
@@ -4808,17 +5667,55 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const newPlacementId = shortId() as PlacementId
     const lastChild = children(current.current, parentPlacementId).at(-1)
     const rank = rankBetween(lastChild?.rank, undefined)
-    const end = Math.max(trigger.tokenStart, Math.min(trigger.tokenEnd, sourceNode.text.text.length))
-    const inserted = insertReference(sourceNode.text, trigger.tokenStart, end, newNodeId, title)
+    const isNote = trigger.target === 'note' || trigger.target === 'page-note'
+    const baseDoc = isNote ? sourceNode.note : sourceNode.text
+    const end = Math.max(trigger.tokenStart, Math.min(trigger.tokenEnd, baseDoc.text.length))
+    const inserted = insertReference(baseDoc, trigger.tokenStart, end, newNodeId, title)
     const doc = reconcileWithCurrent(inserted.doc)
     const version = ++localVersion.current
-    setPendingField(sourceNode.id, 'text', doc, version)
-    const cursor: Cursor = { placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' }
-    const beforeCursor: Cursor = { placementId: trigger.placementId, start: trigger.tokenStart, end, target: 'content' }
     setPicker(null)
     setCreateLinkDest(null)
     setEditorSuggestions(null)
-    setPendingFocus({ placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    if (isNote) {
+      setPendingField(sourceNode.id, 'note', doc, version)
+      const cursor: Cursor = { placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'note' }
+      const beforeCursor: Cursor = { placementId: trigger.placementId, start: trigger.tokenStart, end, target: 'note' }
+      if (trigger.target === 'note') {
+        setPendingFocus({ placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'note' })
+      }
+      commit(
+        {
+          op: 'batch',
+          commands: [
+            {
+              op: 'createPlacement',
+              parentPlacementId,
+              rank,
+              text: { text: title, marks: [] },
+              newNodeId,
+              newPlacementId,
+            },
+            {
+              op: 'editNote',
+              nodeId: sourceNode.id,
+              note: doc,
+              placementId: trigger.placementId,
+              beforeCursor,
+            },
+          ],
+          beforeCursor,
+        },
+        cursor,
+        { target: 'note', restore: trigger.target === 'note', focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      return
+    }
+    setPendingField(sourceNode.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' }
+    const beforeCursor: Cursor = { placementId: trigger.placementId, start: trigger.tokenStart, end, target: 'content' }
+    if (trigger.target !== 'page-title') {
+      setPendingFocus({ placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    }
     commit(
       {
         op: 'batch',
@@ -4842,7 +5739,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         beforeCursor,
       },
       cursor,
-      { focusSelection: { start: inserted.caret, end: inserted.caret } },
+      { restore: trigger.target !== 'page-title', focusSelection: { start: inserted.caret, end: inserted.caret } },
     )
   }
 
@@ -4926,7 +5823,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       nextDoc = { text: value, marks: [] }
       if (pendingFormatsRef.current?.placementId === placementId) pendingFormatsRef.current = null
     } else {
-      let nextBase = applyTextEdit(oldDoc, value, anchor)
+      let nextBase = applyTextEdit(oldDoc, value, anchor, activeDateFormat)
       const pendingFmt = pendingFormatsRef.current
       if (pendingFmt && pendingFmt.placementId === placementId && pendingFmt.states.size > 0 && diff.newEnd > diff.start && diff.start === pendingFmt.offset) {
         for (const [kind, enabled] of pendingFmt.states) {
@@ -5000,8 +5897,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   function handleNoteInput(placementId: PlacementId, node: Node, value: string, after: { start: number; end: number }) {
     const effective = effectiveNodeById(node.id) ?? node
     const oldNote = effective.note
-    const nextNote = applyTextEdit(oldNote, value)
     const diff = diffText(oldNote.text, value)
+    let nextNote = reconcileWithCurrent(applyTextEdit(oldNote, value, undefined, activeDateFormat))
+    if (diff.newEnd > diff.start && /\s/.test(value.slice(diff.start, diff.newEnd)) && nextNote.text.includes('://')) {
+      nextNote = reconcileExternalLinks(nextNote, placementsByIdRef.current, window.location.origin, {
+        onlyBeforeOffset: diff.start + 1,
+      }).doc
+    }
     const version = ++localVersion.current
     const group = typing.current.next(node.id, 'note')
     setPendingField(node.id, 'note', nextNote, version)
@@ -5096,35 +5998,63 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function applyFormat(selection: ToolbarSelection, kind: FormatKind) {
     const node = effectiveNodeById(selection.nodeId)
-    if (!node || node.layoutMode === 'code') return
-    const doc = toggleFormat(node.text, kind, selection.start, selection.end)
+    if (!node) return
+    const isNote = selection.target === 'note' || selection.target === 'page-note'
+    if (!isNote && node.layoutMode === 'code') return
+    const baseDoc = isNote ? node.note : node.text
+    const doc = toggleFormat(baseDoc, kind, selection.start, selection.end)
     const version = ++localVersion.current
+    if (isNote) {
+      setPendingField(node.id, 'note', doc, version)
+      const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'note' }
+      const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'note' }
+      commit(
+        { op: 'editNote', nodeId: node.id, note: doc, placementId: selection.placementId, beforeCursor },
+        cursor,
+        { target: 'note', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target === 'note' },
+      )
+      return
+    }
     setPendingField(node.id, 'text', doc, version)
     const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
     const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
     commit(
       { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
-      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target !== 'page-title' },
     )
   }
 
   function applyColorSelection(selection: ToolbarSelection, kind: 'color' | 'highlight', color: TextColorId | null) {
     const node = effectiveNodeById(selection.nodeId)
-    if (!node || node.layoutMode === 'code') return
+    if (!node) return
+    const isNote = selection.target === 'note' || selection.target === 'page-note'
+    if (!isNote && node.layoutMode === 'code') return
     if (kind === 'highlight' && color) {
       lastHighlightColorRef.current = color
       saveLastHighlightColor(color)
     }
-    const doc = setTextColor(node.text, kind, selection.start, selection.end, color)
+    const baseDoc = isNote ? node.note : node.text
+    const doc = setTextColor(baseDoc, kind, selection.start, selection.end, color)
     const version = ++localVersion.current
+    if (isNote) {
+      setPendingField(node.id, 'note', doc, version)
+      const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'note' }
+      const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'note' }
+      commit(
+        { op: 'editNote', nodeId: node.id, note: doc, placementId: selection.placementId, beforeCursor },
+        cursor,
+        { target: 'note', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target === 'note' },
+      )
+      return
+    }
     setPendingField(node.id, 'text', doc, version)
     const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
     const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
     commit(
       { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
-      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target !== 'page-title' },
     )
   }
 
@@ -5148,21 +6078,468 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function applyLinkSelection(selection: ToolbarSelection, href: string | null) {
     const node = effectiveNodeById(selection.nodeId)
-    if (!node || node.layoutMode === 'code') return
+    if (!node) return
+    const isNote = selection.target === 'note' || selection.target === 'page-note'
+    if (!isNote && node.layoutMode === 'code') return
+    const baseDoc = isNote ? node.note : node.text
     const internalTarget = href ? parseInternalLinkTarget(href, placementsByIdRef.current, window.location.origin) : null
     const doc = internalTarget
-      ? applyInternalLink(node.text, selection.start, selection.end, internalTarget.nodeId)
-      : applyLink(node.text, selection.start, selection.end, href)
+      ? applyInternalLink(baseDoc, selection.start, selection.end, internalTarget.nodeId)
+      : applyLink(baseDoc, selection.start, selection.end, href)
     if (!doc) return
     const version = ++localVersion.current
+    if (isNote) {
+      setPendingField(node.id, 'note', doc, version)
+      const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'note' }
+      const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'note' }
+      commit(
+        { op: 'editNote', nodeId: node.id, note: doc, placementId: selection.placementId, beforeCursor },
+        cursor,
+        { target: 'note', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target === 'note' },
+      )
+      return
+    }
     setPendingField(node.id, 'text', doc, version)
     const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
     const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
     commit(
       { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
-      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true, restore: selection.target !== 'page-title' },
     )
+  }
+
+  function handleNoteFormat(placementId: PlacementId, node: Node, kind: FormatKind, range: { start: number; end: number }) {
+    applyFormat({ placementId, nodeId: node.id, start: range.start, end: range.end, target: 'note' }, kind)
+  }
+
+  function handleNoteColorLast(placementId: PlacementId, node: Node, range: { start: number; end: number }) {
+    const currentNode = effectiveNodeById(node.id) ?? node
+    const lastColor = lastHighlightColorRef.current
+    const activeHl = activeColorInRange(currentNode.note, 'highlight', range.start, range.end)
+    const nextColor = activeHl === lastColor ? null : lastColor
+    applyColorSelection({ placementId, nodeId: node.id, start: range.start, end: range.end, target: 'note' }, 'highlight', nextColor)
+  }
+
+  function handleNoteLinkQuery(state: LinkQueryState | null) {
+    if (!state) {
+      setPicker(previous => previous?.target === 'note' ? null : previous)
+      return
+    }
+    const sourceNode = effectiveNodeById(state.nodeId as NodeId)
+    const insideExistingRef = sourceNode?.note.marks.some(
+      mark => mark.kind === 'reference' && mark.start <= state.tokenStart && mark.end >= state.tokenEnd,
+    )
+    if (insideExistingRef) {
+      setPicker(previous => previous?.target === 'note' ? null : previous)
+      return
+    }
+    setMirrorTrigger(null)
+    setSlashTrigger(null)
+    setEditorSuggestions(previous => previous?.placementId === state.placementId ? null : previous)
+    setPicker(previous => ({
+      ...state,
+      placementId: state.placementId as PlacementId,
+      nodeId: state.nodeId as NodeId,
+      target: 'note',
+      active: previous && previous.placementId === state.placementId && previous.target === 'note' && previous.query === state.query
+        ? previous.active
+        : 0,
+    }))
+  }
+
+  function handleNoteSuggest(
+    placementId: PlacementId,
+    text: string,
+    caret: number,
+    rect: { left: number; bottom: number } | null,
+  ) {
+    if (!text || linkQuery(text, caret)) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === 'note') ? null : previous)
+      return
+    }
+    const token = trailingToken(text.slice(0, caret))
+    if (!token) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === 'note') ? null : previous)
+      return
+    }
+    const items = suggestionsFor(effectiveWorkspace, token.kind, token.prefix)
+      .filter(item => item.slice(1).toLowerCase() !== token.prefix.toLowerCase())
+    if (!items.length) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === 'note') ? null : previous)
+      return
+    }
+    const anchor = rect ?? undefined
+    setEditorSuggestions(previous => {
+      if (previous
+        && previous.placementId === placementId
+        && previous.target === 'note'
+        && previous.start === token.start
+        && previous.end === token.end
+        && previous.items.join('\0') === items.join('\0')) {
+        return anchor ? { ...previous, rect: anchor } : previous
+      }
+      return { placementId, start: token.start, end: token.end, items, index: 0, rect: anchor, target: 'note' }
+    })
+  }
+
+  function handleNotePasteText(
+    placementId: PlacementId,
+    node: Node,
+    rawText: string,
+    selection: { start: number; end: number },
+    target: 'note' | 'page-note' = 'note',
+  ): boolean {
+    const sourceNode = effectiveNodeById(node.id) ?? node
+    const from = Math.max(0, Math.min(selection.start, sourceNode.note.text.length))
+    const to = Math.max(from, Math.min(selection.end, sourceNode.note.text.length))
+    const resolved = parseInternalLinkTarget(rawText.trim(), placementsByIdRef.current, window.location.origin)
+    if (resolved) {
+      const targetNode = effectiveNodeById(resolved.nodeId)
+      typing.current.boundary()
+      if (to > from) {
+        const doc = applyInternalLink(sourceNode.note, from, to, resolved.nodeId)
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'note', doc, version)
+        if (target === 'note') setPendingFocus({ placementId, start: from, end: to, target: 'note' })
+        commit(
+          { op: 'editNote', nodeId: sourceNode.id, note: doc, placementId, beforeCursor: { placementId, start: from, end: to, target: 'note' } },
+          { placementId, start: from, end: to, target: 'note' },
+          { target: 'note', restore: target === 'note', focusSelection: { start: from, end: to } },
+        )
+        return true
+      }
+      const inserted = insertReference(sourceNode.note, from, to, resolved.nodeId, targetNode?.text.text || 'Untitled')
+      const doc = reconcileWithCurrent(inserted.doc)
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'note', doc, version)
+      if (target === 'note') setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'note' })
+      commit(
+        { op: 'editNote', nodeId: sourceNode.id, note: doc, placementId, beforeCursor: { placementId, start: from, end: to, target: 'note' } },
+        { placementId, start: inserted.caret, end: inserted.caret, target: 'note' },
+        { target: 'note', restore: target === 'note', focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      return true
+    }
+    const externalUrl = parseExternalUrl(rawText)
+    if (externalUrl) {
+      typing.current.boundary()
+      if (to > from) {
+        const doc = applyLink(sourceNode.note, from, to, externalUrl)
+        if (!doc) return false
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'note', doc, version)
+        if (target === 'note') setPendingFocus({ placementId, start: from, end: to, target: 'note' })
+        commit(
+          { op: 'editNote', nodeId: sourceNode.id, note: doc, placementId, beforeCursor: { placementId, start: from, end: to, target: 'note' } },
+          { placementId, start: from, end: to, target: 'note' },
+          { target: 'note', restore: target === 'note', focusSelection: { start: from, end: to } },
+        )
+        return true
+      }
+      const inserted = insertExternalLink(sourceNode.note, from, to, externalUrl)
+      const doc = reconcileWithCurrent(inserted.doc)
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'note', doc, version)
+      if (target === 'note') setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'note' })
+      commit(
+        { op: 'editNote', nodeId: sourceNode.id, note: doc, placementId, beforeCursor: { placementId, start: from, end: to, target: 'note' } },
+        { placementId, start: inserted.caret, end: inserted.caret, target: 'note' },
+        { target: 'note', restore: target === 'note', focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      return true
+    }
+    if (/https?:\/\//i.test(rawText)) {
+      const newText = sourceNode.note.text.slice(0, from) + rawText + sourceNode.note.text.slice(to)
+      const base = reconcileWithCurrent(applyTextEdit(sourceNode.note, newText, { start: from, end: to }, activeDateFormat))
+      const { doc, added } = reconcileExternalLinks(base, placementsByIdRef.current, window.location.origin, {
+        rangeStart: from,
+        rangeEnd: from + rawText.length,
+      })
+      if (added.length > 0) {
+        const nextCaret = from + rawText.length
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'note', doc, version)
+        if (target === 'note') setPendingFocus({ placementId, start: nextCaret, end: nextCaret, target: 'note' })
+        commit(
+          { op: 'editNote', nodeId: sourceNode.id, note: doc, placementId, beforeCursor: { placementId, start: from, end: to, target: 'note' } },
+          { placementId, start: nextCaret, end: nextCaret, target: 'note' },
+          { target: 'note', restore: target === 'note', focusSelection: { start: nextCaret, end: nextCaret } },
+        )
+        return true
+      }
+    }
+    return false
+  }
+
+  function applyNoteEditorSuggestion(placementId: PlacementId, nodeId: NodeId, suggestion: string, target: 'note' | 'page-note' = 'note') {
+    const active = editorSuggestions
+    if (!active || active.placementId !== placementId || active.target !== target) return
+    const sourceNode = effectiveNodeById(nodeId)
+    if (!sourceNode) return
+    const noteEl = target === 'note' ? noteFor(placementId) : null
+    const text = noteEl?.value ?? sourceNode.note.text
+    const start = Math.max(0, Math.min(active.start, text.length))
+    const end = Math.max(start, Math.min(active.end, text.length))
+    const nextText = text.slice(0, start) + suggestion + text.slice(end)
+    const doc = reconcileWithCurrent(applyTextEdit(sourceNode.note, nextText, { start, end }, activeDateFormat))
+    const caret = start + suggestion.length
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'note', doc, version)
+    setEditorSuggestions(null)
+    if (target === 'note') {
+      setPendingFocus({ placementId, start: caret, end: caret, target: 'note' })
+    }
+    commit(
+      {
+        op: 'editNote',
+        nodeId: sourceNode.id,
+        note: doc,
+        placementId,
+        beforeCursor: { placementId, start, end, target: 'note' },
+      },
+      { placementId, start: caret, end: caret, target: 'note' },
+      { target: 'note', restore: target === 'note', focusSelection: { start: caret, end: caret } },
+    )
+  }
+
+  function handleNoteKeyDownExtra(event: KeyboardEvent<HTMLTextAreaElement>, row: Row): boolean {
+    const placementId = row.placement.id
+    if (picker && picker.placementId === placementId && picker.target === 'note' && !(event.metaKey || event.ctrlKey)) {
+      const candidates = linkCandidates(currentNodeList(), picker.nodeId, picker.query)
+      const total = pickerItemCount(candidates.length, picker.query)
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (total) {
+          const delta = event.key === 'ArrowDown' ? 1 : -1
+          setPicker(previous => previous ? { ...previous, active: (Math.min(previous.active, total - 1) + delta + total) % total } : previous)
+        }
+        return true
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault()
+        const trimmed = picker.query.trim()
+        if (activePickerIndex < candidates.length) {
+          chooseReference(candidates[activePickerIndex])
+        } else if (trimmed && activePickerIndex === candidates.length) {
+          createAndLinkReference(trimmed, defaultLinkParentId)
+        } else if (trimmed && activePickerIndex === candidates.length + 1) {
+          setCreateLinkDest({
+            placementId: picker.placementId,
+            nodeId: picker.nodeId,
+            tokenStart: picker.tokenStart,
+            tokenEnd: picker.tokenEnd,
+            title: trimmed,
+            target: 'note',
+          })
+          setPicker(null)
+        } else {
+          setPicker(null)
+        }
+        return true
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setPicker(null)
+        return true
+      }
+    }
+    if (editorSuggestions && editorSuggestions.placementId === placementId && editorSuggestions.target === 'note' && !(event.metaKey || event.ctrlKey)) {
+      const items = editorSuggestions.items
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setEditorSuggestions(null)
+        return true
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (items.length) {
+          const currentIndex = Math.min(editorSuggestions.index, items.length - 1)
+          const step = event.key === 'ArrowDown' ? 1 : -1
+          setEditorSuggestions({ ...editorSuggestions, index: (currentIndex + step + items.length) % items.length })
+        }
+        return true
+      }
+      if (((event.key === 'Enter' && !event.shiftKey && !event.altKey) || (event.key === 'Tab' && !event.shiftKey)) && items.length) {
+        event.preventDefault()
+        applyNoteEditorSuggestion(placementId, row.node.id, items[Math.min(editorSuggestions.index, items.length - 1)] ?? items[0], 'note')
+        return true
+      }
+    }
+    return false
+  }
+
+  function handlePageHeadingLinkQuery(target: 'page-title' | 'page-note', state: LinkQueryState | null) {
+    if (!state) {
+      setPicker(previous => previous?.target === target ? null : previous)
+      return
+    }
+    const sourceNode = effectiveNodeById(state.nodeId as NodeId)
+    const baseDoc = target === 'page-note' ? sourceNode?.note : sourceNode?.text
+    const insideExistingRef = baseDoc?.marks.some(
+      mark => mark.kind === 'reference' && mark.start <= state.tokenStart && mark.end >= state.tokenEnd,
+    )
+    if (insideExistingRef) {
+      setPicker(previous => previous?.target === target ? null : previous)
+      return
+    }
+    setEditorSuggestions(previous => (previous?.placementId === state.placementId && previous.target === target) ? null : previous)
+    setPicker(previous => ({
+      ...state,
+      placementId: state.placementId as PlacementId,
+      nodeId: state.nodeId as NodeId,
+      target,
+      active: previous && previous.placementId === state.placementId && previous.target === target && previous.query === state.query
+        ? previous.active
+        : 0,
+    }))
+  }
+
+  function handlePageHeadingSuggest(
+    placementId: PlacementId,
+    nodeId: NodeId,
+    target: 'page-title' | 'page-note',
+    text: string,
+    caret: number,
+    rect: { left: number; bottom: number } | null,
+  ) {
+    if (!text || linkQuery(text, caret)) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === target) ? null : previous)
+      return
+    }
+    const token = trailingToken(text.slice(0, caret))
+    if (!token) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === target) ? null : previous)
+      return
+    }
+    const items = suggestionsFor(effectiveWorkspace, token.kind, token.prefix)
+      .filter(item => item.slice(1).toLowerCase() !== token.prefix.toLowerCase())
+    if (!items.length) {
+      setEditorSuggestions(previous => (previous?.placementId === placementId && previous.target === target) ? null : previous)
+      return
+    }
+    const anchor = rect ?? undefined
+    setEditorSuggestions(previous => {
+      if (previous
+        && previous.placementId === placementId
+        && previous.target === target
+        && previous.start === token.start
+        && previous.end === token.end
+        && previous.items.join('\0') === items.join('\0')) {
+        return anchor ? { ...previous, rect: anchor } : previous
+      }
+      return { placementId, nodeId, start: token.start, end: token.end, items, index: 0, rect: anchor, target }
+    })
+  }
+
+  function applyPageHeadingSuggestion(
+    placementId: PlacementId,
+    nodeId: NodeId,
+    target: 'page-title' | 'page-note',
+    suggestion: string,
+  ) {
+    const active = editorSuggestions
+    if (!active || active.placementId !== placementId || active.target !== target) return
+    const sourceNode = effectiveNodeById(nodeId)
+    if (!sourceNode) return
+    if (target === 'page-note') {
+      applyNoteEditorSuggestion(placementId, nodeId, suggestion, 'page-note')
+      return
+    }
+    const text = sourceNode.text.text
+    const start = Math.max(0, Math.min(active.start, text.length))
+    const end = Math.max(start, Math.min(active.end, text.length))
+    const nextText = text.slice(0, start) + suggestion + text.slice(end)
+    const doc = reconcileWithCurrent(applyTextEdit(sourceNode.text, nextText, { start, end }, activeDateFormat))
+    const caret = start + suggestion.length
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    setEditorSuggestions(null)
+    commit(
+      {
+        op: 'editText',
+        nodeId: sourceNode.id,
+        text: doc,
+        placementId,
+        beforeCursor: { placementId, start, end, target: 'content' },
+      },
+      { placementId, start: caret, end: caret, target: 'content' },
+      { restore: false },
+    )
+  }
+
+  function handlePageHeadingKeyDownExtra(
+    placementId: PlacementId,
+    nodeId: NodeId,
+    target: 'page-title' | 'page-note',
+    event: KeyboardEvent<HTMLElement>,
+  ): boolean {
+    if (picker && picker.placementId === placementId && picker.target === target && !(event.metaKey || event.ctrlKey)) {
+      const candidates = linkCandidates(currentNodeList(), picker.nodeId, picker.query)
+      const total = pickerItemCount(candidates.length, picker.query)
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (total) {
+          const delta = event.key === 'ArrowDown' ? 1 : -1
+          setPicker(previous => previous ? { ...previous, active: (Math.min(previous.active, total - 1) + delta + total) % total } : previous)
+        }
+        return true
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault()
+        const trimmed = picker.query.trim()
+        if (activePickerIndex < candidates.length) {
+          chooseReference(candidates[activePickerIndex])
+        } else if (trimmed && activePickerIndex === candidates.length) {
+          createAndLinkReference(trimmed, defaultLinkParentId)
+        } else if (trimmed && activePickerIndex === candidates.length + 1) {
+          setCreateLinkDest({
+            placementId: picker.placementId,
+            nodeId: picker.nodeId,
+            tokenStart: picker.tokenStart,
+            tokenEnd: picker.tokenEnd,
+            title: trimmed,
+            target,
+          })
+          setPicker(null)
+        } else {
+          setPicker(null)
+        }
+        return true
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setPicker(null)
+        return true
+      }
+    }
+    if (editorSuggestions && editorSuggestions.placementId === placementId && editorSuggestions.target === target && !(event.metaKey || event.ctrlKey)) {
+      const items = editorSuggestions.items
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setEditorSuggestions(null)
+        return true
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        if (items.length) {
+          const currentIndex = Math.min(editorSuggestions.index, items.length - 1)
+          const step = event.key === 'ArrowDown' ? 1 : -1
+          setEditorSuggestions({ ...editorSuggestions, index: (currentIndex + step + items.length) % items.length })
+        }
+        return true
+      }
+      if (((event.key === 'Enter' && !event.shiftKey && !event.altKey) || (event.key === 'Tab' && !event.shiftKey)) && items.length) {
+        event.preventDefault()
+        applyPageHeadingSuggestion(placementId, nodeId, target, items[Math.min(editorSuggestions.index, items.length - 1)] ?? items[0])
+        return true
+      }
+    }
+    return false
   }
 
   function updateEditorSuggestions(placementId: PlacementId, text: string, caret: number) {
@@ -5186,25 +6563,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setEditorSuggestions(previous => {
       if (previous
         && previous.placementId === placementId
+        && (previous.target ?? 'content') === 'content'
         && previous.start === token.start
         && previous.end === token.end
         && previous.items.join('\0') === items.join('\0')) {
         return anchor ? { ...previous, rect: anchor } : previous
       }
-      return { placementId, start: token.start, end: token.end, items, index: 0, rect: anchor }
+      return { placementId, start: token.start, end: token.end, items, index: 0, rect: anchor, target: 'content' }
     })
   }
 
   function applyEditorSuggestion(row: Row, suggestion: string) {
     const active = editorSuggestions
     if (!active || active.placementId !== row.placement.id) return
+    if (active.target === 'note') {
+      applyNoteEditorSuggestion(row.placement.id, row.node.id, suggestion, 'note')
+      return
+    }
     const sourceNode = effectiveNodeById(row.node.id) ?? row.node
-    const content = document.getElementById('item-' + row.placement.id)?.querySelector<HTMLElement>('[data-testid="node-content"]')
+    const content = contentFor(row.placement.id)
     const text = content?.textContent ?? sourceNode.text.text
     const start = Math.max(0, Math.min(active.start, text.length))
     const end = Math.max(start, Math.min(active.end, text.length))
     const nextText = text.slice(0, start) + suggestion + text.slice(end)
-    const doc = reconcileReferences(applyTextEdit(sourceNode.text, nextText), currentNodeList())
+    const doc = reconcileReferences(applyTextEdit(sourceNode.text, nextText, undefined, activeDateFormat), currentNodeList())
     const caret = start + suggestion.length
     const version = ++localVersion.current
     setPendingField(sourceNode.id, 'text', doc, version)
@@ -5387,36 +6769,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       start: 0,
       end: 0,
     })
-  }
-
-  function toggleBoard() {
-    if (!rootNode) {
-      const next: 'list' | 'board' = rootLayoutMode === 'board' ? 'list' : 'board'
-      void handleUpdateSettings({ homeLayoutMode: next })
-      return
-    }
-    const next: LayoutMode = rootNode.layoutMode === 'board' ? 'list' : 'board'
-    const version = ++localVersion.current
-    setPendingLayoutMode(rootNode.id, next, version)
-    commit(
-      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: next },
-      { placementId: root, start: 0, end: 0 },
-    )
-  }
-
-  function toggleTable() {
-    if (!rootNode) {
-      const next: 'list' | 'table' = rootLayoutMode === 'table' ? 'list' : 'table'
-      void handleUpdateSettings({ homeLayoutMode: next })
-      return
-    }
-    const next: LayoutMode = rootNode.layoutMode === 'table' ? 'list' : 'table'
-    const version = ++localVersion.current
-    setPendingLayoutMode(rootNode.id, next, version)
-    commit(
-      { op: 'setLayoutMode', nodeId: rootNode.id, layoutMode: next },
-      { placementId: root, start: 0, end: 0 },
-    )
   }
 
   function resizeColumn(columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) {
@@ -6570,8 +7922,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
   }
 
-  function renderNodeRow(row: Row, chrome: NodeRowChrome = {}) {
+  function renderNodeRowWithContext(
+    row: Row,
+    chrome: NodeRowChrome = {},
+    paneCtx?: {
+      searchQuery: Query
+      hits?: ReadonlySet<PlacementId>
+      numberedIndices: ReadonlyMap<PlacementId, number>
+    },
+  ) {
     const suggestionState = editorSuggestions?.placementId === row.placement.id
+      && (editorSuggestions.target === 'content' || editorSuggestions.target === 'note' || !editorSuggestions.target)
       ? {
           items: editorSuggestions.items,
           activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
@@ -6585,6 +7946,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const parentNodeId = parentNodeByPlacement.get(row.placement.id) ?? null
     const parentOccurrenceCount = parentNodeId ? (derived.occurrenceCounts.get(parentNodeId) ?? 0) : 0
     const isMirrorRoot = occurrenceCount > 1 && parentOccurrenceCount <= 1
+    const rowSearchQuery = paneCtx ? paneCtx.searchQuery : parsedQuery
+    const rowSearchHit = paneCtx ? (paneCtx.hits?.has(row.placement.id) ?? false) : (filtered?.hits.has(row.placement.id) ?? false)
+    const rowNumberedIndex = paneCtx ? paneCtx.numberedIndices.get(row.placement.id) : numberedIndices.get(row.placement.id)
     return <NodeRow
       key={row.placement.id}
       row={row}
@@ -6595,20 +7959,26 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       tagColors={tagColors}
       displayDoc={displayDoc}
       hasChildren={(derived.childCounts.get(row.placement.id) ?? 0) > 0}
-      numberedIndex={numberedIndices.get(row.placement.id)}
+      numberedIndex={rowNumberedIndex}
+      dateFormat={activeDateFormat}
+      imageThumbnailSize={activeImageThumbnailSize}
       occurrenceCount={occurrenceCount}
       isMirrorRoot={isMirrorRoot}
       selected={selectedIds.has(row.placement.id)}
       attachments={attachmentsByNode.get(row.node.id) ?? EMPTY_ATTACHMENTS}
       backlinks={backlinksByNode.get(row.node.id) ?? EMPTY_BACKLINKS}
       noteOpen={openNotes.has(row.placement.id)}
-      searchQuery={parsedQuery}
-      searchHit={filtered?.hits.has(row.placement.id) ?? false}
+      searchQuery={rowSearchQuery}
+      searchHit={rowSearchHit}
       chrome={chrome}
       mirrorMenuOpen={mirrorMenuFor === row.placement.id}
       suggestions={suggestionState}
       {...rowHandlers}
     />
+  }
+
+  function renderNodeRow(row: Row, chrome: NodeRowChrome = {}) {
+    return renderNodeRowWithContext(row, chrome)
   }
 
   renderNodeRowRef.current = renderNodeRow
@@ -6632,6 +8002,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       suppressBulletClickRef.current = null
       go(placementId)
     },
+    openInPane: placementId => openPlacementInNewPane(placementId),
+    openSettings: () => setSettingsOpen(true),
     toggleMirrorMenu: placementId => setMirrorMenuFor(previous => previous === placementId ? null : placementId),
     createMirror: openMirrorPicker,
     copyMirror: copyMirrorToClipboard,
@@ -6716,6 +8088,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setDateSuggest(previous => previous?.placementId === placementId ? null : previous)
     },
     rowFocus: placementId => {
+      const focusedPaneId = activePaneIdForElement(document.activeElement)
+      if (focusedPaneId && focusedPaneId !== activePaneIdRef.current) {
+        activatePane(focusedPaneId)
+      }
       focusVersionRef.current += 1
       lastOutlineFocusRef.current = placementId
       setEditingPlacementId(placementId)
@@ -6726,6 +8102,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     openTagColor: (tag, rect) => setTagColorMenu({ tag, rect }),
     editDate: (placementId, nodeId, mark, rect) => {
       setDateSuggest(null)
+      fetchFoundDates().then(setFoundDates).catch(() => {})
       setDatePicker({ mode: 'edit', placementId, nodeId, mark, rect })
     },
     searchDate: searchDateTag,
@@ -6734,6 +8111,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     noteExit: (placementId, node) => closeNote(placementId, node),
     noteNavigate: navigateFromNote,
     noteBlur: blurNote,
+    noteFormat: handleNoteFormat,
+    noteColorLast: handleNoteColorLast,
+    noteRequestLink: () => setLinkTriggerToken(previous => previous + 1),
+    noteLinkQuery: handleNoteLinkQuery,
+    noteSuggest: handleNoteSuggest,
+    notePasteText: (placementId, node, value, selection) => handleNotePasteText(placementId, node, value, selection, 'note'),
+    noteKeyDownExtra: handleNoteKeyDownExtra,
+    openNoteLinkPopover: (placementId, nodeId, mark, rect) => setLinkPopover({ placementId, nodeId, mark, rect, target: 'note' }),
     navigate: navigateToLink,
     copyInternalLink,
     openBacklinkSource,
@@ -6789,6 +8174,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       })
     },
     toggleStarPage: () => { void toggleStarPage() },
+    toggleSidebar: () => setSidebarOpenPersisted(!sidebarOpenRef.current),
+    splitNewPane: () => splitNewPane(),
+    focusOrOpenPane: paneNumber => focusOrOpenPaneByNumber(paneNumber),
+    openFocusedInPane: paneNumber => openFocusedInPaneByNumber(paneNumber),
+    closeActivePane: () => closePane(activePaneIdRef.current),
     returnFocusToOutline: () => {
       const preferredId = lastOutlineFocusRef.current
       const rows = baseRows
@@ -6879,6 +8269,49 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     })
   }
 
+  function renderSidebarInlineCreateRow(parentId: PlacementId, depth: number) {
+    if (sidebarInlineCreateParent !== parentId) return null
+    return (
+      <div
+        key={`sidebar-inline-${parentId}`}
+        className="wf-sidebar-inline-create"
+        data-testid="sidebar-inline-create"
+        data-parent-placement-id={parentId}
+        style={{ paddingLeft: (depth + 1) * 12 + 22 }}
+      >
+        <input
+          type="text"
+          className="wf-sidebar-inline-input"
+          data-testid="sidebar-inline-create-input"
+          aria-label="New child node title"
+          placeholder="New item…"
+          autoFocus
+          value={sidebarInlineCreateText}
+          onChange={event => setSidebarInlineCreateText(event.target.value)}
+          onCompositionStart={() => { sidebarInlineComposingRef.current = true }}
+          onCompositionEnd={() => { sidebarInlineComposingRef.current = false }}
+          onBlur={() => {
+            if (sidebarInlineComposingRef.current) return
+            commitSidebarInlineCreate(parentId, sidebarInlineCreateText)
+          }}
+          onKeyDown={event => {
+            if (sidebarInlineComposingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              event.stopPropagation()
+              commitSidebarInlineCreate(parentId, sidebarInlineCreateText)
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              setSidebarInlineCreateParent(null)
+              setSidebarInlineCreateText('')
+            }
+          }}
+        />
+      </div>
+    )
+  }
+
   function renderSidebarTree(parentId: PlacementId, depth: number): ReactNode[] {
     const kids = derived.index.childrenByParent.get(parentId) ?? []
     const items: ReactNode[] = []
@@ -6890,7 +8323,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         const node = grandchild.nodeId ? effectiveNodes.get(grandchild.nodeId) : undefined
         return Boolean(node && (showCompleted || !node.completedAt))
       })
-      const isExpanded = hasVisibleChildren && sidebarExpanded.has(child.id)
+      const isCreatingHere = sidebarInlineCreateParent === child.id
+      const isExpanded = (hasVisibleChildren && sidebarExpanded.has(child.id)) || isCreatingHere
       const isActive = root === child.id
       const text = childNode.text.text || 'Untitled'
       const isBoldTitle = childNode.text.marks.some(
@@ -6935,18 +8369,745 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             title={text}
             onClick={event => {
               event.preventDefault()
-              go(child.id)
+              if (event.altKey) openPlacementInNewPane(child.id)
+              else go(child.id)
             }}
           >
             <span>{text}</span>
           </a>
+          <button
+            type="button"
+            className="wf-sidebar-add-btn"
+            data-testid="sidebar-add-child"
+            aria-label={`Add child under ${text}`}
+            title="Add child node"
+            onClick={event => {
+              event.preventDefault()
+              event.stopPropagation()
+              openSidebarInlineCreate(child.id)
+            }}
+          >
+            <Icon name="plus" size={12} />
+          </button>
         </div>,
       )
       if (isExpanded) {
-        items.push(...renderSidebarTree(child.id, depth + 1))
+        if (hasVisibleChildren) {
+          items.push(...renderSidebarTree(child.id, depth + 1))
+        }
+        if (isCreatingHere) {
+          const inlineRow = renderSidebarInlineCreateRow(child.id, depth + 1)
+          if (inlineRow) items.push(inlineRow)
+        }
       }
     }
     return items
+  }
+
+  function renderPane(pane: PaneState, paneIndex: number, totalPanes: number) {
+    const isMultiPane = totalPanes > 1
+    const isActivePane = pane.id === activePane.id
+    const paneRoutedRoot = pane.rootId === ('root-placement' as PlacementId) ? workspace.rootPlacementId : pane.rootId
+    const paneRoot = paneRoutedRoot === workspace.rootPlacementId || serverIndex.placements.has(paneRoutedRoot)
+      ? paneRoutedRoot
+      : workspace.rootPlacementId
+    const paneRootPlacement = serverIndex.placements.get(paneRoot)
+    const paneRootNode = paneRoot === workspace.rootPlacementId || !paneRootPlacement?.nodeId
+      ? null
+      : effectiveNodes.get(paneRootPlacement.nodeId) ?? null
+    const paneQuery = pane.query
+    const paneShowCompleted = pane.showCompleted
+    const paneParsedQuery = isActivePane ? parsedQuery : parseQuery(paneQuery, undefined, activeWeekStart)
+    const paneBaseRows = isActivePane ? baseRows : visible(effectiveWorkspace, paneRoot, { showCompleted: paneShowCompleted })
+    const paneFiltered = isActivePane
+      ? filtered
+      : (paneQuery.trim()
+          ? searchRows(effectiveWorkspace, paneRoot, paneQuery, {
+              showCompleted: paneShowCompleted,
+              attachmentNodeIds,
+              imageNodeIds,
+              videoNodeIds,
+              backlinkTargetIds,
+              backlinks: allBacklinks,
+              tagColors,
+              weekStart: activeWeekStart,
+            })
+          : null)
+    const paneDisplayRows = paneFiltered ? paneFiltered.rows : paneBaseRows
+    const paneNumberedIndices = isActivePane ? numberedIndices : computeNumberedIndices(paneDisplayRows)
+    const paneFilteredIncludedIds = isActivePane
+      ? filteredIncludedIds
+      : (paneFiltered ? new Set(paneFiltered.rows.map(row => row.placement.id)) : undefined)
+    const paneLayoutMode: LayoutMode = paneRootNode
+      ? paneRootNode.layoutMode
+      : (settings.homeLayoutMode ?? 'list')
+    const paneIsBoard = Boolean(paneRootPlacement && paneLayoutMode === 'board')
+    const paneIsTable = Boolean(paneRootPlacement && paneLayoutMode === 'table')
+    const paneBoardMode: BoardMode = paneLayoutMode === 'board'
+      ? 'board'
+      : paneLayoutMode === 'table'
+        ? 'table'
+        : 'list'
+    const paneBoardView: BoardRowView = isActivePane
+      ? boardView
+      : {
+          openNotes,
+          mirrorMenuFor,
+          editorSuggestions: null,
+          searchQuery: paneParsedQuery,
+          selectedIds,
+          attachmentsByNode,
+          backlinksByNode,
+          tagColors,
+        }
+    const paneRenderRow = isActivePane
+      ? renderRowStable
+      : (row: Row, chrome?: NodeRowChrome) => renderNodeRowWithContext(row, chrome, {
+          searchQuery: paneParsedQuery,
+          hits: paneFiltered?.hits,
+          numberedIndices: paneNumberedIndices,
+        })
+    const paneTrimmedQuery = paneQuery.trim()
+    const panePageStar = starred.find(item => item.kind === 'page' && item.placementId === paneRoot)
+    const paneSearchStar = paneTrimmedQuery
+      ? starred.find(item =>
+          item.kind === 'search'
+          && item.query === paneTrimmedQuery
+          && (item.placementId ?? workspace.rootPlacementId) === paneRoot,
+        )
+      : undefined
+    const paneSearchShortcut = paneTrimmedQuery
+      ? shortcuts.find(sc =>
+          sc.targetType === 'search'
+          && (sc.query ?? '') === paneTrimmedQuery
+          && (sc.placementId ?? workspace.rootPlacementId) === paneRoot,
+        )
+      : undefined
+    const titleSuggestionState = isActivePane && paneRootNode
+      && editorSuggestions?.placementId === paneRoot
+      && editorSuggestions.target === 'page-title'
+      ? {
+          items: editorSuggestions.items,
+          activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
+          rect: editorSuggestions.rect,
+          onPick: (item: string) => applyPageHeadingSuggestion(paneRoot, paneRootNode.id, 'page-title', item),
+          onHover: (index: number) => setEditorSuggestions(prev => prev ? { ...prev, index } : prev),
+        }
+      : undefined
+    const noteSuggestionState = isActivePane && paneRootNode
+      && editorSuggestions?.placementId === paneRoot
+      && editorSuggestions.target === 'page-note'
+      ? {
+          items: editorSuggestions.items,
+          activeIndex: Math.min(editorSuggestions.index, editorSuggestions.items.length - 1),
+          rect: editorSuggestions.rect,
+          onPick: (item: string) => applyPageHeadingSuggestion(paneRoot, paneRootNode.id, 'page-note', item),
+          onHover: (index: number) => setEditorSuggestions(prev => prev ? { ...prev, index } : prev),
+        }
+      : undefined
+
+    const togglePaneStarPage = async () => {
+      if (panePageStar) {
+        const removed = panePageStar
+        setStarred(previous => previous.filter(item => item.id !== removed.id))
+        try {
+          await deleteStarred(removed.id)
+        } catch (caught) {
+          setStarred(previous => previous.some(item => item.id === removed.id) ? previous : [...previous, removed])
+          setError(caught instanceof Error ? caught.message : 'Unstar failed')
+        }
+        return
+      }
+      try {
+        const created = await createStarred({ kind: 'page', placementId: paneRoot, query: '', label: '' })
+        setStarred(previous => previous.some(item => item.id === created.id) ? previous : [...previous, created])
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : 'Star page failed')
+      }
+    }
+
+    const togglePaneStarSearch = async () => {
+      const q = paneQuery.trim()
+      if (!q) return
+      if (paneSearchStar) {
+        const removed = paneSearchStar
+        setStarred(previous => previous.filter(item => item.id !== removed.id))
+        try {
+          await deleteStarred(removed.id)
+        } catch (caught) {
+          setStarred(previous => previous.some(item => item.id === removed.id) ? previous : [...previous, removed])
+          setError(caught instanceof Error ? caught.message : 'Unstar search failed')
+        }
+        return
+      }
+      try {
+        const created = await createStarred({ kind: 'search', placementId: paneRoot, query: q, label: '' })
+        setStarred(previous => previous.some(item => item.id === created.id) ? previous : [...previous, created])
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : 'Star search failed')
+      }
+    }
+
+    const togglePaneBoard = () => {
+      if (!paneRootNode) {
+        const next: 'list' | 'board' = paneLayoutMode === 'board' ? 'list' : 'board'
+        void handleUpdateSettings({ homeLayoutMode: next })
+        return
+      }
+      const next: LayoutMode = paneRootNode.layoutMode === 'board' ? 'list' : 'board'
+      const version = ++localVersion.current
+      setPendingLayoutMode(paneRootNode.id, next, version)
+      commit({ op: 'setLayoutMode', nodeId: paneRootNode.id, layoutMode: next }, { placementId: paneRoot, start: 0, end: 0 })
+    }
+
+    const togglePaneTable = () => {
+      if (!paneRootNode) {
+        const next: 'list' | 'table' = paneLayoutMode === 'table' ? 'list' : 'table'
+        void handleUpdateSettings({ homeLayoutMode: next })
+        return
+      }
+      const next: LayoutMode = paneRootNode.layoutMode === 'table' ? 'list' : 'table'
+      const version = ++localVersion.current
+      setPendingLayoutMode(paneRootNode.id, next, version)
+      commit({ op: 'setLayoutMode', nodeId: paneRootNode.id, layoutMode: next }, { placementId: paneRoot, start: 0, end: 0 })
+    }
+
+    const mainContent = (
+      <>
+        <header className="toolbar">
+          <div className="wf-header-left">
+            {paneIndex === 0 && (
+              <button
+                type="button"
+                className={'wf-icon-btn' + (sidebarOpen ? ' wf-sidebar-open-btn-active' : '')}
+                aria-label="Open sidebar"
+                title={sidebarOpen ? 'Sidebar open (Ctrl+L)' : 'Open sidebar (Ctrl+L)'}
+                onClick={() => setSidebarOpenPersisted(true)}
+              >
+                <Icon name="menu" size={18} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="wf-icon-btn"
+              data-testid="nav-back"
+              aria-label="Back"
+              title="Back"
+              disabled={pane.historyIndex <= 0}
+              onClick={() => navigateBackInPane(pane.id)}
+            >
+              <Icon name="left" size={16} />
+            </button>
+            <button
+              type="button"
+              className="wf-icon-btn"
+              data-testid="nav-forward"
+              aria-label="Forward"
+              title="Forward"
+              disabled={pane.historyIndex >= pane.historyStack.length - 1}
+              onClick={() => navigateForwardInPane(pane.id)}
+            >
+              <Icon name="right" size={16} />
+            </button>
+            <nav className="crumbs" data-testid="breadcrumbs" aria-label="Breadcrumbs">
+              <a
+                href="#/root-placement"
+                data-testid="breadcrumb-item"
+                data-placement-id={workspace.rootPlacementId}
+                aria-label="Home"
+                title="Home"
+                onClick={event => {
+                  event.preventDefault()
+                  if (event.altKey) openPlacementInNewPane(workspace.rootPlacementId, pane.id)
+                  else goInPane(pane.id, workspace.rootPlacementId)
+                }}
+              >
+                <Icon name="home" size={16} />
+              </a>
+              {paneRoot !== workspace.rootPlacementId && path(effectiveWorkspace, paneRoot).map(id => {
+                const crumbNode = effectiveNodes.get(derived.index.placements.get(id)?.nodeId as NodeId)
+                return (
+                  <span key={id} className="crumb-seg">
+                    <CrumbChevron />
+                    <a
+                      href={'#/' + id}
+                      data-testid="breadcrumb-item"
+                      data-placement-id={id}
+                      onClick={event => {
+                        event.preventDefault()
+                        if (event.altKey) openPlacementInNewPane(id, pane.id)
+                        else goInPane(pane.id, id)
+                      }}
+                    >
+                      {crumbNode?.text.marks.length ? renderInlineRichText(crumbNode.text, effectiveNodes) : (crumbNode?.text.text || 'Untitled')}
+                    </a>
+                  </span>
+                )
+              })}
+            </nav>
+          </div>
+          <div className="wf-header-right">
+            <SearchControls
+              value={paneQuery}
+              onChange={value => {
+                updatePaneQuery(pane.id, value)
+                setEditingPlacementId(null)
+                setEditorSuggestions(null)
+                setPicker(null)
+                setMirrorTrigger(null)
+                setSlashTrigger(null)
+                setMirrorMenuFor(null)
+              }}
+              workspace={effectiveWorkspace}
+              query={paneParsedQuery}
+              showCompleted={paneShowCompleted}
+              onShowCompletedChange={value => setShowCompletedForPane(pane.id, value)}
+              isStarredSearch={Boolean(paneSearchStar)}
+              onToggleStarSearch={() => void togglePaneStarSearch()}
+              hasSearchShortcut={Boolean(paneSearchShortcut)}
+              onAddSearchShortcut={q => {
+                const trimmed = q.trim()
+                if (!trimmed) return
+                setShortcutPrompt({
+                  title: `Search: ${trimmed}`,
+                  targetType: 'search',
+                  placementId: paneRoot,
+                  query: trimmed,
+                  label: trimmed,
+                  existingId: paneSearchShortcut?.id,
+                  initialCode: paneSearchShortcut?.code ?? '',
+                })
+              }}
+            />
+            <button
+              type="button"
+              className={'wf-icon-btn wf-star-btn' + (panePageStar ? ' starred' : '')}
+              data-testid="star-page-button"
+              aria-pressed={Boolean(panePageStar)}
+              aria-label={panePageStar ? 'Unstar page' : 'Star page'}
+              title={panePageStar ? 'Unstar page' : 'Star page'}
+              onClick={() => void togglePaneStarPage()}
+            >
+              <Icon name="star" size={17} filled={Boolean(panePageStar)} />
+            </button>
+            <button
+              type="button"
+              className={'wf-icon-btn' + (paneIsBoard ? ' active' : '')}
+              data-testid="layout-toggle-board"
+              aria-label={paneIsBoard ? 'List' : 'Board'}
+              title={paneIsBoard ? 'Switch to List' : 'Switch to Board'}
+              onClick={togglePaneBoard}
+            >
+              <Icon name={paneIsBoard ? 'list' : 'board'} size={17} />
+            </button>
+            <button
+              type="button"
+              className={'wf-icon-btn' + (paneIsTable ? ' active' : '')}
+              data-testid="layout-toggle-table"
+              aria-label={paneIsTable ? 'List' : 'Table'}
+              title={paneIsTable ? 'Switch to List' : 'Switch to Table'}
+              onClick={togglePaneTable}
+            >
+              <Icon name={paneIsTable ? 'list' : 'layers'} size={17} />
+            </button>
+            {(!isMultiPane || paneIndex === totalPanes - 1) && (
+              <button
+                type="button"
+                className="wf-icon-btn wf-pane-split-btn"
+                data-testid="pane-split-button"
+                aria-label="Open new pane"
+                title={IS_MAC ? 'Open new pane (Ctrl+R)' : 'Open new pane (Alt+R)'}
+                onClick={() => splitNewPane(pane.id)}
+              >
+                <Icon name="board" size={16} />
+              </button>
+            )}
+            {isMultiPane && (
+              <button
+                type="button"
+                className="wf-icon-btn wf-pane-close-btn"
+                data-testid="pane-close-button"
+                aria-label="Close pane"
+                title="Close pane"
+                onClick={() => closePane(pane.id)}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            )}
+            {(!isMultiPane || paneIndex === totalPanes - 1) && (
+              <>
+                <button
+                  type="button"
+                  className={'wf-icon-btn' + (shortcutsOpen ? ' active' : '')}
+                  data-testid="shortcuts-button"
+                  aria-pressed={shortcutsOpen}
+                  aria-label="Keyboard shortcuts"
+                  title="Keyboard shortcuts"
+                  onClick={() => setShortcutsOpen(previous => !previous)}
+                >
+                  <Icon name="keyboard" size={17} />
+                </button>
+                <Interchange
+                  open={interchangeOpen}
+                  onOpenChange={open => {
+                    setInterchangeOpen(open)
+                    if (!open) setExportScope(null)
+                  }}
+                  exportScope={effectiveExportScope}
+                  currentRootId={paneRoot}
+                  hasItems={workspace.placements.length > 1}
+                  onImported={handleImported}
+                />
+                <div className="wf-more-menu-wrap">
+                  <button
+                    ref={moreMenuBtnRef}
+                    type="button"
+                    className={'wf-icon-btn' + (moreMenuOpen ? ' active' : '')}
+                    data-testid="more-menu-button"
+                    aria-haspopup="menu"
+                    aria-expanded={moreMenuOpen}
+                    aria-label="More options"
+                    title="More options"
+                    onClick={() => setMoreMenuOpen(previous => !previous)}
+                  >
+                    <Icon name="moreVertical" size={17} />
+                  </button>
+                  {moreMenuOpen && (
+                    <div
+                      ref={moreMenuRef}
+                      className="wf-more-menu"
+                      role="menu"
+                      aria-label="More options"
+                      data-testid="more-menu"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-settings"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          setSettingsOpen(true)
+                        }}
+                      >
+                        <Icon name="sliders" size={14} />
+                        <span>Settings</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-interchange"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          setInterchangeOpen(true)
+                        }}
+                      >
+                        <Icon name="download" size={14} />
+                        <span>Import &amp; Export…</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-shortcuts"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          setShortcutsOpen(previous => !previous)
+                        }}
+                      >
+                        <Icon name="keyboard" size={14} />
+                        <span>Keyboard shortcuts</span>
+                      </button>
+                      <hr className="wf-more-menu-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-expand-all"
+                        onClick={() => setCollapsedUnderRoot(false)}
+                      >
+                        <Icon name="expandFull" size={14} />
+                        <span>Expand all</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-collapse-all"
+                        onClick={() => setCollapsedUnderRoot(true)}
+                      >
+                        <Icon name="layers" size={14} />
+                        <span>Collapse all</span>
+                      </button>
+                      <hr className="wf-more-menu-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-sort-az"
+                        onClick={() => sortChildrenRow(paneRoot, 'az')}
+                      >
+                        <Icon name="sliders" size={14} />
+                        <span>Sort A → Z</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-sort-za"
+                        onClick={() => sortChildrenRow(paneRoot, 'za')}
+                      >
+                        <Icon name="sliders" size={14} />
+                        <span>Sort Z → A</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-sort-date"
+                        onClick={() => sortChildrenRow(paneRoot, 'date')}
+                      >
+                        <Icon name="calendar" size={14} />
+                        <span>Sort by date</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-sort-incomplete"
+                        onClick={() => sortChildrenRow(paneRoot, 'incomplete')}
+                      >
+                        <Icon name="check" size={14} />
+                        <span>Sort incomplete first</span>
+                      </button>
+                      <hr className="wf-more-menu-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
+                        data-testid="more-menu-completed"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          setShowCompletedForPane(pane.id, !paneShowCompleted)
+                        }}
+                      >
+                        <Icon name="check" size={14} />
+                        <span>{paneShowCompleted ? 'Hide completed' : 'Show completed'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </header>
+        {isActivePane && error && (
+          <div role="alert" className="wf-alert">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="wf-alert-close"
+              aria-label="Dismiss error"
+              title="Dismiss"
+              onClick={() => setError('')}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        )}
+        <article className={paneIsBoard ? 'wf-page wf-page-board' : paneIsTable ? 'wf-page wf-page-table' : 'wf-page'}>
+          {paneRootNode ? (
+            <EditablePageHeading
+              placementId={paneRoot}
+              node={paneRootNode}
+              displayDoc={derived.displayDocs.get(paneRootNode.id) ?? paneRootNode.text}
+              nodes={effectiveNodes}
+              placementByNode={placementByNode}
+              tagColors={tagColors}
+              dateFormat={activeDateFormat}
+              searchQuery={paneParsedQuery}
+              titleSuggestions={titleSuggestionState}
+              noteSuggestions={noteSuggestionState}
+              onEditTitle={(value, before, after) => handleTextInput(paneRoot, paneRootNode, value, before, after)}
+              onEnterTitle={() => {
+                const existingChildren = children(effectiveWorkspace, paneRoot)
+                const firstChild = existingChildren[0]
+                const rank = rankBetween(undefined, firstChild?.rank)
+                commit(
+                  { op: 'createPlacement', parentPlacementId: paneRoot, rank, text: { text: '', marks: [] } },
+                  { placementId: paneRoot, start: 0, end: 0, target: 'content' },
+                )
+              }}
+              onShiftEnterTitle={() => typing.current.boundary()}
+              onEditNote={(value, after) => handleNoteInput(paneRoot, paneRootNode, value, after)}
+              onFormat={(target, kind, range) => applyFormat({ placementId: paneRoot, nodeId: paneRootNode.id, start: range.start, end: range.end, target }, kind)}
+              onColorLast={(target, range) => {
+                const lastColor = lastHighlightColorRef.current
+                const baseDoc = target === 'page-note' ? paneRootNode.note : paneRootNode.text
+                const activeHl = activeColorInRange(baseDoc, 'highlight', range.start, range.end)
+                applyColorSelection(
+                  { placementId: paneRoot, nodeId: paneRootNode.id, start: range.start, end: range.end, target },
+                  'highlight',
+                  activeHl === lastColor ? null : lastColor,
+                )
+              }}
+              onRequestLink={() => setLinkTriggerToken(previous => previous + 1)}
+              onPasteText={(target, pasted, sel) => (
+                target === 'page-note'
+                  ? handleNotePasteText(paneRoot, paneRootNode, pasted, sel, 'page-note')
+                  : handlePasteText(paneRoot, paneRootNode, pasted, sel)
+              )}
+              onLinkQuery={handlePageHeadingLinkQuery}
+              onSuggest={(target, text, caret, rect) => handlePageHeadingSuggest(paneRoot, paneRootNode.id, target, text, caret, rect)}
+              onKeyDownExtra={(target, event) => handlePageHeadingKeyDownExtra(paneRoot, paneRootNode.id, target, event)}
+              onToggleTag={toggleTagFilter}
+              onOpenTagColor={(tag, rect) => setTagColorMenu({ tag, rect })}
+              onNavigate={navigateToLink}
+              onOpenLinkPopover={(target, mark, rect) => setLinkPopover({ placementId: paneRoot, nodeId: paneRootNode.id, mark, rect, target })}
+              onEditDate={(mark, rect) => {
+                setDateSuggest(null)
+                fetchFoundDates().then(setFoundDates).catch(() => {})
+                setDatePicker({ mode: 'edit', placementId: paneRoot, nodeId: paneRootNode.id, mark, rect })
+              }}
+              onSearchDate={searchDateTag}
+              onRemoveDate={mark => removeDateTag(paneRoot, paneRootNode.id, mark)}
+            />
+          ) : (
+            <h1 className="sr-only">Home</h1>
+          )}
+          <div className={paneIsBoard ? 'outline board' : paneIsTable ? 'outline table' : 'outline'}>
+            {paneRootPlacement && <Board
+              derived={derived}
+              boardPlacement={paneRootPlacement}
+              baseDepth={0}
+              showCompleted={paneShowCompleted}
+              includedIds={paneFilteredIncludedIds}
+              mode={paneBoardMode}
+              renderRow={paneRenderRow}
+              view={paneBoardView}
+              onAddChild={addChildStable}
+              onResizeColumn={resizeColumnStable}
+              onColumnDragStart={columnDragStartStable}
+              onCardBulletDragStart={cardBulletDragStartStable}
+              tableCallbacks={tableCallbacksStable}
+            />}
+          </div>
+          {paneFiltered && paneFiltered.rows.length === 0 && (
+            <div className="wf-empty-state" data-testid="search-empty-state">
+              <h2 className="wf-empty-state-title">No matching bullets</h2>
+              <p className="wf-empty-state-text">Try adjusting your query or clearing active filters.</p>
+              <button type="button" onClick={() => updatePaneQuery(pane.id, '')}>Clear search</button>
+            </div>
+          )}
+          {!paneFiltered && !paneIsBoard && !paneIsTable && paneRootNode && paneDisplayRows.length === 0 && (
+            <div className="wf-empty-state" data-testid="empty-page-state">
+              <p className="wf-empty-state-text">This page has no items yet.</p>
+            </div>
+          )}
+          {!paneIsBoard && !paneIsTable && !paneFiltered && (
+            <button
+              type="button"
+              className="wf-add-child"
+              aria-label="Add bullet"
+              title="Add bullet"
+              onClick={() => addChild(paneRoot)}
+            >
+              <Icon name="plus" size={16} />
+            </button>
+          )}
+          {paneRootNode && (
+            <BacklinksPanel
+              nodeId={paneRootNode.id}
+              workspace={effectiveWorkspace}
+              nodes={effectiveNodes}
+              placementsById={derived.index.placements}
+              placementByNode={placementByNode}
+              prefetched={allBacklinksLoaded ? (backlinksByNode.get(paneRootNode.id) ?? EMPTY_BACKLINKS) : undefined}
+              onOpenSource={openBacklinkSource}
+              onZoom={id => goInPane(pane.id, id)}
+              onEditBacklink={handleEditBacklink}
+            />
+          )}
+        </article>
+        {paneFiltered && (() => {
+          const matchCount = paneFiltered.hits.size
+          const completedMatches = paneFiltered.rows.filter(
+            row => paneFiltered.hits.has(row.placement.id) && Boolean(row.node.completedAt),
+          ).length
+          const mirroredMatches = paneFiltered.rows.filter(
+            row => paneFiltered.hits.has(row.placement.id) && (derived.occurrenceCounts.get(row.node.id) ?? 0) > 1,
+          ).length
+          return (
+            <div className="wf-search-summary" data-testid="search-summary" aria-live="polite">
+              <span>{matchCount} {matchCount === 1 ? 'Match' : 'Matches'}</span>
+              {(completedMatches > 0 || !paneShowCompleted) && (
+                <>
+                  <span className="wf-summary-sep" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="wf-summary-completed"
+                    onClick={() => setShowCompletedForPane(pane.id, !paneShowCompleted)}
+                  >
+                    {paneShowCompleted ? `${completedMatches} completed` : 'Show completed'}
+                  </button>
+                </>
+              )}
+              {mirroredMatches > 0 && (
+                <>
+                  <span className="wf-summary-sep" aria-hidden="true" />
+                  <span data-testid="search-summary-mirrors">
+                    {mirroredMatches} {mirroredMatches === 1 ? 'mirror' : 'mirrors'}
+                  </span>
+                </>
+              )}
+            </div>
+          )
+        })()}
+      </>
+    )
+
+    if (!isMultiPane) {
+      return (
+        <main
+          key={pane.id}
+          data-testid="outliner-root"
+          data-root-placement-id={paneRoot}
+          data-pane-id={pane.id}
+          data-pane-active="true"
+        >
+          {mainContent}
+        </main>
+      )
+    }
+
+    return (
+      <section
+        key={pane.id}
+        className={'wf-pane' + (isActivePane ? ' wf-pane-active' : '')}
+        data-testid="workspace-pane"
+        data-pane-id={pane.id}
+        data-pane-index={paneIndex}
+        data-pane-active={isActivePane ? 'true' : 'false'}
+        data-root-placement-id={paneRoot}
+        style={pane.widthPx ? { flex: `0 0 ${pane.widthPx}px`, width: `${pane.widthPx}px` } : undefined}
+        onPointerDownCapture={() => {
+          if (activePaneIdRef.current !== pane.id) activatePane(pane.id)
+        }}
+        onFocusCapture={() => {
+          if (activePaneIdRef.current !== pane.id) activatePane(pane.id)
+        }}
+      >
+        <main
+          className="wf-pane-main"
+          data-testid={isActivePane ? 'outliner-root' : undefined}
+          data-pane-id={pane.id}
+          data-root-placement-id={paneRoot}
+        >
+          {mainContent}
+        </main>
+      </section>
+    )
   }
 
   return <div className={sidebarOpen ? 'app open' : 'app'}>
@@ -6966,7 +9127,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           className="wf-icon-btn"
           aria-label="Close sidebar"
           title="Close sidebar"
-          onClick={() => setSidebarOpen(false)}
+          onClick={() => setSidebarOpenPersisted(false)}
         >
           <Icon name="arrowLeft" size={17} />
         </button>
@@ -7000,12 +9161,56 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                     ? (star.label || star.query)
                     : (star.label || scopeLabel)
                   const isEditing = editingStarId === star.id
+                  const isDragging = draggingStarId === star.id
+                  const dropClass = starDropTarget?.id === star.id
+                    ? (starDropTarget.position === 'before' ? ' wf-star-drop-before' : ' wf-star-drop-after')
+                    : ''
                   return (
                     <div
                       key={star.id}
-                      className="wf-sidebar-star-row"
+                      className={'wf-sidebar-star-row' + (isDragging ? ' wf-star-dragging' : '') + dropClass}
                       data-testid="starred-item"
+                      data-star-id={star.id}
                       data-star-kind={star.kind}
+                      draggable={!isEditing}
+                      onDragStart={event => {
+                        if (isEditing) return
+                        setDraggingStarId(star.id)
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('text/plain', star.id)
+                      }}
+                      onDragOver={event => {
+                        if (!draggingStarId || draggingStarId === star.id) return
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        const pos: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+                        if (starDropTarget?.id !== star.id || starDropTarget.position !== pos) {
+                          setStarDropTarget({ id: star.id, position: pos })
+                        }
+                      }}
+                      onDragLeave={event => {
+                        if (!event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) {
+                          if (starDropTarget?.id === star.id) setStarDropTarget(null)
+                        }
+                      }}
+                      onDrop={event => {
+                        event.preventDefault()
+                        const sourceId = draggingStarId || event.dataTransfer.getData('text/plain')
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        const pos: 'before' | 'after' = starDropTarget?.id === star.id
+                          ? starDropTarget.position
+                          : (event.clientY < rect.top + rect.height / 2 ? 'before' : 'after')
+                        setDraggingStarId(null)
+                        setStarDropTarget(null)
+                        if (sourceId && sourceId !== star.id) {
+                          void handleReorderStarred(sourceId, star.id, pos)
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDraggingStarId(null)
+                        setStarDropTarget(null)
+                      }}
                     >
                       {isEditing ? (
                         <input
@@ -7031,9 +9236,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                         <a
                           href={'#/' + (star.placementId ?? workspace.rootPlacementId)}
                           className="wf-sidebar-item wf-sidebar-star-link"
+                          draggable={false}
                           onClick={event => {
                             event.preventDefault()
                             if (isSearch) openStarredSearch(star)
+                            else if (event.altKey) openPlacementInNewPane((star.placementId ?? workspace.rootPlacementId) as PlacementId)
                             else go((star.placementId ?? workspace.rootPlacementId) as PlacementId)
                           }}
                         >
@@ -7103,14 +9310,33 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             href="#/root-placement"
             className="wf-sidebar-link"
             title="Workspace"
-            onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}
+            onClick={event => {
+              event.preventDefault()
+              if (event.altKey) openPlacementInNewPane(workspace.rootPlacementId)
+              else go(workspace.rootPlacementId)
+            }}
           >
             <span>Home</span>
           </a>
+          <button
+            type="button"
+            className="wf-sidebar-add-btn"
+            data-testid="sidebar-add-child"
+            aria-label="Add child under Home"
+            title="Add child node"
+            onClick={event => {
+              event.preventDefault()
+              event.stopPropagation()
+              openSidebarInlineCreate(workspace.rootPlacementId)
+            }}
+          >
+            <Icon name="plus" size={12} />
+          </button>
         </div>
         {sidebarHomeOpen && (
           <div className="wf-sidebar-tree" data-testid="sidebar-tree">
             {renderSidebarTree(workspace.rootPlacementId, 0)}
+            {renderSidebarInlineCreateRow(workspace.rootPlacementId, 0)}
           </div>
         )}
       </nav>
@@ -7127,543 +9353,189 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     <div
       className="wf-sidebar-backdrop"
       aria-hidden="true"
-      onClick={() => setSidebarOpen(false)}
+      onClick={() => setSidebarOpenPersisted(false)}
     />
-    <main data-testid="outliner-root" data-root-placement-id={root}>
-      <header className="toolbar">
-        <div className="wf-header-left">
-          {!sidebarOpen && (
-            <button
-              type="button"
-              className="wf-icon-btn"
-              aria-label="Open sidebar"
-              title="Open sidebar"
-              onClick={() => setSidebarOpen(true)}
-            >
-              <Icon name="menu" size={18} />
-            </button>
-          )}
-          <button
-            type="button"
-            className="wf-icon-btn"
-            data-testid="nav-back"
-            aria-label="Back"
-            title="Back"
-            disabled={historyState.index <= 0}
-            onClick={navigateBack}
-          >
-            <Icon name="left" size={16} />
-          </button>
-          <button
-            type="button"
-            className="wf-icon-btn"
-            data-testid="nav-forward"
-            aria-label="Forward"
-            title="Forward"
-            disabled={historyState.index >= historyState.stack.length - 1}
-            onClick={navigateForward}
-          >
-            <Icon name="right" size={16} />
-          </button>
-          <nav className="crumbs" data-testid="breadcrumbs" aria-label="Breadcrumbs">
-            <a
-              href="#/root-placement"
-              data-testid="breadcrumb-item"
-              data-placement-id={workspace.rootPlacementId}
-              aria-label="Home"
-              title="Home"
-              onClick={event => { event.preventDefault(); go(workspace.rootPlacementId) }}
-            >
-              <Icon name="home" size={16} />
-            </a>
-            {root !== workspace.rootPlacementId && path(effectiveWorkspace, root).map(id => {
-              const crumbNode = effectiveNodes.get(derived.index.placements.get(id)?.nodeId as NodeId)
-              return (
-                <span key={id} className="crumb-seg">
-                  <CrumbChevron />
-                  <a
-                    href={'#/' + id}
-                    data-testid="breadcrumb-item"
-                    data-placement-id={id}
-                    onClick={event => { event.preventDefault(); go(id) }}
-                  >
-                    {crumbNode?.text.marks.length ? renderInlineRichText(crumbNode.text, effectiveNodes) : (crumbNode?.text.text || 'Untitled')}
-                  </a>
-                </span>
-              )
-            })}
-          </nav>
-        </div>
-        <div className="wf-header-right">
-          <SearchControls
-            value={query}
-            onChange={value => {
-              updateQuery(value)
-              setEditingPlacementId(null)
-              setEditorSuggestions(null)
-              setPicker(null)
-              setMirrorTrigger(null)
-              setSlashTrigger(null)
-              setMirrorMenuFor(null)
-            }}
-            workspace={effectiveWorkspace}
-            query={parsedQuery}
-            showCompleted={showCompleted}
-            onShowCompletedChange={value => {
-              setShowCompleted(value)
-              saveShowCompleted(value)
-            }}
-            isStarredSearch={Boolean(currentSearchStar)}
-            onToggleStarSearch={() => void toggleStarSearch()}
-          />
-          <button
-            type="button"
-            className={'wf-icon-btn wf-star-btn' + (currentPageStar ? ' starred' : '')}
-            data-testid="star-page-button"
-            aria-pressed={Boolean(currentPageStar)}
-            aria-label={currentPageStar ? 'Unstar page' : 'Star page'}
-            title={currentPageStar ? 'Unstar page' : 'Star page'}
-            onClick={() => void toggleStarPage()}
-          >
-            <Icon name="star" size={17} filled={Boolean(currentPageStar)} />
-          </button>
-          <button
-            type="button"
-            className={'wf-icon-btn' + (isBoardRoot ? ' active' : '')}
-            data-testid="layout-toggle-board"
-            aria-label={isBoardRoot ? 'List' : 'Board'}
-            title={isBoardRoot ? 'Switch to List' : 'Switch to Board'}
-            onClick={toggleBoard}
-          >
-            <Icon name={isBoardRoot ? 'list' : 'board'} size={17} />
-          </button>
-          <button
-            type="button"
-            className={'wf-icon-btn' + (isTableRoot ? ' active' : '')}
-            data-testid="layout-toggle-table"
-            aria-label={isTableRoot ? 'List' : 'Table'}
-            title={isTableRoot ? 'Switch to List' : 'Switch to Table'}
-            onClick={toggleTable}
-          >
-            <Icon name={isTableRoot ? 'list' : 'layers'} size={17} />
-          </button>
-          <button
-            type="button"
-            className={'wf-icon-btn' + (shortcutsOpen ? ' active' : '')}
-            data-testid="shortcuts-button"
-            aria-pressed={shortcutsOpen}
-            aria-label="Keyboard shortcuts"
-            title="Keyboard shortcuts"
-            onClick={() => setShortcutsOpen(previous => !previous)}
-          >
-            <Icon name="keyboard" size={17} />
-          </button>
-          <Interchange
-            open={interchangeOpen}
-            onOpenChange={open => {
-              setInterchangeOpen(open)
-              if (!open) setExportScope(null)
-            }}
-            exportScope={effectiveExportScope}
-            currentRootId={root}
-            hasItems={workspace.placements.length > 1}
-            onImported={handleImported}
-          />
-          <div className="wf-more-menu-wrap">
-            <button
-              ref={moreMenuBtnRef}
-              type="button"
-              className={'wf-icon-btn' + (moreMenuOpen ? ' active' : '')}
-              data-testid="more-menu-button"
-              aria-haspopup="menu"
-              aria-expanded={moreMenuOpen}
-              aria-label="More options"
-              title="More options"
-              onClick={() => setMoreMenuOpen(previous => !previous)}
-            >
-              <Icon name="moreVertical" size={17} />
-            </button>
-            {moreMenuOpen && (
+    {panes.length === 1 ? (
+      renderPane(panes[0], 0, 1)
+    ) : (
+      <div className="wf-panes-container" data-testid="workspace-panes">
+        {panes.map((pane, idx) => (
+          <Fragment key={pane.id}>
+            {idx > 0 && (
               <div
-                ref={moreMenuRef}
-                className="wf-more-menu"
-                role="menu"
-                aria-label="More options"
-                data-testid="more-menu"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-settings"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    setSettingsOpen(true)
-                  }}
-                >
-                  <Icon name="sliders" size={14} />
-                  <span>Settings</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-interchange"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    setInterchangeOpen(true)
-                  }}
-                >
-                  <Icon name="download" size={14} />
-                  <span>Import &amp; Export…</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-shortcuts"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    setShortcutsOpen(previous => !previous)
-                  }}
-                >
-                  <Icon name="keyboard" size={14} />
-                  <span>Keyboard shortcuts</span>
-                </button>
-                <hr className="wf-more-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-expand-all"
-                  onClick={() => setCollapsedUnderRoot(false)}
-                >
-                  <Icon name="expandFull" size={14} />
-                  <span>Expand all</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-collapse-all"
-                  onClick={() => setCollapsedUnderRoot(true)}
-                >
-                  <Icon name="layers" size={14} />
-                  <span>Collapse all</span>
-                </button>
-                <hr className="wf-more-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-sort-az"
-                  onClick={() => sortChildrenRow(root, 'az')}
-                >
-                  <Icon name="sliders" size={14} />
-                  <span>Sort A → Z</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-sort-za"
-                  onClick={() => sortChildrenRow(root, 'za')}
-                >
-                  <Icon name="sliders" size={14} />
-                  <span>Sort Z → A</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-sort-date"
-                  onClick={() => sortChildrenRow(root, 'date')}
-                >
-                  <Icon name="calendar" size={14} />
-                  <span>Sort by date</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-sort-incomplete"
-                  onClick={() => sortChildrenRow(root, 'incomplete')}
-                >
-                  <Icon name="check" size={14} />
-                  <span>Sort incomplete first</span>
-                </button>
-                <hr className="wf-more-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="wf-more-menu-item"
-                  data-testid="more-menu-completed"
-                  onClick={() => {
-                    setMoreMenuOpen(false)
-                    const next = !showCompleted
-                    setShowCompleted(next)
-                    saveShowCompleted(next)
-                  }}
-                >
-                  <Icon name="check" size={14} />
-                  <span>{showCompleted ? 'Hide completed' : 'Show completed'}</span>
-                </button>
-              </div>
+                className={'wf-pane-resizer' + (resizingPaneIndex === idx - 1 ? ' resizing' : '')}
+                data-testid="pane-resizer"
+                data-pane-index={idx - 1}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={`Resize pane ${idx}`}
+                onPointerDown={event => startPaneResize(event, idx - 1)}
+              />
             )}
-          </div>
-        </div>
-      </header>
-      {error && (
-        <div role="alert" className="wf-alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="wf-alert-close"
-            aria-label="Dismiss error"
-            title="Dismiss"
-            onClick={() => setError('')}
-          >
-            <Icon name="close" size={14} />
-          </button>
-        </div>
-      )}
-      <article className={isBoardRoot ? 'wf-page wf-page-board' : isTableRoot ? 'wf-page wf-page-table' : 'wf-page'}>
-        {rootNode ? (
-          <EditablePageHeading
-            node={rootNode}
-            onEditTitle={(value, before, after) => handleTextInput(root, rootNode, value, before, after)}
-            onEnterTitle={() => {
-              const existingChildren = children(effectiveWorkspace, root)
-              const firstChild = existingChildren[0]
-              const rank = rankBetween(undefined, firstChild?.rank)
-              commit(
-                { op: 'createPlacement', parentPlacementId: root, rank, text: { text: '', marks: [] } },
-                { placementId: root, start: 0, end: 0, target: 'content' },
-              )
-            }}
-            onShiftEnterTitle={() => typing.current.boundary()}
-            onEditNote={(value, after) => handleNoteInput(root, rootNode, value, after)}
-          />
-        ) : (
-          <h1 className="sr-only">Home</h1>
-        )}
-        <div className={isBoardRoot ? 'outline board' : isTableRoot ? 'outline table' : 'outline'}>
-          {rootPlacement && <Board
-            derived={derived}
-            boardPlacement={rootPlacement}
-            baseDepth={0}
-            showCompleted={showCompleted}
-            includedIds={filteredIncludedIds}
-            mode={boardViewMode}
-            renderRow={renderRowStable}
-            view={boardView}
-            onAddChild={addChildStable}
-            onResizeColumn={resizeColumnStable}
-            onColumnDragStart={columnDragStartStable}
-            onCardBulletDragStart={cardBulletDragStartStable}
-            tableCallbacks={tableCallbacksStable}
-          />}
-        </div>
-        {filtered && filtered.rows.length === 0 && (
-          <div className="wf-empty-state" data-testid="search-empty-state">
-            <h2 className="wf-empty-state-title">No matching bullets</h2>
-            <p className="wf-empty-state-text">Try adjusting your query or clearing active filters.</p>
-            <button type="button" onClick={() => updateQuery('')}>Clear search</button>
-          </div>
-        )}
-        {!filtered && !isBoardRoot && !isTableRoot && rootNode && displayRows.length === 0 && (
-          <div className="wf-empty-state" data-testid="empty-page-state">
-            <p className="wf-empty-state-text">This page has no items yet.</p>
-          </div>
-        )}
-        {!isBoardRoot && !isTableRoot && !filtered && (
-          <button
-            type="button"
-            className="wf-add-child"
-            aria-label="Add bullet"
-            title="Add bullet"
-            onClick={() => addChild(root)}
-          >
-            <Icon name="plus" size={16} />
-          </button>
-        )}
-        {rootNode && (
-          <BacklinksPanel
-            nodeId={rootNode.id}
-            workspace={effectiveWorkspace}
-            nodes={effectiveNodes}
-            placementsById={derived.index.placements}
-            placementByNode={placementByNode}
-            prefetched={allBacklinksLoaded ? (backlinksByNode.get(rootNode.id) ?? EMPTY_BACKLINKS) : undefined}
-            onOpenSource={openBacklinkSource}
-            onZoom={go}
-            onEditBacklink={handleEditBacklink}
-          />
-        )}
-      </article>
-      {filtered && (() => {
-        const matchCount = filtered.hits.size
-        const completedMatches = filtered.rows.filter(
-          row => filtered.hits.has(row.placement.id) && Boolean(row.node.completedAt),
-        ).length
-        const mirroredMatches = filtered.rows.filter(
-          row => filtered.hits.has(row.placement.id) && (derived.occurrenceCounts.get(row.node.id) ?? 0) > 1,
-        ).length
-        return (
-          <div className="wf-search-summary" data-testid="search-summary" aria-live="polite">
-            <span>{matchCount} {matchCount === 1 ? 'Match' : 'Matches'}</span>
-            {(completedMatches > 0 || !showCompleted) && (
-              <>
-                <span className="wf-summary-sep" aria-hidden="true" />
-                <button
-                  type="button"
-                  className="wf-summary-completed"
-                  onClick={() => {
-                    const next = !showCompleted
-                    setShowCompleted(next)
-                    saveShowCompleted(next)
-                  }}
-                >
-                  {showCompleted ? `${completedMatches} completed` : 'Show completed'}
-                </button>
-              </>
-            )}
-            {mirroredMatches > 0 && (
-              <>
-                <span className="wf-summary-sep" aria-hidden="true" />
-                <span data-testid="search-summary-mirrors">
-                  {mirroredMatches} {mirroredMatches === 1 ? 'mirror' : 'mirrors'}
-                </span>
-              </>
-            )}
-          </div>
-        )
-      })()}
-      {picker && (
-        <InternalLinkPicker
-          query={picker}
-          activeIndex={activePickerIndex}
-          nodes={effectiveNodeList}
-          defaultParentLabel={defaultLinkParentLabel}
-          breadcrumbsFor={nodeId => {
-            const pId = placementByNode.get(nodeId)
-            const p = pId ? derived.index.placements.get(pId) : undefined
-            return buildBreadcrumbs(effectiveWorkspace, effectiveNodes, p?.parentPlacementId ?? null)
-          }}
-          onActive={index => setPicker(previous => previous ? { ...previous, active: index } : previous)}
-          onChoose={chooseReference}
-          onCreateInDefault={title => createAndLinkReference(title, defaultLinkParentId)}
-          onCreateInDestination={title => {
-            setCreateLinkDest({
-              placementId: picker.placementId,
-              nodeId: picker.nodeId,
-              tokenStart: picker.tokenStart,
-              tokenEnd: picker.tokenEnd,
-              title,
-            })
-            setPicker(null)
-          }}
-          onClose={() => setPicker(null)}
-        />
-      )}
-      {mirrorTrigger && (
-        <InlineMirrorPicker
-          query={mirrorTrigger.query}
-          rect={{ left: mirrorTrigger.rect.left, bottom: mirrorTrigger.rect.bottom }}
-          candidates={inlineMirrorCandidates}
-          activeIndex={activeMirrorIndex}
-          onActive={index => setMirrorTrigger(previous => previous ? { ...previous, active: index } : previous)}
-          onChoose={chooseInlineMirror}
-        />
-      )}
-      {slashTrigger && slashCommands.length > 0 && (
-        <SlashCommandMenu
-          rect={{ left: slashTrigger.rect.left, bottom: slashTrigger.rect.bottom }}
-          commands={slashCommands}
-          activeIndex={activeSlashIndex}
-          onActive={index => setSlashTrigger(previous => previous ? { ...previous, active: index } : previous)}
-          onChoose={executeSlashCommand}
-        />
-      )}
-      {dateSuggest && !datePicker && (
-        <DateSuggestionPopup
-          date={dateSuggest.date}
-          endDate={dateSuggest.endDate}
-          rect={{ left: dateSuggest.rect.left, bottom: dateSuggest.rect.bottom }}
-          onAccept={() => acceptDateSuggestion(dateSuggest)}
-          onOpenPicker={openDatePickerFromSuggestion}
-        />
-      )}
-      {datePicker && (
-        <DatePickerPopover
-          initialDate={datePicker.mode === 'insert' ? datePicker.initialDate : datePicker.mark.date}
-          initialEndDate={datePicker.mode === 'insert' ? datePicker.initialEndDate : datePicker.mark.endDate}
-          canRemove={datePicker.mode === 'edit'}
-          rect={datePicker.rect}
-          onConfirm={confirmDatePicker}
-          onRemove={
-            datePicker.mode === 'edit'
-              ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark)
-              : undefined
+            {renderPane(pane, idx, panes.length)}
+          </Fragment>
+        ))}
+      </div>
+    )}
+    {picker && (
+      <InternalLinkPicker
+        query={picker}
+        activeIndex={activePickerIndex}
+        nodes={effectiveNodeList}
+        defaultParentLabel={defaultLinkParentLabel}
+        breadcrumbsFor={nodeId => {
+          const pId = placementByNode.get(nodeId)
+          const p = pId ? derived.index.placements.get(pId) : undefined
+          return buildBreadcrumbs(effectiveWorkspace, effectiveNodes, p?.parentPlacementId ?? null)
+        }}
+        onActive={index => setPicker(previous => previous ? { ...previous, active: index } : previous)}
+        onChoose={chooseReference}
+        onCreateInDefault={title => createAndLinkReference(title, defaultLinkParentId)}
+        onCreateInDestination={title => {
+          setCreateLinkDest({
+            placementId: picker.placementId,
+            nodeId: picker.nodeId,
+            tokenStart: picker.tokenStart,
+            tokenEnd: picker.tokenEnd,
+            title,
+            target: picker.target,
+          })
+          setPicker(null)
+        }}
+        onClose={() => setPicker(null)}
+      />
+    )}
+    {mirrorTrigger && (
+      <InlineMirrorPicker
+        query={mirrorTrigger.query}
+        rect={{ left: mirrorTrigger.rect.left, bottom: mirrorTrigger.rect.bottom }}
+        candidates={inlineMirrorCandidates}
+        activeIndex={activeMirrorIndex}
+        onActive={index => setMirrorTrigger(previous => previous ? { ...previous, active: index } : previous)}
+        onChoose={chooseInlineMirror}
+      />
+    )}
+    {slashTrigger && slashCommands.length > 0 && (
+      <SlashCommandMenu
+        rect={{ left: slashTrigger.rect.left, bottom: slashTrigger.rect.bottom }}
+        commands={slashCommands}
+        activeIndex={activeSlashIndex}
+        onActive={index => setSlashTrigger(previous => previous ? { ...previous, active: index } : previous)}
+        onChoose={executeSlashCommand}
+      />
+    )}
+    {dateSuggest && !datePicker && (
+      <DateSuggestionPopup
+        date={dateSuggest.date}
+        endDate={dateSuggest.endDate}
+        dateFormat={activeDateFormat}
+        rect={{ left: dateSuggest.rect.left, bottom: dateSuggest.rect.bottom }}
+        onAccept={() => acceptDateSuggestion(dateSuggest)}
+        onOpenPicker={openDatePickerFromSuggestion}
+      />
+    )}
+    {datePicker && (
+      <DatePickerPopover
+        initialDate={datePicker.mode === 'insert' ? datePicker.initialDate : datePicker.mark.date}
+        initialEndDate={datePicker.mode === 'insert' ? datePicker.initialEndDate : datePicker.mark.endDate}
+        canRemove={datePicker.mode === 'edit'}
+        dateFormat={activeDateFormat}
+        weekStart={activeWeekStart}
+        foundDates={foundDates}
+        rect={datePicker.rect}
+        onConfirm={confirmDatePicker}
+        onRemove={
+          datePicker.mode === 'edit'
+            ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark)
+            : undefined
+        }
+        onChangeDateFormat={nextFormat => void handleUpdateSettings({ dateFormat: nextFormat })}
+        onOpenFormatSettings={() => {
+          setDatePicker(null)
+          setSettingsOpen(true)
+        }}
+        onJumpToFoundDate={targetPlacementId => {
+          setDatePicker(null)
+          go(targetPlacementId)
+        }}
+        onClose={reason => {
+          const returnPlacementId = datePicker.placementId
+          const returnOffset = datePicker.mode === 'insert' ? datePicker.tokenEnd : datePicker.mark.end
+          setDatePicker(null)
+          if (reason === 'escape') {
+            restoreCaret(returnPlacementId, returnOffset, returnOffset)
           }
-          onClose={reason => {
-            const returnPlacementId = datePicker.placementId
-            const returnOffset = datePicker.mode === 'insert' ? datePicker.tokenEnd : datePicker.mark.end
-            setDatePicker(null)
-            if (reason === 'escape') {
-              restoreCaret(returnPlacementId, returnOffset, returnOffset)
-            }
-          }}
-        />
-      )}
-      <MultiSelectMenu
-        count={selectedIds.size}
-        shortcutsOpen={shortcutsOpen}
-        onComplete={batchCompleteSelected}
-        onToggleBold={() => batchToggleFormat('bold')}
-        onIndent={batchIndentSelected}
-        onOutdent={batchOutdentSelected}
-        onConvertToCodeBlock={batchConvertToCodeBlock}
-        onSetLayoutMode={batchSetLayoutMode}
-        onMove={() => setBatchMoveOpen(true)}
-        onDuplicate={batchDuplicateSelected}
-        onExpandAll={batchExpandAllSelected}
-        onCollapseAll={batchCollapseAllSelected}
-        onExport={batchExportSelected}
-        onDelete={batchDeleteSelected}
-        onClear={clearSelection}
-      />
-      <SelectionToolbar
-        nodes={effectiveNodes}
-        linkTriggerToken={linkTriggerToken}
-        onFormat={applyFormat}
-        onLink={applyLinkSelection}
-        onSetNodeType={setNodeTypeFromToolbar}
-        onColor={applyColorSelection}
-      />
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        style={{ display: 'none' }}
-        data-testid="file-upload-input"
-        onChange={event => {
-          const files = Array.from(event.target.files ?? [])
-          event.target.value = ''
-          const nodeId = uploadTargetNodeIdRef.current
-          uploadTargetNodeIdRef.current = null
-          if (nodeId && files.length) void uploadFilesToNode(nodeId, files)
         }}
       />
-    </main>
+    )}
+    <MultiSelectMenu
+      count={selectedIds.size}
+      shortcutsOpen={shortcutsOpen}
+      onComplete={batchCompleteSelected}
+      onToggleBold={() => batchToggleFormat('bold')}
+      onIndent={batchIndentSelected}
+      onOutdent={batchOutdentSelected}
+      onConvertToCodeBlock={batchConvertToCodeBlock}
+      onSetLayoutMode={batchSetLayoutMode}
+      onMove={() => setBatchMoveOpen(true)}
+      onDuplicate={batchDuplicateSelected}
+      onExpandAll={batchExpandAllSelected}
+      onCollapseAll={batchCollapseAllSelected}
+      onExport={batchExportSelected}
+      onDelete={batchDeleteSelected}
+      onClear={clearSelection}
+    />
+    <SelectionToolbar
+      nodes={effectiveNodes}
+      linkTriggerToken={linkTriggerToken}
+      onFormat={applyFormat}
+      onLink={applyLinkSelection}
+      onSetNodeType={setNodeTypeFromToolbar}
+      onColor={applyColorSelection}
+    />
+    <input
+      ref={fileInputRef}
+      type="file"
+      multiple
+      style={{ display: 'none' }}
+      data-testid="file-upload-input"
+      onChange={event => {
+        const files = Array.from(event.target.files ?? [])
+        event.target.value = ''
+        const nodeId = uploadTargetNodeIdRef.current
+        uploadTargetNodeIdRef.current = null
+        if (nodeId && files.length) void uploadFilesToNode(nodeId, files)
+      }}
+    />
     {quickJumpOpen && (
       <QuickJumpModal
         workspace={effectiveWorkspace}
         nodes={effectiveNodes}
         starred={starred}
+        shortcuts={shortcuts}
         onJumpPlacement={placementId => go(placementId)}
         onOpenStarredSearch={openStarredSearch}
+        onOpenShortcut={handleOpenShortcut}
+        onSaveShortcut={handleSaveShortcut}
+        onDeleteShortcut={handleDeleteShortcut}
         onClose={() => setQuickJumpOpen(false)}
+      />
+    )}
+    {shortcutPrompt && (
+      <ShortcutPromptModal
+        title={shortcutPrompt.title}
+        initialCode={shortcutPrompt.initialCode}
+        existingId={shortcutPrompt.existingId}
+        onSave={code => handleSaveShortcut({
+          existingId: shortcutPrompt.existingId,
+          code,
+          targetType: shortcutPrompt.targetType,
+          placementId: shortcutPrompt.placementId,
+          query: shortcutPrompt.query,
+          label: shortcutPrompt.label,
+        })}
+        onDelete={shortcutPrompt.existingId ? handleDeleteShortcut : undefined}
+        onClose={() => setShortcutPrompt(null)}
       />
     )}
     {tagColorMenu && (
@@ -7740,7 +9612,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )}
     {linkPopover && (
       <LinkPopover
-        text={(effectiveNodeById(linkPopover.nodeId)?.text.text ?? '').slice(linkPopover.mark.start, linkPopover.mark.end)}
+        text={(
+          (linkPopover.target === 'note' || linkPopover.target === 'page-note'
+            ? effectiveNodeById(linkPopover.nodeId)?.note.text
+            : effectiveNodeById(linkPopover.nodeId)?.text.text) ?? ''
+        ).slice(linkPopover.mark.start, linkPopover.mark.end)}
         href={linkPopover.mark.href}
         rect={linkPopover.rect}
         onApply={handleApplyLinkPopover}

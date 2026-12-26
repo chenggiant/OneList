@@ -190,7 +190,7 @@ export function normalizeMarks(marks: Mark[], length: number): Mark[] {
   return result.sort((a, b) => a.start - b.start || a.end - b.end || a.kind.localeCompare(b.kind))
 }
 
-export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange): RichText {
+export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange, dateFormat?: string): RichText {
   const { start: changeStart, oldEnd: changeEnd, newEnd } = diffText(doc.text, newText, anchor)
   const delta = newText.length - doc.text.length
   const insertion = changeStart === changeEnd
@@ -219,8 +219,10 @@ export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange
       }
     }
     if (mark.kind === 'date') {
-      const expected = formatDateRange(mark.date, mark.endDate)
-      if (newText.slice(start, end) !== expected) return null
+      const oldRaw = doc.text.slice(mark.start, mark.end)
+      const newRaw = newText.slice(start, end)
+      const expected = formatDateRange(mark.date, mark.endDate, dateFormat)
+      if (newRaw !== oldRaw && newRaw !== expected && newRaw !== formatDateRange(mark.date, mark.endDate)) return null
     }
     return { ...mark, start, end }
   }).filter((mark): mark is Mark => mark !== null)
@@ -517,8 +519,9 @@ function replaceSpanWithMark(
     const end = mapOffset(mark.end)
     if (end <= start) continue
     if (mark.kind === 'date') {
-      const expected = formatDateRange(mark.date, mark.endDate)
-      if (newText.slice(start, end) !== expected) continue
+      const oldRaw = doc.text.slice(mark.start, mark.end)
+      const newRaw = newText.slice(start, end)
+      if (newRaw !== oldRaw && newRaw !== formatDateRange(mark.date, mark.endDate)) continue
     }
     if (mark.kind === 'reference') {
       const oldRaw = doc.text.slice(mark.start, mark.end)
@@ -906,9 +909,10 @@ export function insertDateMark(
   end: number,
   rawDate: string,
   rawEndDate?: string,
+  dateFormat?: string,
 ): { doc: RichText; caret: number; label: string } {
   const normalized = normalizeDateRange(rawDate, rawEndDate)
-  const label = formatDateRange(normalized.date, normalized.endDate)
+  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat)
   const from = Math.max(0, Math.min(start, doc.text.length))
   const to = Math.max(from, Math.min(end, doc.text.length))
   const before = doc.text.slice(0, from)
@@ -921,7 +925,7 @@ export function insertDateMark(
   const markEnd = markStart + label.length
   const replacement = lead + label + trail
   const newText = before + replacement + after
-  const adjusted = applyTextEdit(doc, newText, { start: from, end: to })
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat)
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'date') return true
     return mark.end <= markStart || mark.start >= markEnd
@@ -943,13 +947,14 @@ export function replaceDateMark(
   target: Extract<Mark, { kind: 'date' }>,
   rawDate: string,
   rawEndDate?: string,
+  dateFormat?: string,
 ): { doc: RichText; caret: number; label: string } {
   const normalized = normalizeDateRange(rawDate, rawEndDate)
-  const label = formatDateRange(normalized.date, normalized.endDate)
+  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat)
   const from = Math.max(0, Math.min(target.start, doc.text.length))
   const to = Math.max(from, Math.min(target.end, doc.text.length))
   const newText = doc.text.slice(0, from) + label + doc.text.slice(to)
-  const adjusted = applyTextEdit(doc, newText)
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat)
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'date') return true
     return mark.end <= from || mark.start >= from + label.length
@@ -964,6 +969,23 @@ export function replaceDateMark(
     caret: from + label.length,
     label,
   }
+}
+
+export function reformatDocDates(doc: RichText, dateFormat?: string): RichText {
+  const dateMarks = doc.marks
+    .filter((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
+    .sort((a, b) => b.start - a.start)
+  if (!dateMarks.length) return doc
+  let current = doc
+  let changed = false
+  for (const mark of dateMarks) {
+    const nextLabel = formatDateRange(mark.date, mark.endDate, dateFormat)
+    const raw = current.text.slice(mark.start, mark.end)
+    if (raw === nextLabel) continue
+    changed = true
+    current = replaceDateMark(current, mark, mark.date, mark.endDate, dateFormat).doc
+  }
+  return changed ? current : doc
 }
 
 export function removeDateMark(

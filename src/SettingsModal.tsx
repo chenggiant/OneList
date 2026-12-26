@@ -1,4 +1,5 @@
 import type { AppSettings } from './domain'
+import { DATE_FORMAT_PRESETS, DEFAULT_DATE_FORMAT } from './dates'
 import { Icon } from './icons'
 import { ModalFrame } from './Modal'
 
@@ -30,6 +31,9 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
   const theme = settings.theme ?? 'light'
   const font = settings.font ?? 'sans'
   const density = settings.density ?? 'default'
+  const dateFormat = settings.dateFormat ?? DEFAULT_DATE_FORMAT
+  const weekStart = settings.weekStart ?? 'sunday'
+  const imageThumbSize = settings.imageThumbnailSize ?? settings.imageThumbSize ?? 'big'
 
   return (
     <ModalFrame
@@ -124,6 +128,70 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
               )
             })}
           </div>
+        </section>
+
+        <section className="wf-settings-group" aria-labelledby="settings-dates-label">
+          <div className="wf-settings-label-row">
+            <span id="settings-dates-label" className="wf-settings-label">Dates</span>
+            <span className="wf-settings-desc">Customize how date tags are displayed and which day starts each week.</span>
+          </div>
+          <div className="wf-settings-profile-grid">
+            <label className="wf-settings-field" htmlFor="setting-date-format">
+              <span className="wf-settings-field-label">Date format</span>
+              <select
+                id="setting-date-format"
+                className="wf-settings-input wf-settings-select"
+                data-testid="setting-date-format"
+                aria-label="Date format"
+                value={dateFormat}
+                onChange={(event) => onUpdate({ dateFormat: event.target.value })}
+              >
+                {DATE_FORMAT_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.label} ({preset.example})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="wf-settings-field" htmlFor="setting-week-start">
+              <span className="wf-settings-field-label">Week start</span>
+              <select
+                id="setting-week-start"
+                className="wf-settings-input wf-settings-select"
+                data-testid="setting-week-start"
+                aria-label="Week start"
+                value={weekStart}
+                onChange={(event) => onUpdate({ weekStart: event.target.value as 'sunday' | 'monday' })}
+              >
+                <option value="sunday">Sunday</option>
+                <option value="monday">Monday</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section className="wf-settings-group" aria-labelledby="settings-images-label">
+          <div className="wf-settings-label-row">
+            <span id="settings-images-label" className="wf-settings-label">Images</span>
+            <span className="wf-settings-desc">Choose the default thumbnail size for uploaded images.</span>
+          </div>
+          <label className="wf-settings-field" htmlFor="setting-image-thumbnail-size">
+            <span className="wf-settings-field-label">Default image size</span>
+            <select
+              id="setting-image-thumbnail-size"
+              className="wf-settings-input wf-settings-select"
+              data-testid="setting-image-thumbnail-size"
+              aria-label="Default image size"
+              value={imageThumbSize}
+              onChange={(event) => {
+                const value = event.target.value as 'big' | 'small'
+                onUpdate({ imageThumbnailSize: value, imageThumbSize: value })
+              }}
+            >
+              <option value="big">Big (480px)</option>
+              <option value="small">Small (200px)</option>
+            </select>
+          </label>
         </section>
 
         <section className="wf-settings-group" aria-labelledby="settings-profile-label">

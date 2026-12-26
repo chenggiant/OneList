@@ -1,14 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  buildCalendarMonth,
   dateQuery,
   dateRangeHasMonth,
   dateRangeHasWeekday,
   dateRangesOverlap,
   formatDateRange,
+  formatDateWithPattern,
   parseDateInput,
   parseNumericDate,
   parseSingleDateExpression,
+  weekdayHeaders,
 } from '../src/dates.ts'
 import { parseQuery, searchRows } from '../src/search.ts'
 
@@ -240,4 +243,67 @@ test('semantic date search matches Workflowy behavior for months, month+day, yea
   assert.equal(nonRange.tokens.length, 4)
   assert.equal(nonRange.tokens[0].kind, 'date')
   assert.deepEqual(nonRange.text, ['to', 'do', 'list'])
+})
+
+test('custom date formats and weekStart preference (sunday vs monday) sync across formatting, calendar, and search', () => {
+  // Custom date format presets (GAP-06-07)
+  assert.equal(formatDateWithPattern('2026-12-25'), '2026-12-25')
+  assert.equal(formatDateWithPattern('2026-12-25', 'YYYY-MM-DD'), '2026-12-25')
+  assert.equal(formatDateWithPattern('2026-12-25', 'MMM D, YYYY'), 'Dec 25, 2026')
+  assert.equal(formatDateWithPattern('2026-12-25', 'ddd, MMM D, YYYY'), 'Fri, Dec 25, 2026')
+  assert.equal(formatDateWithPattern('2026-12-25', 'MM/DD/YYYY'), '12/25/2026')
+  assert.equal(formatDateWithPattern('2026-12-25', 'DD/MM/YYYY'), '25/12/2026')
+  assert.equal(
+    formatDateRange('2026-12-25', '2026-12-30', 'MMM D, YYYY'),
+    'Dec 25, 2026 - Dec 30, 2026',
+  )
+
+  // Week start preference (GAP-06-08): Sunday 2026-12-27
+  const sundayAnchor = new Date(2026, 11, 27)
+  assert.deepEqual(weekdayHeaders('sunday'), ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'])
+  assert.deepEqual(weekdayHeaders('monday'), ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'])
+
+  assert.deepEqual(parseSingleDateExpression('this week', sundayAnchor, 'sunday'), {
+    date: '2026-12-27',
+    endDate: '2027-01-02',
+  })
+  assert.deepEqual(parseSingleDateExpression('this week', sundayAnchor, 'monday'), {
+    date: '2026-12-21',
+    endDate: '2026-12-27',
+  })
+  assert.deepEqual(parseSingleDateExpression('next week', sundayAnchor, 'monday'), {
+    date: '2026-12-28',
+    endDate: '2027-01-03',
+  })
+  assert.deepEqual(parseSingleDateExpression('last week', sundayAnchor, 'monday'), {
+    date: '2026-12-14',
+    endDate: '2026-12-20',
+  })
+
+  // Calendar grid leading day aligns with weekStart (Dec 2026 starts on Tuesday Dec 1)
+  const sunGrid = buildCalendarMonth(2026, 11, sundayAnchor, 'sunday')
+  const monGrid = buildCalendarMonth(2026, 11, sundayAnchor, 'monday')
+  assert.equal(sunGrid[0].iso, '2026-11-29') // Sunday
+  assert.equal(monGrid[0].iso, '2026-11-30') // Monday
+
+  // Search `this week` honors weekStart
+  const nodes = [
+    makeDateNode('d-mon', 'Task Mon 2026-12-21', [{ kind: 'date', start: 9, end: 19, date: '2026-12-21' }]),
+    makeDateNode('d-sun', 'Task Sun 2026-12-27', [{ kind: 'date', start: 9, end: 19, date: '2026-12-27' }]),
+    makeDateNode('d-next-mon', 'Task Next Mon 2026-12-28', [{ kind: 'date', start: 14, end: 24, date: '2026-12-28' }]),
+  ]
+  const workspace = {
+    version: 2,
+    rootPlacementId: 'home',
+    nodes,
+    placements: [
+      makePlacement('home', null, null, 'a'),
+      makePlacement('p-mon', 'home', 'd-mon', 'a'),
+      makePlacement('p-sun', 'home', 'd-sun', 'b'),
+      makePlacement('p-next-mon', 'home', 'd-next-mon', 'c'),
+    ],
+    edges: [],
+  }
+  assert.deepEqual([...searchRows(workspace, 'home', 'this week', { now: sundayAnchor, weekStart: 'sunday' }).hits], ['p-sun', 'p-next-mon'])
+  assert.deepEqual([...searchRows(workspace, 'home', 'this week', { now: sundayAnchor, weekStart: 'monday' }).hits], ['p-mon', 'p-sun'])
 })

@@ -52,6 +52,8 @@ export type AppSettings = {
   dateFormat?: string
   weekStart?: 'sunday' | 'monday'
   imageThumbSize?: 'big' | 'small'
+  imageThumbnailSize?: 'big' | 'small'
+  sidebarOpen?: 'true' | 'false'
   userName?: string
   userEmail?: string
   userInitials?: string
@@ -118,7 +120,27 @@ export type StarredItem = {
   placementId: PlacementId | null
   query: string
   label: string
+  rank?: number
   createdAt: string
+}
+export type ShortcutTargetType = 'placement' | 'search'
+export type ShortcutItem = {
+  id: string
+  code: string
+  targetType: ShortcutTargetType
+  placementId: PlacementId | null
+  query: string | null
+  label: string
+  createdAt: string
+}
+export type FoundDateItem = {
+  placementId: PlacementId
+  nodeId: NodeId
+  title: string
+  date: string
+  endDate?: string | null
+  source: 'title' | 'note'
+  completed: boolean
 }
 export type WorkspaceDelta = {
   nodes: { upsert: Node[]; delete: NodeId[] }

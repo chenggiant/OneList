@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { LayoutMode, Node, NodeId, PlacementId, TextColorId } from '../domain'
-import { restoreCaret, selectionOffset } from '../caret'
+import { restoreCaret, restoreNoteCaret, selectionOffset } from '../caret'
 import { Icon } from '../icons'
+import { textareaCaretRect } from './NoteEditor'
 import {
   activeColorInRange,
   activeLinkInRange,
@@ -12,11 +13,14 @@ import {
   type FormatKind,
 } from './richText'
 
+export type ToolbarSelectionTarget = 'content' | 'note' | 'page-title' | 'page-note'
+
 export type ToolbarSelection = {
   placementId: PlacementId
   nodeId: NodeId
   start: number
   end: number
+  target?: ToolbarSelectionTarget
 }
 
 type FloatingSelection = ToolbarSelection & {
@@ -70,6 +74,20 @@ function writeLastColorStyle(style: LastColorStyle) {
   } catch { /* ignore storage errors */ }
 }
 
+function elementSelectionOffset(container: HTMLElement, selection: Selection): { start: number; end: number } {
+  if (!selection.rangeCount || !selection.anchorNode || !selection.focusNode) return { start: 0, end: 0 }
+  if (!container.contains(selection.anchorNode) || !container.contains(selection.focusNode)) return { start: 0, end: 0 }
+  const offset = (node: globalThis.Node, at: number) => {
+    const range = document.createRange()
+    range.selectNodeContents(container)
+    range.setEnd(node, at)
+    return range.toString().length
+  }
+  const a = offset(selection.anchorNode, selection.anchorOffset)
+  const b = offset(selection.focusNode, selection.focusOffset)
+  return { start: Math.min(a, b), end: Math.max(a, b) }
+}
+
 function round(value: number) {
   return Math.round(value)
 }
@@ -99,33 +117,92 @@ export function SelectionToolbar({
   function readSelection(): FloatingSelection | null {
     const active = document.activeElement
     if (active instanceof HTMLElement && toolbarRef.current?.contains(active)) return null
+
+    // 1. Check active <textarea data-testid="node-note"> selection
+    if (active instanceof HTMLTextAreaElement && active.dataset.testid === 'node-note') {
+      const start = active.selectionStart ?? 0
+      const end = active.selectionEnd ?? 0
+      if (end > start) {
+        const placementId = active.dataset.notePlacementId ?? active.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId
+        const nodeId = active.dataset.noteNodeId ?? active.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId
+        if (placementId && nodeId) {
+          const startRect = textareaCaretRect(active, start)
+          const endRect = textareaCaretRect(active, end)
+          const sameLine = Math.abs(startRect.top - endRect.top) < 8
+          const centerX = sameLine
+            ? round((startRect.left + endRect.left) / 2)
+            : round(active.getBoundingClientRect().left + active.clientWidth / 2)
+          return {
+            placementId: placementId as PlacementId,
+            nodeId: nodeId as NodeId,
+            start,
+            end,
+            target: 'note',
+            centerX,
+            rectTop: round(Math.min(startRect.top, endRect.top)),
+            rectBottom: round(Math.max(startRect.bottom, endRect.bottom)),
+          }
+        }
+      }
+    }
+
+    // 2. Check contentEditable selections (node-content, zoomed page-title, zoomed page-note)
     const domSelection = window.getSelection()
     if (!domSelection || domSelection.rangeCount === 0 || domSelection.isCollapsed) return null
     const range = domSelection.getRangeAt(0)
     const anchor = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement
     const focus = range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement
+
     const content = anchor?.closest<HTMLElement>('[data-testid="node-content"]')
-    if (!content || content !== focus?.closest<HTMLElement>('[data-testid="node-content"]')) return null
-    const row = content.closest<HTMLElement>('[data-placement-id]')
-    if (row?.dataset.nodeType === 'code-block') return null
-    const placementId = row?.dataset.placementId
-    const nodeId = row?.dataset.nodeId
-    if (!placementId || !nodeId) return null
-    const offsets = selectionOffset()
-    if (offsets.end <= offsets.start) return null
-    const rect = range.getBoundingClientRect()
-    const fallback = content.getBoundingClientRect()
-    const box = rect.width || rect.height ? rect : fallback
-    const centerX = round(box.left + box.width / 2)
-    return {
-      placementId: placementId as PlacementId,
-      nodeId: nodeId as NodeId,
-      start: offsets.start,
-      end: offsets.end,
-      centerX,
-      rectTop: round(box.top),
-      rectBottom: round(box.bottom),
+    if (content && content === focus?.closest<HTMLElement>('[data-testid="node-content"]')) {
+      const row = content.closest<HTMLElement>('[data-placement-id]')
+      if (row?.dataset.nodeType === 'code-block') return null
+      const placementId = row?.dataset.placementId
+      const nodeId = row?.dataset.nodeId
+      if (!placementId || !nodeId) return null
+      const offsets = selectionOffset()
+      if (offsets.end <= offsets.start) return null
+      const rect = range.getBoundingClientRect()
+      const fallback = content.getBoundingClientRect()
+      const box = rect.width || rect.height ? rect : fallback
+      const centerX = round(box.left + box.width / 2)
+      return {
+        placementId: placementId as PlacementId,
+        nodeId: nodeId as NodeId,
+        start: offsets.start,
+        end: offsets.end,
+        target: 'content',
+        centerX,
+        rectTop: round(box.top),
+        rectBottom: round(box.bottom),
+      }
     }
+
+    const pageEl = anchor?.closest<HTMLElement>('[data-testid="page-title"], [data-testid="page-note"], .wf-page-title, .wf-page-note')
+    if (pageEl && pageEl === focus?.closest<HTMLElement>('[data-testid="page-title"], [data-testid="page-note"], .wf-page-title, .wf-page-note')) {
+      const host = pageEl.dataset.placementId ? pageEl : pageEl.closest<HTMLElement>('[data-placement-id]')
+      const placementId = pageEl.dataset.placementId ?? host?.dataset.placementId
+      const nodeId = pageEl.dataset.nodeId ?? host?.dataset.nodeId
+      if (!placementId || !nodeId) return null
+      const offsets = elementSelectionOffset(pageEl, domSelection)
+      if (offsets.end <= offsets.start) return null
+      const isPageNote = pageEl.dataset.testid === 'page-note' || pageEl.classList.contains('wf-page-note')
+      const rect = range.getBoundingClientRect()
+      const fallback = pageEl.getBoundingClientRect()
+      const box = rect.width || rect.height ? rect : fallback
+      return {
+        placementId: placementId as PlacementId,
+        nodeId: nodeId as NodeId,
+        start: offsets.start,
+        end: offsets.end,
+        target: isPageNote ? 'page-note' : 'page-title',
+        centerX: round(box.left + box.width / 2),
+        rectTop: round(box.top),
+        rectBottom: round(box.bottom),
+      }
+    }
+
+    return null
   }
 
   useEffect(() => {
@@ -143,6 +220,7 @@ export function SelectionToolbar({
         if (previous
           && previous.placementId === next.placementId
           && previous.nodeId === next.nodeId
+          && previous.target === next.target
           && previous.start === next.start
           && previous.end === next.end
           && previous.centerX === next.centerX
@@ -152,10 +230,16 @@ export function SelectionToolbar({
       })
     }
     document.addEventListener('selectionchange', sync)
+    document.addEventListener('select', sync, true)
+    document.addEventListener('mouseup', sync, true)
+    document.addEventListener('keyup', sync, true)
     window.addEventListener('resize', sync)
     window.addEventListener('scroll', sync, true)
     return () => {
       document.removeEventListener('selectionchange', sync)
+      document.removeEventListener('select', sync, true)
+      document.removeEventListener('mouseup', sync, true)
+      document.removeEventListener('keyup', sync, true)
       window.removeEventListener('resize', sync)
       window.removeEventListener('scroll', sync, true)
     }
@@ -206,8 +290,10 @@ export function SelectionToolbar({
     const fresh = readSelection() ?? selection
     if (!fresh) return
     const node = nodes.get(fresh.nodeId)
-    if (node?.layoutMode === 'code') return
-    const existing = node ? activeLinkInRange(node.text, fresh.start, fresh.end) : null
+    const isNoteTarget = fresh.target === 'note' || fresh.target === 'page-note'
+    if (!isNoteTarget && node?.layoutMode === 'code') return
+    const targetDoc = isNoteTarget ? node?.note : node?.text
+    const existing = targetDoc ? activeLinkInRange(targetDoc, fresh.start, fresh.end) : null
     setSelection(fresh)
     setColorOpen(false)
     setUrl(existing?.href ?? '')
@@ -226,15 +312,17 @@ export function SelectionToolbar({
   if (!selection) return null
 
   const activeNode = nodes.get(selection.nodeId)
+  const isNoteTarget = selection.target === 'note' || selection.target === 'page-note'
+  const activeDoc = isNoteTarget ? activeNode?.note : activeNode?.text
   const layoutMode = activeNode?.layoutMode ?? 'list'
-  const isBold = activeNode ? hasActiveFormat(activeNode.text, 'bold', selection.start, selection.end) : false
-  const isItalic = activeNode ? hasActiveFormat(activeNode.text, 'italic', selection.start, selection.end) : false
-  const isUnderline = activeNode ? hasActiveFormat(activeNode.text, 'underline', selection.start, selection.end) : false
-  const isStrike = activeNode ? hasActiveFormat(activeNode.text, 'strike', selection.start, selection.end) : false
-  const isCode = activeNode ? hasActiveFormat(activeNode.text, 'code', selection.start, selection.end) : false
-  const existingLink = activeNode ? activeLinkInRange(activeNode.text, selection.start, selection.end) : null
-  const activeTextColor = activeNode ? activeColorInRange(activeNode.text, 'color', selection.start, selection.end) : null
-  const activeHighlightColor = activeNode ? activeColorInRange(activeNode.text, 'highlight', selection.start, selection.end) : null
+  const isBold = activeDoc ? hasActiveFormat(activeDoc, 'bold', selection.start, selection.end) : false
+  const isItalic = activeDoc ? hasActiveFormat(activeDoc, 'italic', selection.start, selection.end) : false
+  const isUnderline = activeDoc ? hasActiveFormat(activeDoc, 'underline', selection.start, selection.end) : false
+  const isStrike = activeDoc ? hasActiveFormat(activeDoc, 'strike', selection.start, selection.end) : false
+  const isCode = activeDoc ? hasActiveFormat(activeDoc, 'code', selection.start, selection.end) : false
+  const existingLink = activeDoc ? activeLinkInRange(activeDoc, selection.start, selection.end) : null
+  const activeTextColor = activeDoc ? activeColorInRange(activeDoc, 'color', selection.start, selection.end) : null
+  const activeHighlightColor = activeDoc ? activeColorInRange(activeDoc, 'highlight', selection.start, selection.end) : null
 
   function keepSelection(event: MouseEvent) {
     event.preventDefault()
@@ -271,7 +359,8 @@ export function SelectionToolbar({
     const fresh = readSelection() ?? selection
     if (!fresh || !onColor) return
     setSelection(fresh)
-    const current = activeNode ? activeColorInRange(activeNode.text, lastColorStyle.kind, fresh.start, fresh.end) : null
+    const targetDoc = (fresh.target === 'note' || fresh.target === 'page-note') ? activeNode?.note : activeNode?.text
+    const current = targetDoc ? activeColorInRange(targetDoc, lastColorStyle.kind, fresh.start, fresh.end) : null
     const nextColor = current === lastColorStyle.color ? null : lastColorStyle.color
     onColor(fresh, lastColorStyle.kind, nextColor)
   }
@@ -289,12 +378,21 @@ export function SelectionToolbar({
     const fresh = readSelection() ?? selection
     if (!fresh) return
     const node = nodes.get(fresh.nodeId)
-    const currentLink = node ? activeLinkInRange(node.text, fresh.start, fresh.end) : null
+    const targetDoc = (fresh.target === 'note' || fresh.target === 'page-note') ? node?.note : node?.text
+    const currentLink = targetDoc ? activeLinkInRange(targetDoc, fresh.start, fresh.end) : null
     setSelection(fresh)
     setColorOpen(false)
     setUrl(currentLink?.href ?? '')
     setLinkOpen(previous => !previous)
     setError('')
+  }
+
+  function restoreTargetSelection(target: FloatingSelection, start: number, end: number) {
+    if (target.target === 'note') {
+      restoreNoteCaret(target.placementId, start, end)
+    } else if (!target.target || target.target === 'content') {
+      restoreCaret(target.placementId, start, end)
+    }
   }
 
   function closeLinkForm(restore = true) {
@@ -303,7 +401,7 @@ export function SelectionToolbar({
     setUrl('')
     setError('')
     if (restore && target) {
-      restoreCaret(target.placementId, target.start, target.end)
+      restoreTargetSelection(target, target.start, target.end)
     }
   }
 
@@ -318,7 +416,7 @@ export function SelectionToolbar({
       setSelection(null)
       setUrl('')
       setError('')
-      restoreCaret(target.placementId, target.end, target.end)
+      restoreTargetSelection(target, target.end, target.end)
       return
     }
     const href = safeHref(trimmed)
@@ -331,7 +429,7 @@ export function SelectionToolbar({
     setSelection(null)
     setUrl('')
     setError('')
-    restoreCaret(target.placementId, target.end, target.end)
+    restoreTargetSelection(target, target.end, target.end)
   }
 
   function handleUnlink() {
@@ -342,7 +440,7 @@ export function SelectionToolbar({
     setSelection(null)
     setUrl('')
     setError('')
-    restoreCaret(target.placementId, target.start, target.end)
+    restoreTargetSelection(target, target.start, target.end)
   }
 
   const requiredAbove = linkOpen ? 160 : colorOpen ? 175 : 54
@@ -368,70 +466,74 @@ export function SelectionToolbar({
       style={positionStyle}
     >
       <div className="selection-toolbar-buttons">
-        <button
-          type="button"
-          className={layoutMode === 'h1' ? 'active' : undefined}
-          aria-pressed={layoutMode === 'h1'}
-          aria-label="Heading 1"
-          title={`Heading 1 (${shortcutLabel('⌥⌘1', 'Alt+Ctrl+1')})`}
-          data-testid="toolbar-type-h1"
-          onMouseDown={keepSelection}
-          onClick={() => applyNodeType('h1')}
-        >
-          <span className="wf-tb-type-label">H1</span>
-        </button>
-        <button
-          type="button"
-          className={layoutMode === 'h2' ? 'active' : undefined}
-          aria-pressed={layoutMode === 'h2'}
-          aria-label="Heading 2"
-          title={`Heading 2 (${shortcutLabel('⌥⌘2', 'Alt+Ctrl+2')})`}
-          data-testid="toolbar-type-h2"
-          onMouseDown={keepSelection}
-          onClick={() => applyNodeType('h2')}
-        >
-          <span className="wf-tb-type-label">H2</span>
-        </button>
-        <button
-          type="button"
-          className={layoutMode === 'h3' ? 'active' : undefined}
-          aria-pressed={layoutMode === 'h3'}
-          aria-label="Heading 3"
-          title={`Heading 3 (${shortcutLabel('⌥⌘3', 'Alt+Ctrl+3')})`}
-          data-testid="toolbar-type-h3"
-          onMouseDown={keepSelection}
-          onClick={() => applyNodeType('h3')}
-        >
-          <span className="wf-tb-type-label">H3</span>
-        </button>
-        <button
-          type="button"
-          className={layoutMode === 'paragraph' ? 'active' : undefined}
-          aria-pressed={layoutMode === 'paragraph'}
-          aria-label="Paragraph"
-          title={`Paragraph (${shortcutLabel('⌥⌘4', 'Alt+Ctrl+4')})`}
-          data-testid="toolbar-type-paragraph"
-          onMouseDown={keepSelection}
-          onClick={() => applyNodeType('paragraph')}
-        >
-          ¶
-        </button>
-        <button
-          type="button"
-          className={layoutMode === 'todo' ? 'active' : undefined}
-          aria-pressed={layoutMode === 'todo'}
-          aria-label="To-do"
-          title={`To-do (${shortcutLabel('⌥⌘8', 'Alt+Ctrl+8')})`}
-          data-testid="toolbar-type-todo"
-          onMouseDown={keepSelection}
-          onClick={() => applyNodeType('todo')}
-        >
-          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5" />
-            <path d="M5.25 8.25 7.25 10.25 11 6" />
-          </svg>
-        </button>
-        <span className="selection-toolbar-sep" aria-hidden="true" />
+        {!isNoteTarget && (
+          <>
+            <button
+              type="button"
+              className={layoutMode === 'h1' ? 'active' : undefined}
+              aria-pressed={layoutMode === 'h1'}
+              aria-label="Heading 1"
+              title={`Heading 1 (${shortcutLabel('⌥⌘1', 'Alt+Ctrl+1')})`}
+              data-testid="toolbar-type-h1"
+              onMouseDown={keepSelection}
+              onClick={() => applyNodeType('h1')}
+            >
+              <span className="wf-tb-type-label">H1</span>
+            </button>
+            <button
+              type="button"
+              className={layoutMode === 'h2' ? 'active' : undefined}
+              aria-pressed={layoutMode === 'h2'}
+              aria-label="Heading 2"
+              title={`Heading 2 (${shortcutLabel('⌥⌘2', 'Alt+Ctrl+2')})`}
+              data-testid="toolbar-type-h2"
+              onMouseDown={keepSelection}
+              onClick={() => applyNodeType('h2')}
+            >
+              <span className="wf-tb-type-label">H2</span>
+            </button>
+            <button
+              type="button"
+              className={layoutMode === 'h3' ? 'active' : undefined}
+              aria-pressed={layoutMode === 'h3'}
+              aria-label="Heading 3"
+              title={`Heading 3 (${shortcutLabel('⌥⌘3', 'Alt+Ctrl+3')})`}
+              data-testid="toolbar-type-h3"
+              onMouseDown={keepSelection}
+              onClick={() => applyNodeType('h3')}
+            >
+              <span className="wf-tb-type-label">H3</span>
+            </button>
+            <button
+              type="button"
+              className={layoutMode === 'paragraph' ? 'active' : undefined}
+              aria-pressed={layoutMode === 'paragraph'}
+              aria-label="Paragraph"
+              title={`Paragraph (${shortcutLabel('⌥⌘4', 'Alt+Ctrl+4')})`}
+              data-testid="toolbar-type-paragraph"
+              onMouseDown={keepSelection}
+              onClick={() => applyNodeType('paragraph')}
+            >
+              ¶
+            </button>
+            <button
+              type="button"
+              className={layoutMode === 'todo' ? 'active' : undefined}
+              aria-pressed={layoutMode === 'todo'}
+              aria-label="To-do"
+              title={`To-do (${shortcutLabel('⌥⌘8', 'Alt+Ctrl+8')})`}
+              data-testid="toolbar-type-todo"
+              onMouseDown={keepSelection}
+              onClick={() => applyNodeType('todo')}
+            >
+              <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5" />
+                <path d="M5.25 8.25 7.25 10.25 11 6" />
+              </svg>
+            </button>
+            <span className="selection-toolbar-sep" aria-hidden="true" />
+          </>
+        )}
         <button
           type="button"
           className={isBold ? 'active' : undefined}

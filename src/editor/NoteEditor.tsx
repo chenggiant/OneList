@@ -1,9 +1,18 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from 'react'
+import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
 import { extractTokens, type Query } from '../search'
+import { linkQuery, type LinkQueryState } from './PlainTextEditor'
+import { buildPreviewNodes, previewToReact } from './RichPreview'
+import { normalizeMarks, type FormatKind } from './richText'
 
 type Props = {
   placementId: string
+  nodeId?: NodeId
   text: string
+  doc?: RichText
+  nodes?: ReadonlyMap<NodeId, Node>
+  placementByNode?: ReadonlyMap<NodeId, PlacementId>
+  dateFormat?: string
   searchQuery?: Query
   tagColors?: ReadonlyMap<string, string>
   onChange: (value: string, after: { start: number; end: number }) => void
@@ -12,11 +21,67 @@ type Props = {
   onBlur?: () => void
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
+  onNavigateLink?: (nodeId: NodeId) => void
+  onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
+  onFormat?: (kind: FormatKind, range: { start: number; end: number }) => void
+  onColorLast?: (range: { start: number; end: number }) => void
+  onRequestLink?: (range: { start: number; end: number }) => void
+  onLinkQuery?: (state: LinkQueryState | null) => void
+  onSuggest?: (text: string, caret: number, rect: { left: number; bottom: number } | null) => void
+  onPasteText?: (text: string, selection: { start: number; end: number }) => boolean
+  onKeyDownExtra?: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean
 }
+
+const EMPTY_NODES = new Map<NodeId, Node>()
 
 function resize(textarea: HTMLTextAreaElement) {
   textarea.style.height = 'auto'
   textarea.style.height = `${textarea.scrollHeight}px`
+}
+
+export function textareaCaretRect(
+  textarea: HTMLTextAreaElement,
+  offset: number,
+): { left: number; top: number; bottom: number; right: number; width: number; height: number } {
+  const rect = textarea.getBoundingClientRect()
+  const style = getComputedStyle(textarea)
+  const lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 13) * 1.45
+  const mirror = document.createElement('div')
+  mirror.style.position = 'fixed'
+  mirror.style.visibility = 'hidden'
+  mirror.style.pointerEvents = 'none'
+  mirror.style.left = `${rect.left}px`
+  mirror.style.top = `${rect.top}px`
+  mirror.style.width = `${textarea.clientWidth}px`
+  mirror.style.boxSizing = style.boxSizing
+  mirror.style.padding = style.padding
+  mirror.style.border = style.border
+  mirror.style.font = style.font
+  mirror.style.letterSpacing = style.letterSpacing
+  mirror.style.lineHeight = style.lineHeight
+  mirror.style.whiteSpace = 'pre-wrap'
+  mirror.style.wordBreak = style.wordBreak
+  mirror.style.overflowWrap = style.overflowWrap
+  const clamped = Math.max(0, Math.min(offset, textarea.value.length))
+  const before = document.createTextNode(textarea.value.slice(0, clamped))
+  const marker = document.createElement('span')
+  marker.textContent = '\u200b'
+  const after = document.createTextNode(textarea.value.slice(clamped))
+  mirror.append(before, marker, after)
+  document.body.appendChild(mirror)
+  const markerRect = marker.getBoundingClientRect()
+  mirror.remove()
+  const top = markerRect.top - textarea.scrollTop
+  const bottom = Math.max(top + lineHeight, markerRect.bottom - textarea.scrollTop)
+  const left = markerRect.left - textarea.scrollLeft
+  return {
+    left,
+    top,
+    bottom,
+    right: left + 1,
+    width: 1,
+    height: bottom - top,
+  }
 }
 
 function isTextareaCaretOnVisualEdge(textarea: HTMLTextAreaElement, offset: number, edge: 'first' | 'last'): boolean {
@@ -59,111 +124,111 @@ function isTextareaCaretOnVisualEdge(textarea: HTMLTextAreaElement, offset: numb
   return markerBottom >= totalHeight - padBottom - lineHeight * 0.65
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function renderNotePreview(
-  text: string,
-  searchQuery: Query | undefined,
-  onToggleTag: ((token: string) => void) | undefined,
-  tagColors: ReadonlyMap<string, string> | undefined,
-  onOpenTagColor: ((tag: string, rect: { left: number; bottom: number }) => void) | undefined,
-): ReactNode[] | null {
-  if (!text) return null
-  const extracted = text.includes('#') || text.includes('@') ? extractTokens(text) : null
-  const tokens = extracted?.tokens ?? []
-  const textTerms = searchQuery ? [...searchQuery.text, ...(searchQuery.noteText ?? [])] : []
-  if (!tokens.length && !textTerms.length) return null
-
-  const spans: Array<{
-    start: number
-    end: number
-    kind: 'tag' | 'mention' | 'text'
-    raw: string
-    matched: boolean
-  }> = []
-
-  for (const token of tokens) {
-    const matched = Boolean(
-      (token.kind === 'tag' && searchQuery?.tags.includes(token.normalized))
-      || (token.kind === 'mention' && searchQuery?.mentions.includes(token.normalized))
-      || textTerms.some(term => token.raw.toLowerCase().includes(term)),
+function buildNoteDisplayDoc(text: string, doc: RichText | undefined): RichText {
+  const baseMarks = doc && doc.text === text ? doc.marks : []
+  const hasTags = text.includes('#') || text.includes('@')
+  if (!hasTags) return { text, marks: baseMarks }
+  const extracted = extractTokens(text)
+  if (!extracted.tokens.length) return { text, marks: baseMarks }
+  const marks: Mark[] = [...baseMarks]
+  for (const token of extracted.tokens) {
+    const blocked = marks.some(
+      (mark) =>
+        (mark.kind === 'code' || mark.kind === 'link' || mark.kind === 'reference' || mark.kind === 'date' || mark.kind === 'tag' || mark.kind === 'mention')
+        && mark.start < token.end
+        && token.start < mark.end,
     )
-    spans.push({ start: token.start, end: token.end, kind: token.kind, raw: token.raw, matched })
+    if (blocked) continue
+    marks.push({
+      kind: token.kind,
+      start: token.start,
+      end: token.end,
+      value: token.value,
+    })
   }
-
-  for (const term of textTerms) {
-    if (!term) continue
-    const pattern = new RegExp(escapeRegExp(term), 'giu')
-    for (const match of text.matchAll(pattern)) {
-      const start = match.index
-      const end = start + match[0].length
-      if (spans.some(span => start < span.end && end > span.start)) continue
-      spans.push({ start, end, kind: 'text', raw: match[0], matched: true })
-    }
-  }
-
-  if (!spans.length) return null
-  spans.sort((a, b) => a.start - b.start || b.end - a.end)
-  const nodes: ReactNode[] = []
-  let cursor = 0
-  for (let index = 0; index < spans.length; index++) {
-    const span = spans[index]
-    if (span.start < cursor) continue
-    if (span.start > cursor) nodes.push(text.slice(cursor, span.start))
-    if (span.kind === 'text') {
-      nodes.push(<mark key={`nm-${index}`} className="wf-inline-match">{span.raw}</mark>)
-    } else {
-      const sigil = span.raw[0]
-      const body = span.raw.slice(1)
-      const color = tagColors?.get(span.raw.toLowerCase())
-      nodes.push(
-        <span
-          key={`nt-${index}`}
-          className={`${span.kind} inline-tag${color ? ` tag-colored tag-color-${color}` : ''}${span.matched ? ' tag-match' : ''}`}
-          data-testid="inline-tag"
-          data-token={span.raw}
-          data-tag-color={color || undefined}
-          title={`Filter ${span.raw}`}
-          onMouseDown={event => {
-            if (event.ctrlKey || event.metaKey || event.button !== 0) return
-            event.preventDefault()
-            event.stopPropagation()
-          }}
-          onClick={event => {
-            if (event.ctrlKey || event.metaKey) return
-            event.preventDefault()
-            event.stopPropagation()
-            onToggleTag?.(span.raw)
-          }}
-          onContextMenu={event => {
-            if (!onOpenTagColor) return
-            event.preventDefault()
-            event.stopPropagation()
-            const rect = event.currentTarget.getBoundingClientRect()
-            onOpenTagColor(span.raw, { left: rect.left, bottom: rect.bottom })
-          }}
-        >
-          <span className="tag-sigil">{sigil}</span>
-          <span className="tag-text">{body}</span>
-        </span>,
-      )
-    }
-    cursor = span.end
-  }
-  if (cursor < text.length) nodes.push(text.slice(cursor))
-  return nodes
+  return { text, marks: normalizeMarks(marks, text.length) }
 }
 
-export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange, onExit, onNavigate, onBlur, onToggleTag, onOpenTagColor }: Props) {
+export function NoteEditor({
+  placementId,
+  nodeId,
+  text,
+  doc,
+  nodes,
+  placementByNode,
+  dateFormat,
+  searchQuery,
+  tagColors,
+  onChange,
+  onExit,
+  onNavigate,
+  onBlur,
+  onToggleTag,
+  onOpenTagColor,
+  onNavigateLink,
+  onOpenLinkPopover,
+  onFormat,
+  onColorLast,
+  onRequestLink,
+  onLinkQuery,
+  onSuggest,
+  onPasteText,
+  onKeyDownExtra,
+}: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
   const preCompositionTextRef = useRef(text)
-  const preview = useMemo(
-    () => renderNotePreview(text, searchQuery, onToggleTag, tagColors, onOpenTagColor),
-    [text, searchQuery, onToggleTag, tagColors, onOpenTagColor],
+
+  const displayDoc = useMemo(() => buildNoteDisplayDoc(text, doc), [text, doc])
+  const existingReferenceRanges = useMemo(
+    () => displayDoc.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference'),
+    [displayDoc.marks],
   )
+  const hasBracketedReference = useMemo(
+    () =>
+      displayDoc.marks.some((mark) => {
+        if (mark.kind !== 'reference') return false
+        const raw = displayDoc.text.slice(mark.start, mark.end)
+        return raw.startsWith('[[') && raw.endsWith(']]')
+      }),
+    [displayDoc],
+  )
+  const hasSearchText = Boolean(searchQuery && (searchQuery.text.length > 0 || searchQuery.noteText.length > 0))
+  const preview: ReactNode[] | null = useMemo(() => {
+    if (!text) return null
+    if (!displayDoc.marks.length && !hasSearchText) return null
+    const vnodes = buildPreviewNodes(
+      displayDoc,
+      nodes ?? EMPTY_NODES,
+      onNavigateLink,
+      searchQuery,
+      onToggleTag,
+      placementByNode,
+      false,
+      tagColors,
+      onOpenTagColor,
+      undefined,
+      undefined,
+      undefined,
+      onOpenLinkPopover,
+      dateFormat,
+      'note',
+    )
+    return vnodes.length ? previewToReact(vnodes, 'note-rich') : null
+  }, [
+    text,
+    displayDoc,
+    hasSearchText,
+    nodes,
+    onNavigateLink,
+    searchQuery,
+    onToggleTag,
+    placementByNode,
+    tagColors,
+    onOpenTagColor,
+    onOpenLinkPopover,
+    dateFormat,
+  ])
 
   useLayoutEffect(() => {
     const element = ref.current
@@ -180,37 +245,194 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
     return () => observer.disconnect()
   }, [])
 
+  function publishTriggers(element: HTMLTextAreaElement, value: string, caret: number) {
+    if (onLinkQuery && nodeId) {
+      const parsed = linkQuery(value, caret, existingReferenceRanges)
+      if (!parsed) {
+        onLinkQuery(null)
+      } else {
+        const rect = textareaCaretRect(element, caret)
+        onLinkQuery({
+          placementId,
+          nodeId,
+          ...parsed,
+          rect,
+        })
+      }
+    }
+    if (onSuggest) {
+      const rect = textareaCaretRect(element, caret)
+      onSuggest(value, caret, { left: rect.left, bottom: rect.bottom })
+    }
+  }
+
   return (
-    <div className={'note-wrap' + (preview ? ' has-note-preview' : '')}>
+    <div
+      className={
+        'note-wrap'
+        + (preview ? ' has-note-preview' : '')
+        + (hasBracketedReference ? ' has-reference' : '')
+      }
+    >
       <textarea
         ref={ref}
         className="note-editor"
         data-testid="node-note"
         data-note-placement-id={placementId}
+        data-note-node-id={nodeId}
         aria-label="Edit note"
         rows={1}
         spellCheck={false}
-        onBlur={() => onBlur?.()}
+        onBlur={() => {
+          onLinkQuery?.(null)
+          onSuggest?.('', 0, null)
+          onBlur?.()
+        }}
         onCompositionStart={event => {
           composing.current = true
           preCompositionTextRef.current = event.currentTarget.value
+          onLinkQuery?.(null)
+          onSuggest?.('', 0, null)
         }}
         onCompositionEnd={event => {
           composing.current = false
           const element = event.currentTarget
           resize(element)
+          const caret = element.selectionEnd ?? element.value.length
           if (element.value !== preCompositionTextRef.current || element.value !== text) {
-            onChange(element.value, { start: element.selectionStart, end: element.selectionEnd })
+            onChange(element.value, { start: element.selectionStart, end: caret })
           }
+          publishTriggers(element, element.value, caret)
         }}
         onInput={event => {
           if (composing.current) return
           const element = event.currentTarget
+          const value = element.value
+          const start = element.selectionStart ?? value.length
+          const end = element.selectionEnd ?? value.length
+          if (
+            onLinkQuery
+            && start === end
+            && value.slice(end - 2, end) === '[['
+            && value.slice(end, end + 1) !== ']'
+          ) {
+            const closed = value.slice(0, end) + ']]' + value.slice(end)
+            element.value = closed
+            element.setSelectionRange(end, end)
+            resize(element)
+            onChange(closed, { start: end, end })
+            publishTriggers(element, closed, end)
+            return
+          }
           resize(element)
-          onChange(element.value, { start: element.selectionStart, end: element.selectionEnd })
+          onChange(value, { start, end })
+          publishTriggers(element, value, end)
+        }}
+        onKeyUp={event => {
+          if (composing.current || event.nativeEvent.isComposing || event.key === 'Escape') return
+          const element = event.currentTarget
+          const caret = element.selectionEnd ?? element.value.length
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+            publishTriggers(element, element.value, caret)
+          }
+        }}
+        onMouseUp={event => {
+          if (composing.current) return
+          const element = event.currentTarget
+          const caret = element.selectionEnd ?? element.value.length
+          publishTriggers(element, element.value, caret)
+        }}
+        onPaste={event => {
+          if (!onPasteText || !event.clipboardData) return
+          const raw = event.clipboardData.getData('text/plain') ?? ''
+          if (!raw) return
+          const element = event.currentTarget
+          const sel = { start: element.selectionStart ?? 0, end: element.selectionEnd ?? 0 }
+          if (onPasteText(raw, sel)) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
         }}
         onKeyDown={event => {
           if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+          const element = event.currentTarget
+          const start = element.selectionStart ?? 0
+          const end = element.selectionEnd ?? 0
+          const mod = event.metaKey || event.ctrlKey
+
+          // Formatting shortcuts inside note
+          if (mod && !event.altKey) {
+            const key = event.key.toLowerCase()
+            if (!event.shiftKey && key === 'b' && onFormat) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onFormat('bold', { start, end })
+              return
+            }
+            if (!event.shiftKey && key === 'i' && onFormat) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onFormat('italic', { start, end })
+              return
+            }
+            if (!event.shiftKey && key === 'u' && onFormat) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onFormat('underline', { start, end })
+              return
+            }
+            if (event.shiftKey && key === 'x' && onFormat) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onFormat('strike', { start, end })
+              return
+            }
+            if (event.shiftKey && key === 'c' && onFormat) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onFormat('code', { start, end })
+              return
+            }
+            if (event.shiftKey && key === 'h' && onColorLast) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (end > start) onColorLast({ start, end })
+              return
+            }
+            if (!event.shiftKey && key === 'k' && end > start && onRequestLink) {
+              event.preventDefault()
+              event.stopPropagation()
+              onRequestLink({ start, end })
+              return
+            }
+          }
+
+          // Parent hook for active note popovers (tag autocomplete / [[ link picker)
+          if (onKeyDownExtra?.(event)) {
+            return
+          }
+
+          // Auto-delete empty [[]] pair on Backspace
+          if (
+            onLinkQuery
+            && !mod
+            && !event.altKey
+            && event.key === 'Backspace'
+            && start === end
+            && element.value.slice(start - 2, start) === '[['
+            && element.value.slice(start, start + 2) === ']]'
+          ) {
+            event.preventDefault()
+            const nextValue = element.value.slice(0, start - 1) + element.value.slice(start + 2)
+            const nextCaret = start - 1
+            element.value = nextValue
+            element.setSelectionRange(nextCaret, nextCaret)
+            resize(element)
+            onChange(nextValue, { start: nextCaret, end: nextCaret })
+            publishTriggers(element, nextValue, nextCaret)
+            return
+          }
+
           if (event.key === 'Escape') {
             event.preventDefault()
             event.stopPropagation()
@@ -224,9 +446,6 @@ export function NoteEditor({ placementId, text, searchQuery, tagColors, onChange
             return
           }
           if (!onNavigate || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return
-          const element = event.currentTarget
-          const start = element.selectionStart ?? 0
-          const end = element.selectionEnd ?? 0
           if (start !== end) return
           const value = element.value
           if (event.key === 'ArrowUp') {

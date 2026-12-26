@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import type { LayoutMode, Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
+import type { LayoutMode, Node, NodeId, Placement, PlacementId, ShortcutItem, StarredItem, Workspace } from './domain'
 import { safeHref } from './editor/richText'
 import { CrumbChevron, Icon, type Glyph } from './icons'
 import { trapTabKey } from './Modal'
@@ -98,9 +98,12 @@ type JumpCandidate =
   | {
       key: string
       kind: 'search'
-      star: StarredItem
+      star?: StarredItem
+      placementId: PlacementId | null
+      query: string
       title: string
       breadcrumbs: string[]
+      shortcut?: ShortcutItem
     }
   | {
       key: string
@@ -109,27 +112,48 @@ type JumpCandidate =
       title: string
       breadcrumbs: string[]
       starred: boolean
+      shortcut?: ShortcutItem
     }
 
 export function QuickJumpModal({
   workspace,
   nodes,
   starred,
+  shortcuts = [],
   onJumpPlacement,
   onOpenStarredSearch,
+  onOpenShortcut,
+  onSaveShortcut,
+  onDeleteShortcut,
   onClose,
 }: {
   workspace: Workspace
   nodes: ReadonlyMap<NodeId, Node>
   starred: readonly StarredItem[]
+  shortcuts?: readonly ShortcutItem[]
   onJumpPlacement: (placementId: PlacementId) => void
   onOpenStarredSearch: (star: StarredItem) => void
+  onOpenShortcut?: (shortcut: ShortcutItem) => void
+  onSaveShortcut?: (input: {
+    existingId?: string
+    code: string
+    targetType: 'placement' | 'search'
+    placementId: PlacementId | null
+    query: string | null
+    label: string
+  }) => Promise<unknown> | void
+  onDeleteShortcut?: (shortcutId: string) => Promise<void> | void
   onClose: () => void
 }) {
   const [term, setTerm] = useState('')
   const [active, setActive] = useState(0)
+  const [editingKey, setEditingKey] = useState<string | null>(null)
+  const [codeDraft, setCodeDraft] = useState('')
+  const [codeError, setCodeError] = useState('')
+  const [savingCode, setSavingCode] = useState(false)
   const modalRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const codeInputRef = useRef<HTMLInputElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
 
@@ -144,6 +168,13 @@ export function QuickJumpModal({
     }
   }, [])
 
+  useLayoutEffect(() => {
+    if (editingKey) {
+      codeInputRef.current?.focus()
+      codeInputRef.current?.select()
+    }
+  }, [editingKey])
+
   const candidates = useMemo<JumpCandidate[]>(() => {
     const q = term.trim().toLowerCase()
     const starredPageById = new Map<PlacementId, StarredItem>()
@@ -153,19 +184,52 @@ export function QuickJumpModal({
       }
     }
 
-    const searchEntries: JumpCandidate[] = starred
-      .filter(s => s.kind === 'search')
-      .map(star => {
-        const scopeCrumbs = buildBreadcrumbs(workspace, nodes, star.placementId)
-        const title = star.label || star.query
-        return {
-          key: `star-search:${star.id}`,
-          kind: 'search' as const,
-          star,
-          title,
-          breadcrumbs: scopeCrumbs.length ? scopeCrumbs : ['Home'],
-        }
+    const shortcutByPlacement = new Map<PlacementId, ShortcutItem>()
+    const shortcutBySearchKey = new Map<string, ShortcutItem>()
+    const searchKey = (pid: PlacementId | null, query: string) => `${pid ?? ''}\u0000${query.trim().toLowerCase()}`
+    for (const sc of shortcuts) {
+      if (sc.targetType === 'placement' && sc.placementId) {
+        shortcutByPlacement.set(sc.placementId, sc)
+      } else if (sc.targetType === 'search' && sc.query) {
+        shortcutBySearchKey.set(searchKey(sc.placementId, sc.query), sc)
+      }
+    }
+
+    const searchEntries: Array<Extract<JumpCandidate, { kind: 'search' }>> = []
+    const seenSearchKeys = new Set<string>()
+    for (const star of starred) {
+      if (star.kind !== 'search') continue
+      const scopeCrumbs = buildBreadcrumbs(workspace, nodes, star.placementId)
+      const title = star.label || star.query
+      const sk = searchKey(star.placementId, star.query)
+      seenSearchKeys.add(sk)
+      searchEntries.push({
+        key: `star-search:${star.id}`,
+        kind: 'search',
+        star,
+        placementId: star.placementId,
+        query: star.query,
+        title,
+        breadcrumbs: scopeCrumbs.length ? scopeCrumbs : ['Home'],
+        shortcut: shortcutBySearchKey.get(sk),
       })
+    }
+    for (const sc of shortcuts) {
+      if (sc.targetType !== 'search' || !sc.query) continue
+      const sk = searchKey(sc.placementId, sc.query)
+      if (seenSearchKeys.has(sk)) continue
+      seenSearchKeys.add(sk)
+      const scopeCrumbs = buildBreadcrumbs(workspace, nodes, sc.placementId)
+      searchEntries.push({
+        key: `shortcut-search:${sc.id}`,
+        kind: 'search',
+        placementId: sc.placementId,
+        query: sc.query,
+        title: sc.label || sc.query,
+        breadcrumbs: scopeCrumbs.length ? scopeCrumbs : ['Home'],
+        shortcut: sc,
+      })
+    }
 
     if (!q) {
       const starredPages: JumpCandidate[] = starred
@@ -183,16 +247,39 @@ export function QuickJumpModal({
             title,
             breadcrumbs: crumbs.length ? crumbs : ['Home'],
             starred: true,
+            shortcut: shortcutByPlacement.get(pid),
           }
         })
-      return [...searchEntries, ...starredPages]
+      const starredPidSet = new Set(starredPages.map(p => (p.kind === 'page' ? p.placementId : null)))
+      const extraShortcutPages: JumpCandidate[] = []
+      for (const sc of shortcuts) {
+        if (sc.targetType !== 'placement' || !sc.placementId || starredPidSet.has(sc.placementId)) continue
+        const placement = workspace.placements.find(p => p.id === sc.placementId)
+        if (!placement) continue
+        const node = placement.nodeId ? nodes.get(placement.nodeId) : undefined
+        const title = sc.label || (placement.id === workspace.rootPlacementId ? 'Home' : node?.text.text || 'Untitled')
+        const crumbs = buildBreadcrumbs(workspace, nodes, placement.parentPlacementId)
+        extraShortcutPages.push({
+          key: `shortcut-page:${sc.id}`,
+          kind: 'page',
+          placementId: placement.id,
+          title,
+          breadcrumbs: crumbs.length ? crumbs : ['Home'],
+          starred: false,
+          shortcut: sc,
+        })
+      }
+      return [...searchEntries, ...starredPages, ...extraShortcutPages]
     }
 
-    const matchedSearches = searchEntries.filter(
-      entry =>
-        entry.title.toLowerCase().includes(q)
-        || (entry.kind === 'search' && entry.star.query.toLowerCase().includes(q)),
-    )
+    const shortcutRank = (sc: ShortcutItem | undefined): number => {
+      if (!sc) return 99
+      const code = sc.code.trim().toLowerCase()
+      if (!code) return 99
+      if (code === q) return -2
+      if (code.startsWith(q)) return -1
+      return 99
+    }
 
     const matchRank = (text: string): number => {
       const lower = text.toLowerCase()
@@ -203,24 +290,42 @@ export function QuickJumpModal({
       return 3
     }
 
-    const scoredPages: Array<{ candidate: Extract<JumpCandidate, { kind: 'page' }>; score: number }> = []
+    const scoredAll: Array<{ candidate: JumpCandidate; shortcutScore: number; starred: boolean; textScore: number }> = []
+
+    for (const entry of searchEntries) {
+      const scScore = shortcutRank(entry.shortcut)
+      const textScore = Math.min(matchRank(entry.title), matchRank(entry.query))
+      if (scScore >= 99 && textScore >= 99) continue
+      scoredAll.push({
+        candidate: entry,
+        shortcutScore: scScore,
+        starred: Boolean(entry.star),
+        textScore,
+      })
+    }
+
     for (const placement of workspace.placements) {
       const star = starredPageById.get(placement.id)
+      const sc = shortcutByPlacement.get(placement.id)
+      const scScore = shortcutRank(sc)
       if (placement.kind === 'root' || !placement.nodeId) {
-        if (!star) continue
-        const label = star.label || 'Home'
-        const score = Math.min(matchRank(label), matchRank('Home'))
-        if (score >= 99) continue
-        scoredPages.push({
+        if (!star && !sc) continue
+        const label = star?.label || sc?.label || 'Home'
+        const textScore = Math.min(matchRank(label), matchRank('Home'))
+        if (scScore >= 99 && textScore >= 99) continue
+        scoredAll.push({
           candidate: {
             key: `page:${placement.id}`,
             kind: 'page',
             placementId: placement.id,
             title: label,
             breadcrumbs: ['Home'],
-            starred: true,
+            starred: Boolean(star),
+            shortcut: sc,
           },
-          score,
+          shortcutScore: scScore,
+          starred: Boolean(star),
+          textScore,
         })
         continue
       }
@@ -228,10 +333,10 @@ export function QuickJumpModal({
       if (!node) continue
       const rawTitle = node.text.text || 'Untitled'
       const starLabel = star?.label?.trim() || ''
-      const score = Math.min(matchRank(rawTitle), starLabel ? matchRank(starLabel) : 99)
-      if (score >= 99) continue
+      const textScore = Math.min(matchRank(rawTitle), starLabel ? matchRank(starLabel) : 99)
+      if (scScore >= 99 && textScore >= 99) continue
       const crumbs = buildBreadcrumbs(workspace, nodes, placement.parentPlacementId)
-      scoredPages.push({
+      scoredAll.push({
         candidate: {
           key: `page:${placement.id}`,
           kind: 'page',
@@ -239,16 +344,22 @@ export function QuickJumpModal({
           title: starLabel || rawTitle,
           breadcrumbs: crumbs.length ? crumbs : ['Home'],
           starred: Boolean(star),
+          shortcut: sc,
         },
-        score,
+        shortcutScore: scScore,
+        starred: Boolean(star),
+        textScore,
       })
     }
-    scoredPages.sort(
-      (a, b) => Number(b.candidate.starred) - Number(a.candidate.starred) || a.score - b.score,
-    )
-    const matchedPages: JumpCandidate[] = scoredPages.slice(0, 25).map(entry => entry.candidate)
-    return [...matchedSearches, ...matchedPages]
-  }, [term, workspace, nodes, starred])
+
+    scoredAll.sort((a, b) => {
+      if (a.shortcutScore !== b.shortcutScore) return a.shortcutScore - b.shortcutScore
+      if (a.starred !== b.starred) return Number(b.starred) - Number(a.starred)
+      if (a.candidate.kind !== b.candidate.kind) return a.candidate.kind === 'search' ? -1 : 1
+      return a.textScore - b.textScore
+    })
+    return scoredAll.slice(0, 30).map(entry => entry.candidate)
+  }, [term, workspace, nodes, starred, shortcuts])
 
   const clampedActive = candidates.length ? Math.min(active, candidates.length - 1) : 0
 
@@ -262,8 +373,78 @@ export function QuickJumpModal({
   function choose(candidate: JumpCandidate | undefined) {
     if (!candidate) return
     onClose()
-    if (candidate.kind === 'search') onOpenStarredSearch(candidate.star)
-    else onJumpPlacement(candidate.placementId)
+    if (candidate.kind === 'search') {
+      if (candidate.star) {
+        onOpenStarredSearch(candidate.star)
+      } else if (candidate.shortcut && onOpenShortcut) {
+        onOpenShortcut(candidate.shortcut)
+      } else {
+        onOpenStarredSearch({
+          id: candidate.key,
+          kind: 'search',
+          placementId: candidate.placementId,
+          query: candidate.query,
+          label: candidate.title,
+          createdAt: '',
+        })
+      }
+      return
+    }
+    onJumpPlacement(candidate.placementId)
+  }
+
+  function startEditShortcut(candidate: JumpCandidate) {
+    setEditingKey(candidate.key)
+    setCodeDraft(candidate.shortcut?.code ?? '')
+    setCodeError('')
+  }
+
+  async function submitEditShortcut(candidate: JumpCandidate) {
+    if (!onSaveShortcut) return
+    const normalized = codeDraft.trim().toLowerCase()
+    if (!normalized) {
+      setCodeError('Enter a shortcut code')
+      return
+    }
+    if (/\s/.test(normalized)) {
+      setCodeError('Shortcut code cannot contain spaces')
+      return
+    }
+    setSavingCode(true)
+    setCodeError('')
+    try {
+      await onSaveShortcut({
+        existingId: candidate.shortcut?.id,
+        code: normalized,
+        targetType: candidate.kind === 'search' ? 'search' : 'placement',
+        placementId: candidate.placementId,
+        query: candidate.kind === 'search' ? candidate.query : null,
+        label: candidate.title,
+      })
+      setEditingKey(null)
+      setCodeDraft('')
+      inputRef.current?.focus()
+    } catch (err) {
+      setCodeError(err instanceof Error ? err.message : 'Unable to save shortcut')
+    } finally {
+      setSavingCode(false)
+    }
+  }
+
+  async function removeShortcut(shortcutId: string) {
+    if (!onDeleteShortcut) return
+    setSavingCode(true)
+    setCodeError('')
+    try {
+      await onDeleteShortcut(shortcutId)
+      setEditingKey(null)
+      setCodeDraft('')
+      inputRef.current?.focus()
+    } catch (err) {
+      setCodeError(err instanceof Error ? err.message : 'Unable to remove shortcut')
+    } finally {
+      setSavingCode(false)
+    }
   }
 
   const activeDescendantId = candidates.length > 0 ? `wf-quick-jump-opt-${clampedActive}` : undefined
@@ -287,6 +468,12 @@ export function QuickJumpModal({
           if (event.key === 'Escape') {
             event.preventDefault()
             event.stopPropagation()
+            if (editingKey) {
+              setEditingKey(null)
+              setCodeError('')
+              inputRef.current?.focus()
+              return
+            }
             onClose()
             return
           }
@@ -354,43 +541,260 @@ export function QuickJumpModal({
               {term.trim() ? 'No matching items found.' : 'Your starred pages will appear here.'}
             </div>
           ) : (
-            candidates.map((candidate, index) => (
-              <button
-                key={candidate.key}
-                id={`wf-quick-jump-opt-${index}`}
-                data-option-index={index}
-                type="button"
-                role="option"
-                aria-selected={index === clampedActive}
-                className={'wf-jump-option' + (index === clampedActive ? ' active' : '')}
-                data-testid="quick-jump-option"
-                onMouseEnter={() => setActive(index)}
-                onClick={() => choose(candidate)}
-              >
-                <span className="wf-jump-icon">
-                  {candidate.kind === 'search' ? (
-                    <Icon name="search" size={14} />
-                  ) : candidate.starred ? (
-                    <Icon name="star" size={14} filled />
-                  ) : (
-                    <span className="wf-jump-dot" />
+            candidates.map((candidate, index) => {
+              const isEditingThis = editingKey === candidate.key
+              return (
+                <div
+                  key={candidate.key}
+                  className={'wf-jump-option-row' + (index === clampedActive ? ' active' : '')}
+                  onMouseEnter={() => setActive(index)}
+                >
+                  <button
+                    id={`wf-quick-jump-opt-${index}`}
+                    data-option-index={index}
+                    type="button"
+                    role="option"
+                    aria-selected={index === clampedActive}
+                    className={'wf-jump-option' + (index === clampedActive ? ' active' : '')}
+                    data-testid="quick-jump-option"
+                    onClick={() => choose(candidate)}
+                  >
+                    <span className="wf-jump-icon">
+                      {candidate.kind === 'search' ? (
+                        <Icon name="search" size={14} />
+                      ) : candidate.starred ? (
+                        <Icon name="star" size={14} filled />
+                      ) : (
+                        <span className="wf-jump-dot" />
+                      )}
+                    </span>
+                    <span className="wf-jump-body">
+                      <span className="wf-jump-title-row">
+                        <span className="wf-jump-title">{highlightMatch(candidate.title, term)}</span>
+                        {candidate.shortcut && !isEditingThis && (
+                          <span className="wf-jump-shortcut-badge" data-testid="jumpto-shortcut-badge">
+                            {candidate.shortcut.code}
+                          </span>
+                        )}
+                      </span>
+                      <span className="wf-jump-crumbs">
+                        {candidate.breadcrumbs.map((crumb, crumbIndex) => (
+                          <Fragment key={crumbIndex}>
+                            {crumbIndex > 0 && <CrumbChevron />}
+                            <span>{crumb}</span>
+                          </Fragment>
+                        ))}
+                      </span>
+                    </span>
+                  </button>
+                  {onSaveShortcut && !isEditingThis && (
+                    <button
+                      type="button"
+                      className="wf-jump-add-shortcut-btn"
+                      data-testid="jumpto-add-shortcut"
+                      aria-label={candidate.shortcut ? `Edit shortcut for ${candidate.title}` : `Add shortcut for ${candidate.title}`}
+                      onClick={event => {
+                        event.stopPropagation()
+                        startEditShortcut(candidate)
+                      }}
+                    >
+                      {candidate.shortcut ? 'Edit Shortcut' : 'Add Shortcut'}
+                    </button>
                   )}
-                </span>
-                <span className="wf-jump-body">
-                  <span className="wf-jump-title">{highlightMatch(candidate.title, term)}</span>
-                  <span className="wf-jump-crumbs">
-                    {candidate.breadcrumbs.map((crumb, crumbIndex) => (
-                      <Fragment key={crumbIndex}>
-                        {crumbIndex > 0 && <CrumbChevron />}
-                        <span>{crumb}</span>
-                      </Fragment>
-                    ))}
-                  </span>
-                </span>
-              </button>
-            ))
+                  {isEditingThis && (
+                    <form
+                      className="wf-jump-shortcut-form"
+                      onSubmit={event => {
+                        event.preventDefault()
+                        void submitEditShortcut(candidate)
+                      }}
+                      onClick={event => event.stopPropagation()}
+                    >
+                      <input
+                        ref={codeInputRef}
+                        type="text"
+                        className="wf-jump-shortcut-input"
+                        data-testid="jumpto-shortcut-input"
+                        placeholder="code (e.g. wm)"
+                        aria-label="Shortcut code"
+                        value={codeDraft}
+                        disabled={savingCode}
+                        onChange={event => {
+                          setCodeDraft(event.target.value)
+                          if (codeError) setCodeError('')
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        className="wf-jump-shortcut-save"
+                        data-testid="jumpto-shortcut-save"
+                        disabled={savingCode}
+                      >
+                        Save
+                      </button>
+                      {candidate.shortcut && onDeleteShortcut && (
+                        <button
+                          type="button"
+                          className="wf-jump-shortcut-delete"
+                          data-testid="jumpto-shortcut-delete"
+                          disabled={savingCode}
+                          onClick={() => void removeShortcut(candidate.shortcut!.id)}
+                        >
+                          Remove
+                        </button>
+                      )}
+                      {codeError && (
+                        <span className="wf-jump-shortcut-error" role="alert">
+                          {codeError}
+                        </span>
+                      )}
+                    </form>
+                  )}
+                </div>
+              )
+            })
           )}
         </div>
+      </div>
+    </div>
+  )
+}
+
+export function ShortcutPromptModal({
+  title,
+  initialCode = '',
+  existingId,
+  onSave,
+  onDelete,
+  onClose,
+}: {
+  title: string
+  initialCode?: string
+  existingId?: string
+  onSave: (code: string) => Promise<unknown> | void
+  onDelete?: (id: string) => Promise<void> | void
+  onClose: () => void
+}) {
+  const [code, setCode] = useState(initialCode)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    inputRef.current?.focus()
+    inputRef.current?.select()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
+  }, [])
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault()
+    const normalized = code.trim().toLowerCase()
+    if (!normalized) {
+      setError('Enter a shortcut code')
+      return
+    }
+    if (/\s/.test(normalized)) {
+      setError('Shortcut code cannot contain spaces')
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      await onSave(normalized)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save shortcut')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div
+      className="wf-jump-backdrop"
+      data-testid="shortcut-prompt-backdrop"
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={modalRef}
+        className="wf-jump-modal wf-shortcut-prompt-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={existingId ? 'Edit shortcut' : 'Add shortcut'}
+        data-testid="shortcut-prompt-modal"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
+      >
+        <div className="wf-mirror-locations-header">
+          <div className="wf-mirror-locations-title">
+            <Icon name="arrowUpRight" size={15} />
+            <span>{existingId ? 'Edit shortcut' : 'Add shortcut'}: {title || 'Untitled'}</span>
+          </div>
+          <button type="button" className="wf-icon-btn" aria-label="Close" onClick={onClose}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        <form className="wf-shortcut-prompt-form" onSubmit={event => void handleSubmit(event)}>
+          <input
+            ref={inputRef}
+            type="text"
+            className="wf-settings-input"
+            data-testid="shortcut-prompt-input"
+            placeholder="Short code (e.g. wm, rd, p1)"
+            aria-label="Shortcut code"
+            value={code}
+            disabled={saving}
+            onChange={event => {
+              setCode(event.target.value)
+              if (error) setError('')
+            }}
+          />
+          {error && <div className="wf-link-popover-error" role="alert">{error}</div>}
+          <div className="wf-shortcut-prompt-actions">
+            {existingId && onDelete && (
+              <button
+                type="button"
+                className="wf-link-popover-unlink"
+                data-testid="shortcut-prompt-delete"
+                disabled={saving}
+                onClick={async () => {
+                  setSaving(true)
+                  try {
+                    await onDelete(existingId)
+                    onClose()
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Unable to delete shortcut')
+                  } finally {
+                    setSaving(false)
+                  }
+                }}
+              >
+                Remove
+              </button>
+            )}
+            <button type="button" onClick={onClose} disabled={saving}>Cancel</button>
+            <button type="submit" className="wf-link-popover-apply" data-testid="shortcut-prompt-save" disabled={saving}>
+              Save
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   )
@@ -428,6 +832,7 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'Zoom in on bullet', keys: `${mac ? mod : alt}${sep}.` },
         { label: 'Zoom out to parent', keys: `${mac ? mod : alt}${sep},` },
         { label: 'Go to Home', keys: `${mod}${sep}'` },
+        { label: 'Toggle sidebar', keys: mac ? 'Ctrl+L' : 'Alt+L' },
         { label: 'Star / unstar current page', keys: `${mod}${sep}${shift}${sep}8` },
         { label: 'Toggle shortcuts drawer', keys: `${mod}${sep}/` },
         { label: 'Move between bullets', keys: '↑ / ↓' },
@@ -458,6 +863,16 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'Mirror from existing node', keys: '((' },
         { label: 'Insert date picker / tag', keys: '!! / today + Enter / Tab' },
         { label: 'Upload file command', keys: '/upload' },
+      ],
+    },
+    {
+      title: 'Multi-Pane Workspace',
+      items: [
+        { label: 'Open new pane', keys: mac ? 'Ctrl+R' : 'Alt+R' },
+        { label: 'Focus / open pane 1–8', keys: mac ? 'Ctrl+1–8' : 'Alt+1–8' },
+        { label: 'Open focused item in pane 1–8', keys: mac ? 'Ctrl+⇧+1–8' : 'Alt+Shift+1–8' },
+        { label: 'Open bullet in new pane', keys: `${shift}${alt}Click •` },
+        { label: 'Close active pane', keys: mac ? `Ctrl+${mod}${sep}W` : 'Alt+Ctrl+W' },
       ],
     },
     {
@@ -629,6 +1044,7 @@ export type SlashCommandId =
   | 'move'
   | 'duplicate'
   | 'template'
+  | 'shortcut'
   | 'sort'
   | 'bullet'
   | 'numbered'
@@ -760,6 +1176,13 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['template', 'add from template', 'templates', 'insert template'],
       icon: 'layers',
       testId: 'slash-template',
+    },
+    {
+      id: 'shortcut',
+      label: 'Add shortcut',
+      keywords: ['shortcut', 'jumpto', 'alias', 'quick'],
+      icon: 'arrowUpRight',
+      testId: 'slash-shortcut',
     },
     {
       id: 'sort',

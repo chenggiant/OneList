@@ -15,6 +15,21 @@ import { Icon, type Glyph } from './icons'
 import { addDays, DAY_OF_WEEK_NAMES, formatIsoDate } from './dates'
 import './search-controls.css'
 
+const TEXT_COLOR_VALUES = [
+  'red',
+  'orange',
+  'yellow',
+  'green',
+  'teal',
+  'sky',
+  'blue',
+  'purple',
+  'pink',
+  'gray',
+] as const
+
+const TEXT_STYLE_VALUES = ['bold', 'italic', 'underline', 'strike', 'code'] as const
+
 const SEARCH_OPERATORS = [
   'is:complete',
   'is:incomplete',
@@ -37,6 +52,11 @@ const SEARCH_OPERATORS = [
   'has:file',
   'has:image',
   'has:date',
+  'has:link',
+  'has:video',
+  'text:',
+  'highlight:',
+  'color:',
   'created:',
   'changed:',
   'last-changed:',
@@ -46,6 +66,7 @@ const SEARCH_OPERATORS = [
   'date-after:',
   'day-of-week:',
   'in:note:',
+  'in:backlink:',
 ] as const
 
 const TIMEFRAME_SUGGESTIONS = [
@@ -74,6 +95,8 @@ const CONTAINS_PRESETS: FilterPreset[] = [
   { label: 'File', token: 'has:file', icon: 'paperclip', matches: ['has:file', 'has:attachment'] },
   { label: 'Image', token: 'has:image', icon: 'image', matches: ['has:image'] },
   { label: 'Date', token: 'has:date', icon: 'calendar', matches: ['has:date'] },
+  { label: 'Link', token: 'has:link', icon: 'link', matches: ['has:link', 'has:links'] },
+  { label: 'Video', token: 'has:video', icon: 'external', matches: ['has:video', 'has:videos'] },
 ]
 
 const TYPE_PRESETS: FilterPreset[] = [
@@ -107,7 +130,14 @@ function suggestionIcon(suggestion: string): Glyph | null {
   ) {
     return 'calendar'
   }
-  if (normalized.startsWith('is:') || normalized.startsWith('has:') || normalized.startsWith('in:')) {
+  if (
+    normalized.startsWith('is:')
+    || normalized.startsWith('has:')
+    || normalized.startsWith('in:')
+    || normalized.startsWith('text:')
+    || normalized.startsWith('highlight:')
+    || normalized.startsWith('color:')
+  ) {
     return 'sliders'
   }
   return null
@@ -140,7 +170,7 @@ function hasExternalModalOrDrawer(): boolean {
 function operatorTokenAtCaret(raw: string, caret: number) {
   const pos = Math.max(0, Math.min(caret, raw.length))
   const before = raw.slice(0, pos)
-  const match = /(^|\s)(-?(?:is|has|in|date|date-before|date-after|day-of-week|created|changed|last-changed|completed):[^\s]*)$/i.exec(before)
+  const match = /(^|\s)(-?(?:is|has|in|text|highlight|color|date|date-before|date-after|day-of-week|created|changed|last-changed|completed):[^\s]*)$/i.exec(before)
   if (!match) return null
   const rawPrefix = match[2]
   const start = pos - rawPrefix.length
@@ -148,6 +178,28 @@ function operatorTokenAtCaret(raw: string, caret: number) {
   while (end < raw.length && !/\s/.test(raw[end])) end++
   const negated = rawPrefix.startsWith('-')
   const base = (negated ? rawPrefix.slice(1) : rawPrefix).toLowerCase()
+
+  // Dynamic value suggestions after text: / highlight: / color:
+  const textOpMatch = /^text:(.*)$/.exec(base)
+  if (textOpMatch) {
+    const prefix = (negated ? '-' : '') + 'text:'
+    const valPrefix = textOpMatch[1]
+    const candidates = [...TEXT_STYLE_VALUES, 'any', ...TEXT_COLOR_VALUES]
+    const items = candidates
+      .filter((val) => val.startsWith(valPrefix) && val !== valPrefix)
+      .map((val) => prefix + val)
+    return items.length ? { start, end, items } : null
+  }
+  const colorOpMatch = /^(highlight|color):(.*)$/.exec(base)
+  if (colorOpMatch) {
+    const prefix = (negated ? '-' : '') + colorOpMatch[1] + ':'
+    const valPrefix = colorOpMatch[2]
+    const candidates = ['any', ...TEXT_COLOR_VALUES]
+    const items = candidates
+      .filter((val) => val.startsWith(valPrefix) && val !== valPrefix)
+      .map((val) => prefix + val)
+    return items.length ? { start, end, items } : null
+  }
 
   // Dynamic value suggestions after created: / changed: / last-changed: / completed:
   const timeOpMatch = /^(created|changed|last-changed|completed):(.*)$/.exec(base)
@@ -211,6 +263,8 @@ type SearchControlsProps = {
   onShowCompletedChange: (value: boolean) => void
   isStarredSearch?: boolean
   onToggleStarSearch?: () => void
+  hasSearchShortcut?: boolean
+  onAddSearchShortcut?: (query: string) => void
 }
 
 export function SearchControls({
@@ -222,6 +276,8 @@ export function SearchControls({
   onShowCompletedChange,
   isStarredSearch,
   onToggleStarSearch,
+  hasSearchShortcut,
+  onAddSearchShortcut,
 }: SearchControlsProps) {
   const container = useRef<HTMLDivElement>(null)
   const filterMenuRef = useRef<HTMLDivElement>(null)
@@ -466,6 +522,19 @@ export function SearchControls({
         >
           <Icon name="sliders" size={13} />
         </button>
+        {hasValue && onAddSearchShortcut && (
+          <button
+            type="button"
+            className={'search-shortcut-btn' + (hasSearchShortcut ? ' active' : '')}
+            data-testid="search-shortcut-button"
+            aria-label="Add shortcut for search"
+            title="Add shortcut for search"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => onAddSearchShortcut(value.trim())}
+          >
+            <Icon name="arrowUpRight" size={14} />
+          </button>
+        )}
         {hasValue && onToggleStarSearch && (
           <button
             type="button"
@@ -502,7 +571,15 @@ export function SearchControls({
               className={
                 'filter-pill query-pill '
                 + token.kind
-                + (token.kind === 'excludedInNote' || token.kind === 'excludedDate' || token.kind === 'excludedTime' ? ' excluded' : '')
+                + (
+                  token.kind === 'excludedInNote'
+                  || token.kind === 'excludedInBacklink'
+                  || token.kind === 'excludedFormat'
+                  || token.kind === 'excludedDate'
+                  || token.kind === 'excludedTime'
+                    ? ' excluded'
+                    : ''
+                )
               }
               data-testid="query-pill"
               data-token={token.raw}

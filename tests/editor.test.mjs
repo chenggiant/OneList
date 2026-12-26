@@ -19,6 +19,8 @@ import {
   parseInternalLinkTarget,
   reconcileExternalLinks,
   reconcileReferences,
+  reformatDocDates,
+  replaceDateMark,
   replaceLinkLabel,
   safeHref,
   setFormat,
@@ -698,4 +700,28 @@ test('parseHtmlPaste handles inline style attributes and <br> line splits', () =
     { kind: 'strike', start: 0, end: 4 },
     { kind: 'underline', start: 0, end: 4 },
   ])
+})
+
+test('custom dateFormat works across insertDateMark, reformatDocDates, and applyTextEdit', () => {
+  const inserted = insertDateMark({ text: 'Ship ', marks: [] }, 5, 5, '2026-12-25', undefined, 'MMM D, YYYY')
+  assert.equal(inserted.doc.text, 'Ship Dec 25, 2026 ')
+  assert.deepEqual(inserted.doc.marks, [{ kind: 'date', start: 5, end: 17, date: '2026-12-25' }])
+
+  // Editing outside the formatted date preserves the date mark
+  const editedOutside = applyTextEdit(inserted.doc, 'Launch Dec 25, 2026 ', { start: 0, end: 4 }, 'MMM D, YYYY')
+  assert.deepEqual(editedOutside.marks, [{ kind: 'date', start: 7, end: 19, date: '2026-12-25' }])
+
+  // Editing inside the formatted date drops the date mark
+  const editedInside = applyTextEdit(editedOutside, 'Launch Dec 25, 202 ', { start: 18, end: 19 }, 'MMM D, YYYY')
+  assert.deepEqual(editedInside.marks, [])
+
+  // reformatDocDates updates all date marks live when dateFormat changes
+  const reformatted = reformatDocDates(editedOutside, 'DD/MM/YYYY')
+  assert.equal(reformatted.text, 'Launch 25/12/2026 ')
+  assert.deepEqual(reformatted.marks, [{ kind: 'date', start: 7, end: 17, date: '2026-12-25' }])
+
+  // replaceDateMark respects custom format too
+  const replaced = replaceDateMark(reformatted, reformatted.marks[0], '2026-12-31', undefined, 'ddd, MMM D, YYYY')
+  assert.equal(replaced.doc.text, 'Launch Thu, Dec 31, 2026 ')
+  assert.deepEqual(replaced.doc.marks, [{ kind: 'date', start: 7, end: 24, date: '2026-12-31' }])
 })

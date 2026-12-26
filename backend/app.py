@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 from urllib.parse import quote, unquote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
-from backend.dates import parse_iso_date
+from backend.dates import date_ranges_overlap, is_valid_iso_date, parse_iso_date
 from backend.link_title import InvalidLinkUrlError, resolve_link_title
 from backend.documents import (
     CURSOR_TARGETS,
@@ -229,6 +229,19 @@ def _starred_dto(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "kind": row["kind"],
+        "placementId": row["placement_id"],
+        "query": row["query"],
+        "label": row["label"],
+        "rank": row["rank"],
+        "createdAt": row["created_at"],
+    }
+
+
+def _shortcut_dto(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "code": row["code"],
+        "targetType": row["target_type"],
         "placementId": row["placement_id"],
         "query": row["query"],
         "label": row["label"],
@@ -1326,16 +1339,17 @@ def seed_bootstrap_if_empty() -> bool:
             timestamp=timestamp,
         )
         if meta:
-            for item in meta.get("starredItems", []):
+            for idx, item in enumerate(meta.get("starredItems", [])):
                 db.execute(
-                    "INSERT OR IGNORE INTO starred_items(id, kind, placement_id, query, label, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO starred_items(id, kind, placement_id, query, label, rank, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         item["id"],
                         item["kind"],
                         item.get("placementId"),
                         item.get("query", ""),
                         item.get("label", ""),
+                        item.get("rank", idx),
                         item.get("createdAt") or timestamp,
                     ),
                 )
@@ -1466,6 +1480,7 @@ def search(
     rootPlacementId: str | None = None,
     today: str | None = None,
     limit: int | None = None,
+    weekStart: str | None = None,
 ) -> dict[str, Any]:
     visible_completed = True
     if showCompleted is not None:
@@ -1479,6 +1494,12 @@ def search(
             raise HTTPException(400, "Invalid today date; expected YYYY-MM-DD")
     if limit is not None and limit < 0:
         raise HTTPException(400, "Invalid limit")
+    resolved_week_start: str | None = None
+    if weekStart is not None and weekStart.strip():
+        cleaned_ws = weekStart.strip().lower()
+        if cleaned_ws not in {"sunday", "monday"}:
+            raise HTTPException(400, "Invalid weekStart; expected 'sunday' or 'monday'")
+        resolved_week_start = cleaned_ws
     with read_connection() as db:
         return search_workspace(
             db,
@@ -1487,7 +1508,135 @@ def search(
             today=parsed_today,
             root_placement_id=rootPlacementId,
             limit=limit,
+            week_start=resolved_week_start,
         )
+
+
+@app.get("/api/dates/found")
+def found_dates(
+    from_date: str | None = Query(default=None, alias="from"),
+    to_date: str | None = Query(default=None, alias="to"),
+    rootPlacementId: str | None = None,
+) -> dict[str, Any]:
+    parsed_from: str | None = None
+    parsed_to: str | None = None
+    if from_date is not None and from_date.strip():
+        cleaned_from = from_date.strip()
+        if parse_iso_date(cleaned_from) is None:
+            raise HTTPException(400, "Invalid from date; expected YYYY-MM-DD")
+        parsed_from = cleaned_from
+    if to_date is not None and to_date.strip():
+        cleaned_to = to_date.strip()
+        if parse_iso_date(cleaned_to) is None:
+            raise HTTPException(400, "Invalid to date; expected YYYY-MM-DD")
+        parsed_to = cleaned_to
+    if parsed_from and parsed_to and parsed_from > parsed_to:
+        parsed_from, parsed_to = parsed_to, parsed_from
+
+    with read_connection() as db:
+        root_row = db.execute("SELECT root_placement_id FROM workspace WHERE singleton = 1").fetchone()
+        workspace_root = root_row["root_placement_id"] if root_row else ROOT_ID
+        root = rootPlacementId or workspace_root
+
+        placements: dict[str, sqlite3.Row] = {}
+        children: dict[str, list[sqlite3.Row]] = {}
+        for row in db.execute(
+            "SELECT id, parent_placement_id, node_id, kind, rank FROM placements "
+            "ORDER BY parent_placement_id, rank COLLATE BINARY, id"
+        ):
+            placements[row["id"]] = row
+            if row["parent_placement_id"]:
+                children.setdefault(row["parent_placement_id"], []).append(row)
+
+        if root not in placements:
+            return {"dates": []}
+
+        nodes: dict[str, sqlite3.Row] = {
+            row["id"]: row
+            for row in db.execute("SELECT id, text_json, note_json, completed_at FROM nodes")
+        }
+
+        entries: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, str | None, str]] = set()
+        visited_placements: set[str] = set()
+        stack: list[sqlite3.Row] = []
+        # Include root itself if it is a real node placement (zoomed scope)
+        root_placement = placements[root]
+        if root_placement["node_id"]:
+            stack.append(root_placement)
+        else:
+            stack.extend(reversed(children.get(root, [])))
+
+        while stack:
+            placement = stack.pop()
+            pid = placement["id"]
+            if pid in visited_placements:
+                continue
+            visited_placements.add(pid)
+            nid = placement["node_id"]
+            node = nodes.get(nid) if nid else None
+            if node is not None:
+                try:
+                    text_doc = json.loads(node["text_json"])
+                except (TypeError, ValueError):
+                    text_doc = {"text": "", "marks": []}
+                try:
+                    note_doc = json.loads(node["note_json"])
+                except (TypeError, ValueError):
+                    note_doc = {"text": "", "marks": []}
+                title = text_doc.get("text", "") if isinstance(text_doc, dict) else ""
+                completed = node["completed_at"] is not None
+                for source_name, doc_obj in (("title", text_doc), ("note", note_doc)):
+                    marks = doc_obj.get("marks") if isinstance(doc_obj, dict) else None
+                    if not isinstance(marks, list):
+                        continue
+                    for mark in marks:
+                        if not isinstance(mark, dict) or mark.get("kind") != "date":
+                            continue
+                        m_date = mark.get("date")
+                        if not isinstance(m_date, str) or not is_valid_iso_date(m_date):
+                            continue
+                        raw_end = mark.get("endDate")
+                        m_end = (
+                            raw_end
+                            if isinstance(raw_end, str) and is_valid_iso_date(raw_end) and raw_end >= m_date
+                            else None
+                        )
+                        if parsed_from and parsed_to:
+                            if not date_ranges_overlap(m_date, m_end, parsed_from, parsed_to):
+                                continue
+                        elif parsed_from:
+                            if (m_end or m_date) < parsed_from:
+                                continue
+                        elif parsed_to:
+                            if m_date > parsed_to:
+                                continue
+                        dedup_key = (pid, m_date, m_end, source_name)
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        entries.append({
+                            "placementId": pid,
+                            "nodeId": nid,
+                            "title": title,
+                            "date": m_date,
+                            "endDate": m_end,
+                            "source": source_name,
+                            "completed": completed,
+                        })
+            for child in reversed(children.get(pid, [])):
+                stack.append(child)
+
+        entries.sort(
+            key=lambda item: (
+                item["date"],
+                item["endDate"] or item["date"],
+                0 if item["source"] == "title" else 1,
+                item["title"].lower(),
+                item["placementId"],
+            )
+        )
+        return {"dates": entries}
 
 
 @app.post("/api/import/plain")
@@ -1746,7 +1895,6 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
     if target_path is None:
         raise HTTPException(400, "Invalid attachment filename")
     timestamp = now()
-    default_width = 480 if mime_type.startswith("image/") else None
 
     # Write payload to a temporary file outside the SQLite write transaction.
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1761,6 +1909,11 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
             exists = db.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone()
             if not exists:
                 raise HTTPException(404, "Unknown node")
+            default_width: int | None = None
+            if mime_type.startswith("image/"):
+                settings = _load_settings(db)
+                img_size = settings.get("imageThumbnailSize") or settings.get("imageThumbSize")
+                default_width = 200 if img_size == "small" else 480
             db.execute(
                 "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1780,8 +1933,7 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
                 pass
 
 
-@app.get("/api/attachments/{attachment_id}/content")
-def get_attachment_content(attachment_id: str, download: int = 0) -> FileResponse:
+def _serve_attachment_file(attachment_id: str, *, download: int = 0, inline: int = 0) -> FileResponse:
     with read_connection() as db:
         row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
     if not row:
@@ -1796,13 +1948,22 @@ def get_attachment_content(attachment_id: str, download: int = 0) -> FileRespons
         raise HTTPException(404, "Attachment file missing") from error
     stored_mime = (row["mime_type"] or "application/octet-stream").strip().lower()
     sniffed = _sniff_safe_image_mime(header)
-    can_inline = (
+    is_verified_inline_pdf = (
+        bool(inline)
+        and not download
+        and stored_mime == "application/pdf"
+        and header.startswith(b"%PDF-")
+    )
+    can_inline_image = (
         not download
         and bool(MIME_TYPE_RE.match(stored_mime))
         and stored_mime in SAFE_INLINE_IMAGE_TYPES
         and sniffed == stored_mime
     )
-    if can_inline:
+    if is_verified_inline_pdf:
+        disposition = "inline"
+        response_media_type = "application/pdf"
+    elif can_inline_image:
         disposition = "inline"
         response_media_type = stored_mime
     else:
@@ -1816,6 +1977,16 @@ def get_attachment_content(attachment_id: str, download: int = 0) -> FileRespons
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@app.get("/api/attachments/{attachment_id}/content")
+def get_attachment_content(attachment_id: str, download: int = 0, inline: int = 0) -> FileResponse:
+    return _serve_attachment_file(attachment_id, download=download, inline=inline)
+
+
+@app.get("/api/attachments/{attachment_id}/file")
+def get_attachment_file(attachment_id: str, download: int = 0, inline: int = 0) -> FileResponse:
+    return _serve_attachment_file(attachment_id, download=download, inline=inline)
 
 
 @app.patch("/api/attachments/{attachment_id}")
@@ -1862,7 +2033,7 @@ def delete_attachment(attachment_id: str) -> dict[str, bool]:
 @app.get("/api/starred")
 def list_starred() -> list[dict[str, Any]]:
     with read_connection() as db:
-        rows = db.execute("SELECT * FROM starred_items ORDER BY created_at, id").fetchall()
+        rows = db.execute("SELECT * FROM starred_items ORDER BY rank ASC, created_at ASC, id ASC").fetchall()
         return [_starred_dto(row) for row in rows]
 
 
@@ -1894,12 +2065,41 @@ def create_starred(body: dict[str, Any]) -> dict[str, Any]:
         if existing:
             return _starred_dto(existing)
         star_id = new_id()
+        next_rank = db.execute("SELECT COALESCE(MAX(rank), -1) + 1 FROM starred_items").fetchone()[0]
         db.execute(
-            "INSERT INTO starred_items(id, kind, placement_id, query, label, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (star_id, kind, placement_id, query if kind == "search" else "", label, now()),
+            "INSERT INTO starred_items(id, kind, placement_id, query, label, rank, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (star_id, kind, placement_id, query if kind == "search" else "", label, next_rank, now()),
         )
         created = db.execute("SELECT * FROM starred_items WHERE id = ?", (star_id,)).fetchone()
         return _starred_dto(created)
+
+
+@app.patch("/api/starred/reorder")
+def reorder_starred(body: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid reorder payload")
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(item, str) and item.strip() for item in ids):
+        raise HTTPException(400, "ids must be a list of non-empty strings")
+    if len(set(ids)) != len(ids):
+        raise HTTPException(400, "ids must not contain duplicates")
+    with transaction() as db:
+        existing_rows = db.execute(
+            "SELECT id FROM starred_items ORDER BY rank ASC, created_at ASC, id ASC"
+        ).fetchall()
+        existing_ids = [row["id"] for row in existing_rows]
+        existing_set = set(existing_ids)
+        unknown = [sid for sid in ids if sid not in existing_set]
+        if unknown:
+            raise HTTPException(404, f"Unknown starred item id: {unknown[0]}")
+        provided_set = set(ids)
+        final_order = list(ids) + [sid for sid in existing_ids if sid not in provided_set]
+        for rank, sid in enumerate(final_order):
+            db.execute("UPDATE starred_items SET rank = ? WHERE id = ?", (rank, sid))
+        rows = db.execute(
+            "SELECT * FROM starred_items ORDER BY rank ASC, created_at ASC, id ASC"
+        ).fetchall()
+        return [_starred_dto(row) for row in rows]
 
 
 @app.patch("/api/starred/{star_id}")
@@ -1924,6 +2124,124 @@ def delete_starred(star_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+def _normalize_shortcut_code(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise HTTPException(400, "Shortcut code must be a string")
+    code = raw.strip().lower()
+    if not code or len(code) > 64:
+        raise HTTPException(400, "Shortcut code must be between 1 and 64 characters")
+    return code
+
+
+@app.get("/api/shortcuts")
+def list_shortcuts() -> list[dict[str, Any]]:
+    with read_connection() as db:
+        rows = db.execute(
+            "SELECT * FROM shortcuts ORDER BY lower(code) ASC, created_at ASC, id ASC"
+        ).fetchall()
+        return [_shortcut_dto(row) for row in rows]
+
+
+@app.post("/api/shortcuts")
+def create_shortcut(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid shortcut payload")
+    code = _normalize_shortcut_code(body.get("code"))
+    target_type = body.get("targetType")
+    if target_type not in {"placement", "search"}:
+        raise HTTPException(400, "Invalid targetType; expected 'placement' or 'search'")
+    raw_pid = body.get("placementId")
+    placement_id = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+    raw_query = body.get("query")
+    query_val = raw_query.strip() if isinstance(raw_query, str) and raw_query.strip() else None
+    label = str(body.get("label") or "").strip()
+
+    if target_type == "placement":
+        if not placement_id:
+            raise HTTPException(400, "Placement shortcut requires placementId")
+        query_val = None
+    else:
+        if not query_val:
+            raise HTTPException(400, "Search shortcut requires a non-empty query")
+
+    with transaction() as db:
+        if placement_id is not None:
+            if not db.execute("SELECT 1 FROM placements WHERE id = ?", (placement_id,)).fetchone():
+                raise HTTPException(404, "Unknown placement")
+        dup = db.execute("SELECT 1 FROM shortcuts WHERE lower(code) = lower(?)", (code,)).fetchone()
+        if dup:
+            raise HTTPException(409, f"Shortcut code '{code}' already exists")
+        shortcut_id = new_id()
+        db.execute(
+            "INSERT INTO shortcuts(id, code, target_type, placement_id, query, label, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (shortcut_id, code, target_type, placement_id, query_val, label, now()),
+        )
+        created = db.execute("SELECT * FROM shortcuts WHERE id = ?", (shortcut_id,)).fetchone()
+        return _shortcut_dto(created)
+
+
+@app.patch("/api/shortcuts/{shortcut_id}")
+def update_shortcut(shortcut_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid shortcut payload")
+    with transaction() as db:
+        row = db.execute("SELECT * FROM shortcuts WHERE id = ?", (shortcut_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Shortcut not found")
+
+        code = _normalize_shortcut_code(body["code"]) if "code" in body else row["code"]
+        target_type = body["targetType"] if "targetType" in body else row["target_type"]
+        if target_type not in {"placement", "search"}:
+            raise HTTPException(400, "Invalid targetType; expected 'placement' or 'search'")
+        if "placementId" in body:
+            raw_pid = body["placementId"]
+            placement_id = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+        else:
+            placement_id = row["placement_id"]
+        if "query" in body:
+            raw_query = body["query"]
+            query_val = raw_query.strip() if isinstance(raw_query, str) and raw_query.strip() else None
+        else:
+            query_val = row["query"]
+        label = str(body["label"] or "").strip() if "label" in body else row["label"]
+
+        if target_type == "placement":
+            if not placement_id:
+                raise HTTPException(400, "Placement shortcut requires placementId")
+            query_val = None
+        else:
+            if not query_val:
+                raise HTTPException(400, "Search shortcut requires a non-empty query")
+
+        if placement_id is not None:
+            if not db.execute("SELECT 1 FROM placements WHERE id = ?", (placement_id,)).fetchone():
+                raise HTTPException(404, "Unknown placement")
+        dup = db.execute(
+            "SELECT 1 FROM shortcuts WHERE lower(code) = lower(?) AND id <> ?",
+            (code, shortcut_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(409, f"Shortcut code '{code}' already exists")
+
+        db.execute(
+            "UPDATE shortcuts SET code = ?, target_type = ?, placement_id = ?, query = ?, label = ? WHERE id = ?",
+            (code, target_type, placement_id, query_val, label, shortcut_id),
+        )
+        updated = db.execute("SELECT * FROM shortcuts WHERE id = ?", (shortcut_id,)).fetchone()
+        return _shortcut_dto(updated)
+
+
+@app.delete("/api/shortcuts/{shortcut_id}")
+def delete_shortcut(shortcut_id: str) -> dict[str, bool]:
+    with transaction() as db:
+        row = db.execute("SELECT 1 FROM shortcuts WHERE id = ?", (shortcut_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Shortcut not found")
+        db.execute("DELETE FROM shortcuts WHERE id = ?", (shortcut_id,))
+    return {"ok": True}
+
+
 VALID_TAG_COLORS = {"red", "orange", "yellow", "green", "teal", "sky", "blue", "purple", "pink", "gray"}
 
 SETTING_DEFAULTS: dict[str, Any] = {
@@ -1937,6 +2255,8 @@ SETTING_ENUMS: dict[str, frozenset[str]] = {
     "density": frozenset({"default", "compact", "comfortable"}),
     "weekStart": frozenset({"sunday", "monday"}),
     "imageThumbSize": frozenset({"big", "small"}),
+    "imageThumbnailSize": frozenset({"big", "small"}),
+    "sidebarOpen": frozenset({"true", "false"}),
     "timeFormat": frozenset({"12h", "24h"}),
     "homeLayoutMode": frozenset({"list", "board", "table"}),
 }
@@ -2082,6 +2402,7 @@ if TESTING:
         with transaction() as db:
             db.execute("DELETE FROM settings")
             db.execute("DELETE FROM tag_colors")
+            db.execute("DELETE FROM shortcuts")
             db.execute("DELETE FROM starred_items")
             db.execute("DELETE FROM attachments")
             db.execute("DELETE FROM operation_typing")

@@ -10,6 +10,7 @@ import {
   type TextTerm,
 } from '../search'
 import { referenceTitle, safeHref } from './richText'
+import { formatDateRange } from '../dates'
 
 type VElement = {
   tag: 'b' | 'i' | 'u' | 's' | 'code' | 'a' | 'span' | 'mark' | 'time'
@@ -340,6 +341,8 @@ export function buildPreviewNodes(
   onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
   onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void,
   onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void,
+  dateFormat?: string,
+  highlightField: 'text' | 'note' = 'text',
 ) {
   const boundaries = new Set<number>([0, doc.text.length])
   for (const mark of doc.marks) {
@@ -353,7 +356,7 @@ export function buildPreviewNodes(
         .filter((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
         .map((mark) => ({ date: mark.date, endDate: mark.endDate }))
     : undefined
-  const highlightTerms = searchQuery ? resolveHighlightTerms(doc.text, searchQuery, 'text', docDates) : undefined
+  const highlightTerms = searchQuery ? resolveHighlightTerms(doc.text, searchQuery, highlightField, docDates) : undefined
   const textTerms = highlightTerms?.textTerms ?? []
   for (let index = 0; index < points.length - 1; index++) {
     const start = points[index]
@@ -395,7 +398,9 @@ export function buildPreviewNodes(
 
     if (dateMark) {
       if (start !== dateMark.start) continue
-      const raw = doc.text.slice(dateMark.start, dateMark.end)
+      const raw = dateFormat
+        ? formatDateRange(dateMark.date, dateMark.endDate, dateFormat)
+        : doc.text.slice(dateMark.start, dateMark.end)
       const matched = highlightTerms
         ? dateMarkMatchesQuery(dateMark, {
             ...searchQuery!,
@@ -536,6 +541,8 @@ type Props = {
   placementByNode?: ReadonlyMap<NodeId, PlacementId>
   tagColors?: ReadonlyMap<string, string>
   searchQuery?: Query
+  dateFormat?: string
+  highlightField?: 'text' | 'note'
   onNavigate?: (nodeId: NodeId) => void
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
@@ -551,6 +558,8 @@ export function RichPreview({
   placementByNode,
   tagColors,
   searchQuery,
+  dateFormat,
+  highlightField = 'text',
   onNavigate,
   onToggleTag,
   onOpenTagColor,
@@ -559,13 +568,19 @@ export function RichPreview({
   onRemoveDate,
   onOpenLinkPopover,
 }: Props) {
-  const hasSearchText = Boolean(searchQuery?.text.length)
+  const hasSearchText = Boolean(
+    searchQuery?.text.length || (highlightField === 'note' && searchQuery?.noteText.length),
+  )
   if (!doc.marks.length && !hasSearchText) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
-      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate, onOpenLinkPopover), 'rich')}
+      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate, onOpenLinkPopover, dateFormat, highlightField), 'rich')}
     </div>
   )
+}
+
+export function previewToReact(children: VChild[], prefix: string): ReactNode[] {
+  return toReact(children, prefix)
 }
 
 export function CodeSearchPreview({
@@ -586,6 +601,6 @@ export function CodeSearchPreview({
   )
 }
 
-export function renderInlineRichText(doc: RichText, nodes: ReadonlyMap<NodeId, Node>): ReactNode[] {
-  return toReact(buildPreviewNodes(doc, nodes, undefined, undefined, undefined, undefined, true), 'inline')
+export function renderInlineRichText(doc: RichText, nodes: ReadonlyMap<NodeId, Node>, dateFormat?: string): ReactNode[] {
+  return toReact(buildPreviewNodes(doc, nodes, undefined, undefined, undefined, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, dateFormat), 'inline')
 }

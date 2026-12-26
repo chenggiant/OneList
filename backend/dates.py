@@ -159,8 +159,9 @@ def parse_numeric_date(raw: str, today: date | None = None) -> str | None:
     return None
 
 
-def _week_bounds(base: date, offset_weeks: int) -> tuple[str, str]:
-    start = base - timedelta(days=_js_weekday(base)) + timedelta(weeks=offset_weeks)
+def _week_bounds(base: date, offset_weeks: int, week_start: str = "sunday") -> tuple[str, str]:
+    days_since_start = base.weekday() if week_start == "monday" else _js_weekday(base)
+    start = base - timedelta(days=days_since_start) + timedelta(weeks=offset_weeks)
     end = start + timedelta(days=6)
     return start.isoformat(), end.isoformat()
 
@@ -178,7 +179,11 @@ def _year_bounds(base: date, offset_years: int) -> tuple[str, str]:
     return f"{year:04d}-01-01", f"{year:04d}-12-31"
 
 
-def parse_single_date_expression(raw: str, today: date | None = None) -> tuple[str, str] | None:
+def parse_single_date_expression(
+    raw: str,
+    today: date | None = None,
+    week_start: str = "sunday",
+) -> tuple[str, str] | None:
     today = today or date.today()
     lower = " ".join(raw.strip().lower().split())
     if not lower:
@@ -193,11 +198,11 @@ def parse_single_date_expression(raw: str, today: date | None = None) -> tuple[s
         iso = (today - timedelta(days=1)).isoformat()
         return iso, iso
     if lower == "this week":
-        return _week_bounds(today, 0)
+        return _week_bounds(today, 0, week_start)
     if lower == "next week":
-        return _week_bounds(today, 1)
+        return _week_bounds(today, 1, week_start)
     if lower == "last week":
-        return _week_bounds(today, -1)
+        return _week_bounds(today, -1, week_start)
     if lower == "this month":
         return _month_bounds(today, 0)
     if lower == "next month":
