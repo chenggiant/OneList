@@ -1,8 +1,21 @@
 export type NodeId = string & { readonly __brand: 'node' }
 export type PlacementId = string & { readonly __brand: 'placement' }
 
+export type TextColorId =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'teal'
+  | 'sky'
+  | 'blue'
+  | 'purple'
+  | 'pink'
+  | 'gray'
+
 export type Mark =
-  | { kind: 'bold' | 'italic' | 'underline' | 'code'; start: number; end: number }
+  | { kind: 'bold' | 'italic' | 'underline' | 'strike' | 'code'; start: number; end: number }
+  | { kind: 'color' | 'highlight'; start: number; end: number; color: TextColorId }
   | { kind: 'link'; start: number; end: number; href: string }
   | { kind: 'tag' | 'mention'; start: number; end: number; value: string }
   | { kind: 'reference'; start: number; end: number; target: NodeId }
@@ -56,7 +69,7 @@ export type ChildEdge = { id: string; parentNodeId: NodeId; childNodeId: NodeId;
 export type Workspace = { version: 2; rootPlacementId: PlacementId; nodes: Node[]; placements: Placement[]; edges: ChildEdge[] }
 export type Cursor = { placementId: PlacementId | null; start: number; end: number; target?: 'content' | 'note' }
 export type Command =
-  | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId }
+  | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId; newLayoutMode?: LayoutMode }
   | { op: 'mergePlacement'; placementId: PlacementId; targetPlacementId: PlacementId; beforeCursor?: Cursor }
   | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText; newNodeId?: NodeId; newPlacementId?: PlacementId; collapsed?: boolean }
   | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: LayoutMode }

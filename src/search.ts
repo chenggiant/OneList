@@ -13,7 +13,26 @@ import {
 } from './dates.ts'
 
 export type CompletionOperator = 'completed' | 'incomplete'
-export type PropertyOperator = 'hasNote' | 'hasFile' | 'hasImage' | 'hasDate' | 'isMirror' | 'isBacklinks' | 'isBoard' | 'isCodeBlock'
+export type PropertyOperator =
+  | 'hasNote'
+  | 'hasFile'
+  | 'hasImage'
+  | 'hasDate'
+  | 'isMirror'
+  | 'isBacklinks'
+  | 'isTodo'
+  | 'isNumbered'
+  | 'isH1'
+  | 'isH2'
+  | 'isH3'
+  | 'isHeading'
+  | 'isParagraph'
+  | 'isQuote'
+  | 'isDivider'
+  | 'isBoard'
+  | 'isTable'
+  | 'isCodeBlock'
+  | 'isBullet'
 export type TextTerm = { value: string; exact: boolean }
 export type TimeFilterField = 'createdAt' | 'updatedAt' | 'completedAt'
 export type TimeFilter = {
@@ -301,8 +320,19 @@ function propertyFor(lower: string): PropertyOperator | null {
   if (lower === 'has:date') return 'hasDate'
   if (lower === 'is:mirror' || lower === 'is:mirrored') return 'isMirror'
   if (lower === 'is:backlinks' || lower === 'is:backlink') return 'isBacklinks'
+  if (lower === 'is:todo' || lower === 'is:to-do') return 'isTodo'
+  if (lower === 'is:numbered' || lower === 'is:number') return 'isNumbered'
+  if (lower === 'is:h1') return 'isH1'
+  if (lower === 'is:h2') return 'isH2'
+  if (lower === 'is:h3') return 'isH3'
+  if (lower === 'is:heading') return 'isHeading'
+  if (lower === 'is:paragraph' || lower === 'is:p') return 'isParagraph'
+  if (lower === 'is:quote' || lower === 'is:blockquote') return 'isQuote'
+  if (lower === 'is:divider') return 'isDivider'
   if (lower === 'is:board') return 'isBoard'
+  if (lower === 'is:table') return 'isTable'
   if (lower === 'is:code-block' || lower === 'is:codeblock' || lower === 'is:code') return 'isCodeBlock'
+  if (lower === 'is:bullet' || lower === 'is:bullets' || lower === 'is:list') return 'isBullet'
   return null
 }
 
@@ -677,7 +707,7 @@ export function parseQuery(raw: string, now: Date = new Date()): Query {
       kind = 'completed'
       pushUnique(current.completion, 'completed')
       pushUnique(query.completion, 'completed')
-    } else if (!isQuoted && (lower === 'is:incomplete' || lower === 'is:open' || lower === 'is:todo')) {
+    } else if (!isQuoted && (lower === 'is:incomplete' || lower === 'is:open')) {
       kind = 'incomplete'
       pushUnique(current.completion, 'incomplete')
       pushUnique(query.completion, 'incomplete')
@@ -969,10 +999,32 @@ function hasProperty(node: Node, doc: NodeDoc, prop: PropertyOperator, ctx: Matc
       return (ctx.occurrenceCounts.get(node.id) ?? 0) > 1
     case 'isBacklinks':
       return Boolean(ctx.backlinkTargetIds?.has(node.id))
+    case 'isTodo':
+      return node.layoutMode === 'todo'
+    case 'isNumbered':
+      return node.layoutMode === 'numbered'
+    case 'isH1':
+      return node.layoutMode === 'h1'
+    case 'isH2':
+      return node.layoutMode === 'h2'
+    case 'isH3':
+      return node.layoutMode === 'h3'
+    case 'isHeading':
+      return node.layoutMode === 'h1' || node.layoutMode === 'h2' || node.layoutMode === 'h3'
+    case 'isParagraph':
+      return node.layoutMode === 'paragraph'
+    case 'isQuote':
+      return node.layoutMode === 'quote'
+    case 'isDivider':
+      return node.layoutMode === 'divider'
     case 'isBoard':
       return node.layoutMode === 'board'
+    case 'isTable':
+      return node.layoutMode === 'table'
     case 'isCodeBlock':
       return node.layoutMode === 'code'
+    case 'isBullet':
+      return (node.layoutMode ?? 'list') === 'list'
   }
 }
 

@@ -12,7 +12,7 @@ import {
 import { referenceTitle, safeHref } from './richText'
 
 type VElement = {
-  tag: 'b' | 'i' | 'u' | 'code' | 'a' | 'span' | 'mark' | 'time'
+  tag: 'b' | 'i' | 'u' | 's' | 'code' | 'a' | 'span' | 'mark' | 'time'
   props: Record<string, unknown>
   children: VChild[]
 }
@@ -22,12 +22,46 @@ const KIND_ORDER: Record<Mark['kind'], number> = {
   reference: 0,
   date: 1,
   link: 2,
-  bold: 3,
-  italic: 4,
-  underline: 5,
-  code: 6,
-  tag: 7,
-  mention: 8,
+  color: 3,
+  highlight: 4,
+  bold: 5,
+  italic: 6,
+  underline: 7,
+  strike: 8,
+  code: 9,
+  tag: 10,
+  mention: 11,
+}
+
+function isInlineStyleMark(mark: Mark): boolean {
+  return mark.kind === 'bold'
+    || mark.kind === 'italic'
+    || mark.kind === 'underline'
+    || mark.kind === 'strike'
+    || mark.kind === 'code'
+    || mark.kind === 'color'
+    || mark.kind === 'highlight'
+}
+
+function wrapStyleMark(content: VChild, mark: Mark): VChild {
+  if (mark.kind === 'bold') return wrap(content, 'b')
+  if (mark.kind === 'italic') return wrap(content, 'i')
+  if (mark.kind === 'underline') return wrap(content, 'u')
+  if (mark.kind === 'strike') return wrap(content, 's')
+  if (mark.kind === 'code') return wrap(content, 'code', { className: 'inline-code' })
+  if (mark.kind === 'color') {
+    return wrap(content, 'span', {
+      className: `wf-text-color wf-tc-${mark.color}`,
+      'data-text-color': mark.color,
+    })
+  }
+  if (mark.kind === 'highlight') {
+    return wrap(content, 'span', {
+      className: `wf-highlight wf-hl-${mark.color}`,
+      'data-highlight': mark.color,
+    })
+  }
+  return content
 }
 
 function sameProps(a: Record<string, unknown>, b: Record<string, unknown>) {
@@ -74,6 +108,7 @@ function toReact(children: VChild[], prefix: string): ReactNode[] {
     if (child.tag === 'b') return <b key={key} {...props}>{toReact(child.children, key)}</b>
     if (child.tag === 'i') return <i key={key} {...props}>{toReact(child.children, key)}</i>
     if (child.tag === 'u') return <u key={key} {...props}>{toReact(child.children, key)}</u>
+    if (child.tag === 's') return <s key={key} {...props}>{toReact(child.children, key)}</s>
     if (child.tag === 'code') return <code key={key} {...props}>{toReact(child.children, key)}</code>
     if (child.tag === 'time') return <time key={key} {...props}>{toReact(child.children, key)}</time>
     if (child.tag === 'mark') return <mark key={key} {...props}>{toReact(child.children, key)}</mark>
@@ -275,7 +310,7 @@ function wrapCoveringFormats(
   const covering = marks
     .filter(
       mark =>
-        (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code')
+        isInlineStyleMark(mark)
         && mark.start <= tokenStart
         && mark.end >= tokenEnd,
     )
@@ -286,10 +321,7 @@ function wrapCoveringFormats(
     })
   let result = content
   for (const mark of covering) {
-    if (mark.kind === 'bold') result = wrap(result, 'b')
-    else if (mark.kind === 'italic') result = wrap(result, 'i')
-    else if (mark.kind === 'underline') result = wrap(result, 'u')
-    else if (mark.kind === 'code') result = wrap(result, 'code', { className: 'inline-code' })
+    result = wrapStyleMark(result, mark)
   }
   return result
 }
@@ -327,7 +359,7 @@ export function buildPreviewNodes(
     const end = points[index + 1]
     if (end <= start) continue
     const category = (mark: Mark) =>
-      mark.kind === 'reference' || mark.kind === 'date' ? 3 : mark.kind === 'link' ? 2 : (mark.kind === 'bold' || mark.kind === 'italic' || mark.kind === 'underline' || mark.kind === 'code') ? 0 : 1
+      mark.kind === 'reference' || mark.kind === 'date' ? 3 : mark.kind === 'link' ? 2 : isInlineStyleMark(mark) ? 0 : 1
     const active = doc.marks
       .filter(mark => mark.start <= start && mark.end >= end)
       .sort((a, b) => {
@@ -401,11 +433,9 @@ export function buildPreviewNodes(
     for (const piece of pieces) {
       let content: VChild = piece
       for (const mark of active) {
-        if (mark.kind === 'bold') content = wrap(content, 'b')
-        else if (mark.kind === 'italic') content = wrap(content, 'i')
-        else if (mark.kind === 'underline') content = wrap(content, 'u')
-        else if (mark.kind === 'code') content = wrap(content, 'code', { className: 'inline-code' })
-        else if (mark.kind === 'link') {
+        if (isInlineStyleMark(mark)) {
+          content = wrapStyleMark(content, mark)
+        } else if (mark.kind === 'link') {
           const href = safeHref(mark.href)
           if (href) {
             content = staticOnly
@@ -459,6 +489,24 @@ export function RichPreview({
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
       {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate), 'rich')}
+    </div>
+  )
+}
+
+export function CodeSearchPreview({
+  text,
+  searchQuery,
+}: {
+  text: string
+  searchQuery: Query
+}) {
+  if (!searchQuery.text.length || !text) return null
+  const highlightTerms = resolveHighlightTerms(text, searchQuery, 'text')
+  if (!highlightTerms.textTerms.length) return null
+  const pieces = highlightTextSegment(text, highlightTerms.textTerms, text, 0)
+  return (
+    <div className="rich-preview code-search-preview" data-testid="code-search-preview" aria-hidden="true">
+      {toReact(pieces, 'code-match')}
     </div>
   )
 }

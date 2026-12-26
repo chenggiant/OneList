@@ -1,11 +1,26 @@
-import type { Mark, Node, NodeId, Placement, PlacementId, RichText } from '../domain'
+import type { Mark, Node, NodeId, Placement, PlacementId, RichText, TextColorId } from '../domain'
 import { formatDateRange, isValidIsoDate, normalizeDateRange } from '../dates.ts'
 
-export type FormatKind = 'bold' | 'italic' | 'underline' | 'code'
+export type FormatKind = 'bold' | 'italic' | 'underline' | 'strike' | 'code'
 export type TextRange = { start: number; end: number }
 export type TextDiff = { start: number; oldEnd: number; newEnd: number }
 
-const FORMAT_KINDS: FormatKind[] = ['bold', 'italic', 'underline', 'code']
+export const TEXT_COLORS: ReadonlyArray<{ id: TextColorId; label: string }> = [
+  { id: 'red', label: 'Red' },
+  { id: 'orange', label: 'Orange' },
+  { id: 'yellow', label: 'Yellow' },
+  { id: 'green', label: 'Green' },
+  { id: 'teal', label: 'Teal' },
+  { id: 'sky', label: 'Sky' },
+  { id: 'blue', label: 'Blue' },
+  { id: 'purple', label: 'Purple' },
+  { id: 'pink', label: 'Pink' },
+  { id: 'gray', label: 'Gray' },
+]
+
+const VALID_TEXT_COLORS = new Set<TextColorId>(TEXT_COLORS.map(entry => entry.id))
+const FORMAT_KINDS: FormatKind[] = ['bold', 'italic', 'underline', 'strike', 'code']
+const COLOR_KINDS: ReadonlyArray<'color' | 'highlight'> = ['color', 'highlight']
 const ATOMIC_MARK_KINDS = new Set<Mark['kind']>(['date', 'reference', 'tag', 'mention'])
 
 export function diffText(oldText: string, newText: string, anchor?: TextRange): TextDiff {
@@ -90,6 +105,42 @@ function subtractRange(ranges: TextRange[], start: number, end: number) {
   return result
 }
 
+function normalizeColorChannel(
+  marks: readonly Mark[],
+  kind: 'color' | 'highlight',
+  length: number,
+): Array<Extract<Mark, { kind: 'color' | 'highlight' }>> {
+  let segments: Array<{ start: number; end: number; color: TextColorId }> = []
+  for (const mark of marks) {
+    if (mark.kind !== kind) continue
+    if (!VALID_TEXT_COLORS.has(mark.color)) continue
+    const start = Math.max(0, Math.min(mark.start, length))
+    const end = Math.max(0, Math.min(mark.end, length))
+    if (end <= start) continue
+    const next: Array<{ start: number; end: number; color: TextColorId }> = []
+    for (const seg of segments) {
+      if (seg.end <= start || seg.start >= end) {
+        next.push(seg)
+      } else {
+        if (seg.start < start) next.push({ start: seg.start, end: start, color: seg.color })
+        if (seg.end > end) next.push({ start: end, end: seg.end, color: seg.color })
+      }
+    }
+    next.push({ start, end, color: mark.color })
+    next.sort((a, b) => a.start - b.start || a.end - b.end)
+    segments = []
+    for (const seg of next) {
+      const last = segments.at(-1)
+      if (last && seg.start <= last.end && last.color === seg.color) {
+        last.end = Math.max(last.end, seg.end)
+      } else {
+        segments.push({ ...seg })
+      }
+    }
+  }
+  return segments.map(seg => ({ kind, start: seg.start, end: seg.end, color: seg.color }))
+}
+
 export function normalizeMarks(marks: Mark[], length: number): Mark[] {
   const result: Mark[] = []
   for (const kind of FORMAT_KINDS) {
@@ -99,9 +150,12 @@ export function normalizeMarks(marks: Mark[], length: number): Mark[] {
       .filter(range => range.end > range.start)
     for (const range of mergeRanges(ranges)) result.push({ kind, start: range.start, end: range.end })
   }
+  for (const kind of COLOR_KINDS) {
+    for (const mark of normalizeColorChannel(marks, kind, length)) result.push(mark)
+  }
   const seen = new Set<string>()
   for (const mark of marks) {
-    if (FORMAT_KINDS.includes(mark.kind as FormatKind)) continue
+    if (FORMAT_KINDS.includes(mark.kind as FormatKind) || mark.kind === 'color' || mark.kind === 'highlight') continue
     const start = Math.max(0, Math.min(mark.start, length))
     const end = Math.max(0, Math.min(mark.end, length))
     if (end <= start) continue
@@ -362,6 +416,294 @@ export function toggleFormat(doc: RichText, kind: FormatKind, start: number, end
   if (to <= from) return doc
   const ranges = formatRanges(doc, kind)
   return setFormat(doc, kind, from, to, !covers(ranges, from, to))
+}
+
+export function setTextColor(
+  doc: RichText,
+  kind: 'color' | 'highlight',
+  start: number,
+  end: number,
+  color: TextColorId | null,
+): RichText {
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  if (to <= from) return doc
+  if (color !== null && !VALID_TEXT_COLORS.has(color)) return doc
+  const marks: Mark[] = doc.marks.filter(mark => mark.kind !== kind)
+  for (const mark of doc.marks) {
+    if (mark.kind !== kind) continue
+    if (mark.end <= from || mark.start >= to) {
+      marks.push(mark)
+    } else {
+      if (mark.start < from) marks.push({ ...mark, start: mark.start, end: from })
+      if (mark.end > to) marks.push({ ...mark, start: to, end: mark.end })
+    }
+  }
+  if (color !== null) marks.push({ kind, start: from, end: to, color })
+  return { text: doc.text, marks: normalizeMarks(marks, doc.text.length) }
+}
+
+export function activeColorInRange(
+  doc: RichText,
+  kind: 'color' | 'highlight',
+  start: number,
+  end: number,
+): TextColorId | null {
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  if (to <= from) return null
+  const overlapping = doc.marks.filter(
+    (mark): mark is Extract<Mark, { kind: 'color' | 'highlight' }> =>
+      mark.kind === kind && mark.start < to && mark.end > from,
+  )
+  if (overlapping.length === 0) return null
+  const candidate = overlapping[0].color
+  if (overlapping.some(mark => mark.color !== candidate)) return null
+  const ranges = mergeRanges(overlapping.map(mark => ({ start: mark.start, end: mark.end })))
+  return covers(ranges, from, to) ? candidate : null
+}
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++
+  return backslashes % 2 === 1
+}
+
+function findUnescapedDelimiter(
+  prefix: string,
+  delimiter: string,
+  closeStart: number,
+  disallowAdjacentChar?: string,
+): number {
+  const lineStart = prefix.lastIndexOf('\n', closeStart - 1) + 1
+  const delimLen = delimiter.length
+  for (let i = closeStart - delimLen; i >= lineStart; i--) {
+    if (prefix.slice(i, i + delimLen) !== delimiter) continue
+    if (isEscapedAt(prefix, i)) continue
+    if (disallowAdjacentChar) {
+      if (i > 0 && prefix[i - 1] === disallowAdjacentChar) continue
+      if (i + delimLen < prefix.length && prefix[i + delimLen] === disallowAdjacentChar) continue
+    }
+    return i
+  }
+  return -1
+}
+
+function replaceSpanWithMark(
+  doc: RichText,
+  openIdx: number,
+  innerStart: number,
+  innerEnd: number,
+  closeEnd: number,
+  newMark: Mark,
+): { doc: RichText; caret: number } {
+  const inner = doc.text.slice(innerStart, innerEnd)
+  const newText = doc.text.slice(0, openIdx) + inner + doc.text.slice(closeEnd)
+  const spanLen = closeEnd - openIdx
+  const innerLen = inner.length
+  const delta = innerLen - spanLen
+
+  const mapOffset = (offset: number): number => {
+    if (offset <= openIdx) return offset
+    if (offset <= innerStart) return openIdx
+    if (offset <= innerEnd) return openIdx + (offset - innerStart)
+    if (offset <= closeEnd) return openIdx + innerLen
+    return offset + delta
+  }
+
+  const adjustedMarks: Mark[] = []
+  for (const mark of doc.marks) {
+    const start = mapOffset(mark.start)
+    const end = mapOffset(mark.end)
+    if (end <= start) continue
+    if (mark.kind === 'date') {
+      const expected = formatDateRange(mark.date, mark.endDate)
+      if (newText.slice(start, end) !== expected) continue
+    }
+    if (mark.kind === 'reference') {
+      const oldRaw = doc.text.slice(mark.start, mark.end)
+      if (oldRaw.startsWith('[[') && oldRaw.endsWith(']]')) {
+        const raw = newText.slice(start, end)
+        if (!raw.startsWith('[[') || !raw.endsWith(']]')) continue
+      }
+    }
+    if (newMark.kind === 'link' && mark.kind === 'link') {
+      if (start < newMark.end && end > newMark.start) {
+        if (start < newMark.start) adjustedMarks.push({ ...mark, start, end: newMark.start })
+        if (end > newMark.end) adjustedMarks.push({ ...mark, start: newMark.end, end })
+        continue
+      }
+    }
+    adjustedMarks.push({ ...mark, start, end })
+  }
+  adjustedMarks.push(newMark)
+  return {
+    doc: { text: newText, marks: normalizeMarks(adjustedMarks, newText.length) },
+    caret: openIdx + innerLen,
+  }
+}
+
+export function applyInlineMarkdownTrigger(
+  doc: RichText,
+  caret: number,
+): { doc: RichText; caret: number } | null {
+  const pos = Math.max(0, Math.min(caret, doc.text.length))
+  if (pos < 3) return null
+  const prefix = doc.text.slice(0, pos)
+  const inCode = (start: number, end: number) =>
+    doc.marks.some(mark => mark.kind === 'code' && mark.start < end && mark.end > start)
+
+  // 1. Bold: **text**
+  if (prefix.endsWith('**') && !isEscapedAt(prefix, pos - 2)) {
+    const closeStart = pos - 2
+    const openIdx = findUnescapedDelimiter(prefix, '**', closeStart, '*')
+    if (openIdx !== -1 && openIdx + 2 < closeStart) {
+      const innerStart = openIdx + 2
+      const inner = prefix.slice(innerStart, closeStart)
+      if (
+        inner.trim().length > 0
+        && !inner.startsWith('*')
+        && !inner.endsWith('*')
+        && !inner.includes('\n')
+        && !inner.includes('**')
+        && !inCode(openIdx, pos)
+      ) {
+        return replaceSpanWithMark(doc, openIdx, innerStart, closeStart, pos, {
+          kind: 'bold',
+          start: openIdx,
+          end: openIdx + inner.length,
+        })
+      }
+    }
+  }
+
+  // 2. Strikethrough: ~~text~~
+  if (prefix.endsWith('~~') && !isEscapedAt(prefix, pos - 2)) {
+    const closeStart = pos - 2
+    const openIdx = findUnescapedDelimiter(prefix, '~~', closeStart, '~')
+    if (openIdx !== -1 && openIdx + 2 < closeStart) {
+      const innerStart = openIdx + 2
+      const inner = prefix.slice(innerStart, closeStart)
+      if (
+        inner.trim().length > 0
+        && !inner.startsWith('~')
+        && !inner.endsWith('~')
+        && !inner.includes('\n')
+        && !inner.includes('~~')
+        && !inCode(openIdx, pos)
+      ) {
+        return replaceSpanWithMark(doc, openIdx, innerStart, closeStart, pos, {
+          kind: 'strike',
+          start: openIdx,
+          end: openIdx + inner.length,
+        })
+      }
+    }
+  }
+
+  // 3. Inline code: `text` (avoid `` and ```)
+  if (
+    prefix.endsWith('`')
+    && (pos < 2 || prefix[pos - 2] !== '`')
+    && !isEscapedAt(prefix, pos - 1)
+  ) {
+    const closeStart = pos - 1
+    const openIdx = findUnescapedDelimiter(prefix, '`', closeStart, '`')
+    if (openIdx !== -1 && openIdx + 1 < closeStart) {
+      const innerStart = openIdx + 1
+      const inner = prefix.slice(innerStart, closeStart)
+      if (inner.length > 0 && !inner.includes('\n') && !inner.includes('`') && !inCode(openIdx, pos)) {
+        return replaceSpanWithMark(doc, openIdx, innerStart, closeStart, pos, {
+          kind: 'code',
+          start: openIdx,
+          end: openIdx + inner.length,
+        })
+      }
+    }
+  }
+
+  // 4. Italic: *text* (avoiding **)
+  if (
+    prefix.endsWith('*')
+    && (pos < 2 || prefix[pos - 2] !== '*')
+    && !isEscapedAt(prefix, pos - 1)
+  ) {
+    const closeStart = pos - 1
+    const openIdx = findUnescapedDelimiter(prefix, '*', closeStart, '*')
+    if (openIdx !== -1 && openIdx + 1 < closeStart) {
+      const innerStart = openIdx + 1
+      const inner = prefix.slice(innerStart, closeStart)
+      if (
+        inner.trim().length > 0
+        && !inner.startsWith(' ')
+        && !inner.endsWith(' ')
+        && !inner.includes('\n')
+        && !inner.includes('*')
+        && !inCode(openIdx, pos)
+      ) {
+        return replaceSpanWithMark(doc, openIdx, innerStart, closeStart, pos, {
+          kind: 'italic',
+          start: openIdx,
+          end: openIdx + inner.length,
+        })
+      }
+    }
+  }
+
+  // 5. Markdown link: [label](url)
+  if (prefix.endsWith(')') && !isEscapedAt(prefix, pos - 1)) {
+    const lineStart = prefix.lastIndexOf('\n') + 1
+    const line = prefix.slice(lineStart)
+    // Walk backwards from closing ')' to find matching '(' with balanced parens
+    let depth = 0
+    let urlOpenInLine = -1
+    for (let i = line.length - 1; i >= 0; i--) {
+      const ch = line[i]
+      if (ch === ')') depth++
+      else if (ch === '(') {
+        depth--
+        if (depth === 0) {
+          urlOpenInLine = i
+          break
+        }
+      } else if (/\s/.test(ch)) {
+        break
+      }
+    }
+    if (urlOpenInLine >= 3 && line[urlOpenInLine - 1] === ']') {
+      const labelCloseInLine = urlOpenInLine - 1
+      const labelOpenInLine = line.lastIndexOf('[', labelCloseInLine - 1)
+      if (
+        labelOpenInLine !== -1
+        && (labelOpenInLine === 0 || line[labelOpenInLine - 1] !== '[')
+        && !isEscapedAt(line, labelOpenInLine)
+      ) {
+        const label = line.slice(labelOpenInLine + 1, labelCloseInLine)
+        const rawUrl = line.slice(urlOpenInLine + 1, line.length - 1)
+        const openIdx = lineStart + labelOpenInLine
+        if (
+          label.trim().length > 0
+          && !label.includes('[')
+          && !label.includes(']')
+          && !inCode(openIdx, pos)
+        ) {
+          const href = safeHref(rawUrl)
+          if (href) {
+            return replaceSpanWithMark(
+              doc,
+              openIdx,
+              openIdx + 1,
+              openIdx + 1 + label.length,
+              pos,
+              { kind: 'link', start: openIdx, end: openIdx + label.length, href },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  return null
 }
 
 export function applyLink(doc: RichText, start: number, end: number, rawHref: string | null): RichText | null {

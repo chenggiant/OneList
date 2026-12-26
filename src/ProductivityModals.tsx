@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import type { Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
+import type { LayoutMode, Node, NodeId, Placement, PlacementId, StarredItem, Workspace } from './domain'
 import { CrumbChevron, Icon, type Glyph } from './icons'
 import { trapTabKey } from './Modal'
 import { path } from './workspace'
@@ -432,15 +432,29 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
       ],
     },
     {
+      title: 'Formatting & Node Types',
+      items: [
+        { label: 'Bold / Italic / Underline', keys: `${mod}${sep}B / I / U` },
+        { label: 'Strikethrough', keys: `${shift}${sep}${mod}${sep}X` },
+        { label: 'Highlight (last color)', keys: `${shift}${sep}${mod}${sep}H` },
+        { label: 'Inline code', keys: `${shift}${sep}${mod}${sep}C` },
+        { label: 'Heading 1 / 2 / 3', keys: `${alt}${sep}${mod}${sep}1 / 2 / 3` },
+        { label: 'Paragraph', keys: `${alt}${sep}${mod}${sep}4` },
+        { label: 'Code block', keys: `${alt}${sep}${mod}${sep}6 / \`\`\`` },
+        { label: 'Quote block', keys: `${alt}${sep}${mod}${sep}7 / > ` },
+        { label: 'To-do', keys: `${alt}${sep}${mod}${sep}8 / [] ` },
+        { label: 'Numbered list', keys: `${alt}${sep}${mod}${sep}9 / 1. ` },
+        { label: 'Bullet list', keys: `${alt}${sep}${mod}${sep}0` },
+        { label: 'Divider', keys: '--- / /divider' },
+      ],
+    },
+    {
       title: 'Linking, Mirrors & Files',
       items: [
         { label: 'Insert internal link', keys: '[[' },
         { label: 'Mirror from existing node', keys: '((' },
         { label: 'Insert date picker / tag', keys: '!! / today + Enter / Tab' },
         { label: 'Upload file command', keys: '/upload' },
-        { label: 'Bold / Italic / Underline', keys: `${mod}${sep}B / I / U` },
-        { label: 'Inline code', keys: `${shift}${sep}${mod}${sep}C` },
-        { label: 'Code block', keys: `${alt}${sep}${mod}${sep}6 / \`\`\`` },
       ],
     },
     {
@@ -1019,6 +1033,7 @@ export function MultiSelectMenu({
   onIndent,
   onOutdent,
   onConvertToCodeBlock,
+  onSetLayoutMode,
   onMove,
   onDelete,
   onClear,
@@ -1029,6 +1044,7 @@ export function MultiSelectMenu({
   onIndent: () => void
   onOutdent: () => void
   onConvertToCodeBlock: () => void
+  onSetLayoutMode?: (mode: LayoutMode) => void
   onMove?: () => void
   onDelete: () => void
   onClear: () => void
@@ -1036,6 +1052,17 @@ export function MultiSelectMenu({
 }) {
   const mac = useMemo(() => isMacPlatform(), [])
   if (count === 0) return null
+  const turnIntoTypes: Array<{ mode: LayoutMode; label: string; testId: string; title: string }> = [
+    { mode: 'list', label: 'Bullet', testId: 'multi-select-type-list', title: `Turn into Bullet (${mac ? '⌥⌘0' : 'Alt+Ctrl+0'})` },
+    { mode: 'numbered', label: '1. List', testId: 'multi-select-type-numbered', title: `Turn into Numbered (${mac ? '⌥⌘9' : 'Alt+Ctrl+9'})` },
+    { mode: 'todo', label: 'To-do', testId: 'multi-select-type-todo', title: `Turn into To-do (${mac ? '⌥⌘8' : 'Alt+Ctrl+8'})` },
+    { mode: 'h1', label: 'H1', testId: 'multi-select-type-h1', title: `Turn into H1 (${mac ? '⌥⌘1' : 'Alt+Ctrl+1'})` },
+    { mode: 'h2', label: 'H2', testId: 'multi-select-type-h2', title: `Turn into H2 (${mac ? '⌥⌘2' : 'Alt+Ctrl+2'})` },
+    { mode: 'h3', label: 'H3', testId: 'multi-select-type-h3', title: `Turn into H3 (${mac ? '⌥⌘3' : 'Alt+Ctrl+3'})` },
+    { mode: 'paragraph', label: '¶ Text', testId: 'multi-select-type-paragraph', title: `Turn into Paragraph (${mac ? '⌥⌘4' : 'Alt+Ctrl+4'})` },
+    { mode: 'quote', label: 'Quote', testId: 'multi-select-type-quote', title: `Turn into Quote (${mac ? '⌥⌘7' : 'Alt+Ctrl+7'})` },
+    { mode: 'code', label: 'Code', testId: 'multi-select-type-code', title: `Turn into Code block (${mac ? '⌥⌘6' : 'Alt+Ctrl+6'})` },
+  ]
   return (
     <div
       className={'wf-selection-menu' + (shortcutsOpen ? ' shortcuts-open' : '')}
@@ -1058,8 +1085,31 @@ export function MultiSelectMenu({
         </button>
       )}
       <button type="button" data-testid="multi-select-code-block" onClick={onConvertToCodeBlock}>
-        <Icon name="code" size={14} /> Code block
+        <Icon name="code" size={14} /> Code block <kbd className="wf-keycap">{mac ? '⌥⌘6' : 'Alt+Ctrl+6'}</kbd>
       </button>
+      {onSetLayoutMode && (
+        <>
+          <hr className="wf-menu-divider" />
+          <div className="wf-ms-section-label">Turn into</div>
+          <div className="wf-ms-type-grid" role="group" aria-label="Turn selected into">
+            {turnIntoTypes.map(item => (
+              <button
+                key={item.mode}
+                type="button"
+                className="wf-ms-type-btn"
+                data-testid={item.testId}
+                title={item.title}
+                onClick={() => {
+                  if (item.mode === 'code') onConvertToCodeBlock()
+                  else onSetLayoutMode(item.mode)
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
       <hr className="wf-menu-divider" />
       <button type="button" className="danger" data-testid="multi-select-delete" onClick={onDelete}>
         <Icon name="trash" size={14} /> Delete <kbd className="wf-keycap">{mac ? '⇧⌘⌫' : 'Ctrl+Shift+Bksp'}</kbd>

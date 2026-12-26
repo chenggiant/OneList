@@ -39,7 +39,14 @@ from xml.etree import ElementTree
 
 from fastapi import HTTPException
 
-from backend.documents import DocumentError, parse_rich_text, validate_cursor
+from backend.documents import (
+    DocumentError,
+    MARK_KINDS as DOC_MARK_KINDS,
+    SIMPLE_MARKS,
+    VALID_TEXT_COLORS,
+    parse_rich_text,
+    validate_cursor,
+)
 from backend.graph import LAYOUT_MODES as GRAPH_LAYOUT_MODES, materialize_children, resolve_rank, sequence_rank
 from backend.history import capture_delta
 
@@ -65,7 +72,7 @@ NOTE_ATTR = "_loomtree_note"
 NOTE_MARKS_ATTR = "_loomtree_note_marks"
 BACKLINKS_ATTR = "_loomtree_backlinks"
 
-MARK_KINDS = {"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"}
+MARK_KINDS = set(DOC_MARK_KINDS)
 LAYOUT_MODES = set(GRAPH_LAYOUT_MODES)
 FOREIGN_LAYOUT_ALIASES = {
     "bullet": "list",
@@ -158,8 +165,13 @@ def _validate_marks(raw: Any, text: str, label: str) -> list[dict[str, Any]]:
             or end > limit
         ):
             raise HTTPException(422, f"Invalid {label} range")
-        if kind in {"bold", "italic", "underline", "code"}:
+        if kind in SIMPLE_MARKS:
             marks.append({"kind": kind, "start": start, "end": end})
+        elif kind in {"color", "highlight"}:
+            color = item.get("color")
+            if not isinstance(color, str) or color not in VALID_TEXT_COLORS:
+                raise HTTPException(422, f"Invalid {label} color")
+            marks.append({"kind": kind, "start": start, "end": end, "color": color})
         elif kind == "link":
             href = item.get("href")
             if not isinstance(href, str):
@@ -769,8 +781,16 @@ def export_plain(data: dict[str, Any]) -> str:
         node = nodes.get(placement.get("nodeId"))
         if not node:
             continue
-        text = node["text"]["text"].replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-        lines.append("  " * depth + text)
+        raw_text = node["text"]["text"].replace("\r\n", "\n").replace("\r", "\n")
+        indent = "  " * depth
+        if node.get("layoutMode") == "code" and "\n" in raw_text:
+            lines.append(indent + "```")
+            for code_line in raw_text.split("\n"):
+                lines.append(indent + code_line)
+            lines.append(indent + "```")
+        else:
+            text = raw_text.replace("\n", " ")
+            lines.append(indent + text)
         for child in reversed(children.get(placement_id, [])):
             stack.append((child, depth + 1))
     return "\n".join(lines) + ("\n" if lines else "")

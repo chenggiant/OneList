@@ -33,6 +33,7 @@ import {
   type PlacementId,
   type RichText,
   type StarredItem,
+  type TextColorId,
   type Workspace,
 } from './domain'
 import { applyCommandResult, applyWorkspaceDelta, children, loadShowCompleted, path, saveShowCompleted, visible, workspaceIndex, type Row } from './workspace'
@@ -45,14 +46,14 @@ import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/In
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
 import { formatIsoDate } from './dates'
-import { applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
 import { Board, type BoardRowView } from './Board'
 import { beginPointerDrag, resolveDrop, type DragSelection } from './drag'
-import { deriveWorkspace } from './derived'
+import { computeNumberedIndices, deriveWorkspace } from './derived'
 import { SearchControls } from './SearchControls'
 import { Interchange } from './Interchange'
 import { SettingsModal } from './SettingsModal'
@@ -78,6 +79,16 @@ const EMPTY_ATTACHMENTS: readonly Attachment[] = []
 const EMPTY_BACKLINKS: readonly BacklinkEntry[] = []
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 const LAST_LINK_PARENT_KEY = 'onelist:lastLinkParent'
+const LAST_HIGHLIGHT_COLOR_KEY = 'onelist:lastHighlightColor'
+const VALID_TEXT_COLORS: ReadonlySet<string> = new Set([
+  'red', 'orange', 'yellow', 'green', 'teal', 'sky', 'blue', 'purple', 'pink', 'gray',
+])
+const RESET_ON_EMPTY_ENTER: ReadonlySet<LayoutMode> = new Set([
+  'todo', 'numbered', 'h1', 'h2', 'h3', 'paragraph', 'quote',
+])
+const REVERT_ON_BACKSPACE: ReadonlySet<LayoutMode> = new Set([
+  'todo', 'numbered', 'h1', 'h2', 'h3', 'paragraph', 'quote', 'divider',
+])
 
 const SLASH_LAYOUT_MODES: Partial<Record<SlashCommandId, LayoutMode>> = {
   bullet: 'list',
@@ -89,6 +100,108 @@ const SLASH_LAYOUT_MODES: Partial<Record<SlashCommandId, LayoutMode>> = {
   paragraph: 'paragraph',
   quote: 'quote',
   divider: 'divider',
+}
+
+function loadLastHighlightColor(): TextColorId {
+  try {
+    const raw = window.localStorage.getItem(LAST_HIGHLIGHT_COLOR_KEY)
+    if (raw && VALID_TEXT_COLORS.has(raw)) return raw as TextColorId
+  } catch { /* ignore */ }
+  return 'yellow'
+}
+
+function saveLastHighlightColor(color: TextColorId): void {
+  try {
+    window.localStorage.setItem(LAST_HIGHLIGHT_COLOR_KEY, color)
+  } catch { /* ignore */ }
+}
+
+function layoutModeFromShortcut(event: {
+  metaKey: boolean
+  ctrlKey: boolean
+  altKey: boolean
+  shiftKey: boolean
+  code: string
+  key: string
+}): LayoutMode | null {
+  if (!((event.metaKey || event.ctrlKey) && event.altKey && !event.shiftKey)) return null
+  switch (event.code) {
+    case 'Digit1': return 'h1'
+    case 'Digit2': return 'h2'
+    case 'Digit3': return 'h3'
+    case 'Digit4': return 'paragraph'
+    case 'Digit6': return 'code'
+    case 'Digit7': return 'quote'
+    case 'Digit8': return 'todo'
+    case 'Digit9': return 'numbered'
+    case 'Digit0': return 'list'
+  }
+  switch (event.key) {
+    case '1': return 'h1'
+    case '2': return 'h2'
+    case '3': return 'h3'
+    case '4': return 'paragraph'
+    case '6': return 'code'
+    case '7': return 'quote'
+    case '8': return 'todo'
+    case '9': return 'numbered'
+    case '0': return 'list'
+  }
+  return null
+}
+
+function splitDocByNewlines(doc: RichText): RichText[] {
+  const docs: RichText[] = []
+  let remaining = doc
+  while (true) {
+    const nl = remaining.text.indexOf('\n')
+    if (nl < 0) {
+      docs.push(remaining)
+      break
+    }
+    const [lineDoc, afterLine] = splitRichText(remaining, nl)
+    const [, nextRemaining] = splitRichText(afterLine, 1)
+    docs.push(lineDoc)
+    remaining = nextRemaining
+  }
+  return docs
+}
+
+type BlockMarkdownMatch = {
+  layoutMode: LayoutMode
+  prefixLen: number
+  complete?: boolean
+}
+
+function matchBlockMarkdownPrefix(
+  value: string,
+  caret: number,
+  currentLayoutMode: LayoutMode,
+): BlockMarkdownMatch | null {
+  if (currentLayoutMode === 'code') return null
+  if (currentLayoutMode !== 'divider' && (value === '---' || value === '--- ') && caret === value.length) {
+    return { layoutMode: 'divider', prefixLen: value.length }
+  }
+  const rules: Array<{ re: RegExp; layoutMode: LayoutMode; complete?: boolean }> = [
+    { re: /^### /, layoutMode: 'h3' },
+    { re: /^## /, layoutMode: 'h2' },
+    { re: /^# /, layoutMode: 'h1' },
+    { re: /^1\. /, layoutMode: 'numbered' },
+    { re: /^- \[[xX]\] /, layoutMode: 'todo', complete: true },
+    { re: /^\[[xX]\] /, layoutMode: 'todo', complete: true },
+    { re: /^- \[ \] /, layoutMode: 'todo' },
+    { re: /^\[ \] /, layoutMode: 'todo' },
+    { re: /^\[\] /, layoutMode: 'todo' },
+    { re: /^> /, layoutMode: 'quote' },
+  ]
+  for (const rule of rules) {
+    const match = rule.re.exec(value)
+    if (match && caret === match[0].length) {
+      if (!rule.complete && currentLayoutMode === rule.layoutMode) return null
+      return { layoutMode: rule.layoutMode, prefixLen: match[0].length, complete: rule.complete }
+    }
+  }
+  return null
 }
 
 function loadLastLinkParent(): PlacementId | null {
@@ -202,6 +315,7 @@ type OptimisticSplit = {
   version: number
   leftDoc: RichText
   rightDoc: RichText
+  newLayoutMode?: LayoutMode
 }
 type QueueJob = {
   request: () => Promise<CommandResult>
@@ -224,6 +338,8 @@ type RowHandlers = {
   onToggleComplete: (row: Row) => void
   onToggleLayout: (row: Row) => void
   onToggleCodeBlock: (row: Row) => void
+  onSetLayoutMode: (row: Row, mode: LayoutMode) => void
+  onRequestDatePicker: (row: Row) => void
   onAddNote: (row: Row) => void
   onOpenMovePicker: (row: Row) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
@@ -276,6 +392,8 @@ type AppActions = {
   toggleCompleteRow: (row: Row) => void
   toggleLayoutRow: (row: Row) => void
   toggleCodeBlockRow: (row: Row) => void
+  setRowLayoutMode: (row: Row, mode: LayoutMode) => void
+  openDatePickerForRow: (row: Row) => void
   addNoteRow: (row: Row) => void
   openMovePicker: (row: Row) => void
   bulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
@@ -318,6 +436,8 @@ type AppActions = {
   batchIndentSelected: () => void
   batchOutdentSelected: () => void
   batchConvertToCodeBlock: () => void
+  batchConvertToQuoteBlock: () => void
+  batchSetLayoutMode: (mode: LayoutMode) => void
   batchDeleteSelected: () => void
   clearSelection: () => void
   zoomHome: () => void
@@ -373,7 +493,7 @@ function buildEffectiveWorkspace(workspace: Workspace, pending: PendingMap, spli
       text: split.rightDoc,
       note: { text: '', marks: [] },
       completedAt: null,
-      layoutMode: 'list',
+      layoutMode: split.newLayoutMode ?? 'list',
     })
     if (!index.placements.has(split.newPlacementId) && !patchedPlacements.has(split.newPlacementId)) {
       patchedPlacements.set(split.newPlacementId, {
@@ -750,6 +870,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [linkTriggerToken, setLinkTriggerToken] = useState(0)
   const [lightboxAttachment, setLightboxAttachment] = useState<Attachment | null>(null)
   const pendingFormatsRef = useRef<{ placementId: PlacementId; offset: number; states: Map<FormatKind, boolean> } | null>(null)
+  const lastHighlightColorRef = useRef<TextColorId>(loadLastHighlightColor())
   const [selectedIds, setSelectedIds] = useState<Set<PlacementId>>(new Set())
   const [mirrorTrigger, setMirrorTrigger] = useState<MirrorTriggerState | null>(null)
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null)
@@ -781,6 +902,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onToggleComplete: row => actionsRef.current!.toggleCompleteRow(row),
     onToggleLayout: row => actionsRef.current!.toggleLayoutRow(row),
     onToggleCodeBlock: row => actionsRef.current!.toggleCodeBlockRow(row),
+    onSetLayoutMode: (row, mode) => actionsRef.current!.setRowLayoutMode(row, mode),
+    onRequestDatePicker: row => actionsRef.current!.openDatePickerForRow(row),
     onAddNote: row => actionsRef.current!.addNoteRow(row),
     onOpenMovePicker: row => actionsRef.current!.openMovePicker(row),
     onBulletPointerDown: (event, placementId) => actionsRef.current!.bulletPointerDown(event, placementId),
@@ -870,6 +993,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     [effectiveWorkspace, root, query, showCompleted, keepPlacementIds, attachmentNodeIds, imageNodeIds, backlinkTargetIds],
   )
   const displayRows = filtered ? filtered.rows : baseRows
+  const numberedIndices = useMemo(() => computeNumberedIndices(displayRows), [displayRows])
+  const numberedSig = useMemo(() => {
+    if (numberedIndices.size === 0) return ''
+    let sig = ''
+    for (const [id, index] of numberedIndices) sig += `${id}:${index};`
+    return sig
+  }, [numberedIndices])
   const filteredIncludedIds = useMemo(
     () => (filtered ? new Set(filtered.rows.map(row => row.placement.id)) : undefined),
     [filtered],
@@ -962,7 +1092,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     attachmentsByNode,
     backlinksByNode,
     tagColors,
-  }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery, selectedIds, attachmentsByNode, backlinksByNode, tagColors])
+  }), [openNotes, mirrorMenuFor, editorSuggestions, parsedQuery, selectedIds, attachmentsByNode, backlinksByNode, tagColors, numberedSig])
 
   const trimmedQuery = query.trim()
   const currentPageStar = useMemo(
@@ -1689,6 +1819,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
 
       if (selectedIdsRef.current.size > 0 && (!editable || onNodeContent)) {
+        const shortcutMode = layoutModeFromShortcut(event)
+        if (shortcutMode) {
+          event.preventDefault()
+          if (shortcutMode === 'code') actionsRef.current?.batchConvertToCodeBlock()
+          else if (shortcutMode === 'quote') actionsRef.current?.batchConvertToQuoteBlock()
+          else actionsRef.current?.batchSetLayoutMode(shortcutMode)
+          return
+        }
         if (mod && event.key === 'Enter') {
           event.preventDefault()
           actionsRef.current?.batchCompleteSelected()
@@ -2440,6 +2578,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const nextMode: LayoutMode = targetLayoutMode === 'list'
         ? 'list'
         : (sourceNode.layoutMode === targetLayoutMode ? 'list' : targetLayoutMode)
+      if (
+        nextMode === 'list'
+        && (sourceNode.layoutMode === 'code' || sourceNode.layoutMode === 'quote')
+        && sourceRow
+        && (cleanedDoc?.text ?? sourceNode.text.text).includes('\n')
+      ) {
+        const docToSplit: RichText = sourceNode.layoutMode === 'code'
+          ? { text: cleanedDoc?.text ?? sourceNode.text.text, marks: [] }
+          : (cleanedDoc ?? sourceNode.text)
+        const lineDocs = splitDocByNewlines(docToSplit)
+        const firstDoc = lineDocs[0] ?? { text: '', marks: [] }
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'text', firstDoc, version)
+        setPendingLayoutMode(sourceNode.id, 'list', version)
+        const latest = effectiveWorkspace
+        const parentId = sourceRow.placement.parentPlacementId ?? latest.rootPlacementId
+        const siblings = children(latest, parentId)
+        const index = siblings.findIndex(s => s.id === sourceRow.placement.id)
+        const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
+        const commands: Command[] = [
+          { op: 'editText', nodeId: sourceNode.id, text: firstDoc, placementId: trigger.placementId, beforeCursor: slashBeforeCursor },
+          { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: 'list' },
+        ]
+        let prevRank = sourceRow.placement.rank
+        for (const lineDoc of lineDocs.slice(1)) {
+          const rank = rankBetween(prevRank, nextSiblingRank)
+          prevRank = rank
+          commands.push({
+            op: 'createPlacement',
+            parentPlacementId: parentId,
+            rank,
+            text: lineDoc,
+          })
+        }
+        setPendingFocus({ placementId: trigger.placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' })
+        commit(
+          { op: 'batch', commands, beforeCursor: slashBeforeCursor },
+          { placementId: trigger.placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' },
+          { focusSelection: { start: firstDoc.text.length, end: firstDoc.text.length } },
+        )
+        return
+      }
       const version = ++localVersion.current
       setPendingLayoutMode(sourceNode.id, nextMode, version)
       setPendingFocus({ placementId: trigger.placementId, start: cleanedLength, end: cleanedLength, target: 'content' })
@@ -2456,7 +2636,42 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (commandId === 'codeBlock' && sourceRow && sourceNode) {
       const nextMode: LayoutMode = sourceNode.layoutMode === 'code' ? 'list' : 'code'
-      const strippedDoc: RichText = { text: cleanedDoc?.text ?? sourceNode.text.text, marks: [] }
+      const strippedText = cleanedDoc?.text ?? sourceNode.text.text
+      if (nextMode === 'list' && strippedText.includes('\n')) {
+        const lines = strippedText.split('\n')
+        const firstDoc: RichText = { text: lines[0], marks: [] }
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'text', firstDoc, version)
+        setPendingLayoutMode(sourceNode.id, 'list', version)
+        const latest = effectiveWorkspace
+        const parentId = sourceRow.placement.parentPlacementId ?? latest.rootPlacementId
+        const siblings = children(latest, parentId)
+        const index = siblings.findIndex(s => s.id === sourceRow.placement.id)
+        const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
+        const commands: Command[] = [
+          { op: 'editText', nodeId: sourceNode.id, text: firstDoc, placementId: trigger.placementId, beforeCursor: slashBeforeCursor },
+          { op: 'setLayoutMode', nodeId: sourceNode.id, layoutMode: 'list' },
+        ]
+        let prevRank = sourceRow.placement.rank
+        for (const lineText of lines.slice(1)) {
+          const rank = rankBetween(prevRank, nextSiblingRank)
+          prevRank = rank
+          commands.push({
+            op: 'createPlacement',
+            parentPlacementId: parentId,
+            rank,
+            text: { text: lineText, marks: [] },
+          })
+        }
+        setPendingFocus({ placementId: trigger.placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' })
+        commit(
+          { op: 'batch', commands, beforeCursor: slashBeforeCursor },
+          { placementId: trigger.placementId, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' },
+          { focusSelection: { start: firstDoc.text.length, end: firstDoc.text.length } },
+        )
+        return
+      }
+      const strippedDoc: RichText = { text: strippedText, marks: [] }
       const version = ++localVersion.current
       setPendingField(sourceNode.id, 'text', strippedDoc, version)
       setPendingLayoutMode(sourceNode.id, nextMode, version)
@@ -3215,6 +3430,174 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     )
   }
 
+  function splitMultilineRowToList(row: Row, currentNode: Node) {
+    const lineDocs = currentNode.layoutMode === 'code'
+      ? currentNode.text.text.split('\n').map(line => ({ text: line, marks: [] as Mark[] }))
+      : splitDocByNewlines(currentNode.text)
+    const firstDoc = lineDocs[0] ?? { text: '', marks: [] }
+    const version = ++localVersion.current
+    setPendingLayoutMode(currentNode.id, 'list', version)
+    setPendingField(currentNode.id, 'text', firstDoc, version)
+    const latest = effectiveWorkspace
+    const parentId = row.placement.parentPlacementId ?? latest.rootPlacementId
+    const siblings = children(latest, parentId)
+    const index = siblings.findIndex(s => s.id === row.placement.id)
+    const nextSiblingRank = index >= 0 ? siblings[index + 1]?.rank : undefined
+    const commands: Command[] = [
+      { op: 'editText', nodeId: currentNode.id, text: firstDoc, placementId: row.placement.id },
+      { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: 'list' },
+    ]
+    let prevRank = row.placement.rank
+    for (const lineDoc of lineDocs.slice(1)) {
+      const rank = rankBetween(prevRank, nextSiblingRank)
+      prevRank = rank
+      commands.push({
+        op: 'createPlacement',
+        parentPlacementId: parentId,
+        rank,
+        text: lineDoc,
+      })
+    }
+    commit(
+      { op: 'batch', commands, beforeCursor: { placementId: row.placement.id, start: 0, end: 0, target: 'content' } },
+      { placementId: row.placement.id, start: firstDoc.text.length, end: firstDoc.text.length, target: 'content' },
+    )
+  }
+
+  function setRowLayoutMode(row: Row, mode: LayoutMode) {
+    setMirrorMenuFor(null)
+    const currentNode = effectiveNodeById(row.node.id) ?? row.node
+    if (mode === currentNode.layoutMode) return
+    if (mode === 'code' || (mode === 'list' && currentNode.layoutMode === 'code')) {
+      toggleCodeBlockRow(row)
+      return
+    }
+    if (mode === 'list' && currentNode.layoutMode === 'quote' && currentNode.text.text.includes('\n')) {
+      splitMultilineRowToList(row, currentNode)
+      return
+    }
+    const activeEl = document.activeElement
+    const isHere = activeEl instanceof HTMLElement
+      && activeEl.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId === row.placement.id
+    const sel = isHere
+      ? selectionOffset()
+      : { start: currentNode.text.text.length, end: currentNode.text.text.length }
+    const version = ++localVersion.current
+    setPendingLayoutMode(currentNode.id, mode, version)
+    setPendingFocus({ placementId: row.placement.id, start: sel.start, end: sel.end, target: 'content' })
+    commit(
+      { op: 'setLayoutMode', nodeId: currentNode.id, layoutMode: mode },
+      { placementId: row.placement.id, start: sel.start, end: sel.end, target: 'content' },
+      { focusSelection: { start: sel.start, end: sel.end } },
+    )
+  }
+
+  function openDatePickerForRow(row: Row) {
+    setMirrorMenuFor(null)
+    const currentNode = effectiveNodeById(row.node.id) ?? row.node
+    const contentEl = contentFor(row.placement.id) ?? document.getElementById('item-' + row.placement.id)
+    const rect = contentEl?.getBoundingClientRect()
+    const anchor = rect ? { left: rect.left, bottom: rect.bottom } : { left: 160, bottom: 160 }
+    const insertAt = currentNode.text.text.length
+    setDatePicker({
+      mode: 'insert',
+      placementId: row.placement.id,
+      nodeId: currentNode.id,
+      tokenStart: insertAt,
+      tokenEnd: insertAt,
+      initialDate: formatIsoDate(new Date()),
+      rect: anchor,
+    })
+  }
+
+  function batchConvertToQuoteBlock() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    if (rows.length === 1) {
+      const single = rows[0]
+      const currentNode = effectiveNodeById(single.node.id) ?? single.node
+      clearSelection()
+      setRowLayoutMode(single, currentNode.layoutMode === 'quote' ? 'list' : 'quote')
+      return
+    }
+    const first = rows[0]
+    const rest = rows.slice(1)
+    const firstNode = effectiveNodeById(first.node.id) ?? first.node
+    let combinedDoc: RichText = firstNode.text
+    for (const extra of rest) {
+      const extraDoc = (effectiveNodeById(extra.node.id) ?? extra.node).text
+      combinedDoc = mergeRichText(mergeRichText(combinedDoc, { text: '\n', marks: [] }), extraDoc)
+    }
+    const latest = effectiveWorkspace
+    const mergedNoteParts = rows
+      .map(row => (effectiveNodeById(row.node.id) ?? row.node).note.text.trim())
+      .filter(Boolean)
+    const hasExtraNotes = rest.some(row => Boolean((effectiveNodeById(row.node.id) ?? row.node).note.text.trim()))
+    const version = ++localVersion.current
+    clearSelection()
+    setPendingField(first.node.id, 'text', combinedDoc, version)
+    setPendingLayoutMode(first.node.id, 'quote', version)
+    const commands: Command[] = [
+      { op: 'editText', nodeId: first.node.id, text: combinedDoc, placementId: first.placement.id },
+      { op: 'setLayoutMode', nodeId: first.node.id, layoutMode: 'quote' },
+    ]
+    if (hasExtraNotes) {
+      const combinedNote: RichText = { text: mergedNoteParts.join('\n'), marks: [] }
+      setPendingField(firstNode.id, 'note', combinedNote, version)
+      commands.push({ op: 'editNote', nodeId: first.node.id, note: combinedNote, placementId: first.placement.id })
+    }
+    let lastFirstChildRank = children(latest, first.placement.id).at(-1)?.rank
+    for (const extra of rest) {
+      const extraChildren = children(latest, extra.placement.id)
+      for (const child of extraChildren) {
+        const rank = rankBetween(lastFirstChildRank, undefined)
+        lastFirstChildRank = rank
+        commands.push({ op: 'movePlacement', placementId: child.id, parentPlacementId: first.placement.id, rank })
+      }
+      commands.push({
+        op: 'deletePlacement',
+        placementId: extra.placement.id,
+        mode: 'location',
+        beforeCursor: { placementId: extra.placement.id, start: 0, end: 0, target: 'content' },
+      })
+    }
+    commit(
+      { op: 'batch', commands, beforeCursor: { placementId: first.placement.id, start: 0, end: 0, target: 'content' } },
+      { placementId: first.placement.id, start: combinedDoc.text.length, end: combinedDoc.text.length, target: 'content' },
+    )
+  }
+
+  function batchSetLayoutMode(mode: LayoutMode) {
+    if (mode === 'code') {
+      batchConvertToCodeBlock()
+      return
+    }
+    if (mode === 'quote') {
+      batchConvertToQuoteBlock()
+      return
+    }
+    const rows = displayRows.filter(row => selectedIdsRef.current.has(row.placement.id))
+    if (!rows.length) return
+    const uniqueNodes = new Map<NodeId, Node>()
+    for (const row of rows) uniqueNodes.set(row.node.id, effectiveNodeById(row.node.id) ?? row.node)
+    const commands: Command[] = []
+    const version = ++localVersion.current
+    for (const node of uniqueNodes.values()) {
+      if (node.layoutMode === mode) continue
+      setPendingLayoutMode(node.id, mode, version)
+      commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: mode })
+    }
+    if (!commands.length) return
+    const anchorId = rows[0].placement.id
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: anchorId, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: null, start: 0, end: 0 },
+      { restore: false },
+    )
+  }
+
   function batchDeleteSelected() {
     const rows = topLevelSelectedRows()
     if (!rows.length) return
@@ -3350,6 +3733,49 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const oldDoc = effective.text
     const anchor = before ? { start: before.start, end: before.end } : undefined
     const diff = diffText(oldDoc.text, value, anchor)
+    if (effective.layoutMode !== 'code' && diff.newEnd > diff.start && after.start === after.end) {
+      const blockTrigger = matchBlockMarkdownPrefix(value, after.end, effective.layoutMode)
+      if (blockTrigger) {
+        const withInput = applyTextEdit(oldDoc, value, anchor)
+        const strippedText = withInput.text.slice(blockTrigger.prefixLen)
+        const strippedDoc = reconcileWithCurrent(
+          applyTextEdit(withInput, strippedText, { start: 0, end: blockTrigger.prefixLen }),
+        )
+        const version = ++localVersion.current
+        const el = contentFor(placementId)
+        if (el) {
+          syncPlainContentDom(el, strippedDoc.text, false)
+          restoreCaret(placementId, 0, 0)
+        }
+        setPendingField(node.id, 'text', strippedDoc, version)
+        setPendingLayoutMode(node.id, blockTrigger.layoutMode, version)
+        setEditorSuggestions(null)
+        setPicker(null)
+        setMirrorTrigger(null)
+        setSlashTrigger(null)
+        setDateSuggest(null)
+        setPendingFocus({ placementId, start: 0, end: 0, target: 'content' })
+        const beforeCursor: Cursor = {
+          placementId,
+          start: before?.start ?? diff.start,
+          end: before?.end ?? diff.oldEnd,
+          target: 'content',
+        }
+        const commands: Command[] = [
+          { op: 'editText', nodeId: node.id, text: strippedDoc, placementId, beforeCursor },
+          { op: 'setLayoutMode', nodeId: node.id, layoutMode: blockTrigger.layoutMode },
+        ]
+        if (blockTrigger.complete && !effective.completedAt) {
+          commands.push({ op: 'toggleCompleted', nodeId: node.id })
+        }
+        commit(
+          { op: 'batch', commands, beforeCursor },
+          { placementId, start: 0, end: 0, target: 'content' },
+          { restore: false },
+        )
+        return
+      }
+    }
     let nextDoc: RichText
     if (effective.layoutMode === 'code') {
       nextDoc = { text: value, marks: [] }
@@ -3370,6 +3796,33 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         nextDoc = reconcileExternalLinks(nextDoc, placementsByIdRef.current, window.location.origin, {
           onlyBeforeOffset: diff.start + 1,
         }).doc
+      }
+      const inserted = diff.newEnd > diff.start ? value.slice(diff.start, diff.newEnd) : ''
+      if (inserted && after.start === after.end && /[*`~)]/.test(inserted)) {
+        const inlineMatch = applyInlineMarkdownTrigger(nextDoc, after.end)
+        if (inlineMatch) {
+          const finalDoc = reconcileWithCurrent(inlineMatch.doc)
+          const version = ++localVersion.current
+          const el = contentFor(placementId)
+          if (el) {
+            syncPlainContentDom(el, finalDoc.text, false)
+            restoreCaret(placementId, inlineMatch.caret, inlineMatch.caret)
+          }
+          setPendingField(node.id, 'text', finalDoc, version)
+          setPendingFocus({ placementId, start: inlineMatch.caret, end: inlineMatch.caret, target: 'content' })
+          const beforeCursor: Cursor = {
+            placementId,
+            start: before?.start ?? diff.start,
+            end: before?.end ?? diff.oldEnd,
+            target: 'content',
+          }
+          commit(
+            { op: 'editText', nodeId: node.id, text: finalDoc, placementId, beforeCursor },
+            { placementId, start: inlineMatch.caret, end: inlineMatch.caret, target: 'content' },
+            { restore: false },
+          )
+          return
+        }
       }
     }
     const version = ++localVersion.current
@@ -3508,6 +3961,43 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
       cursor,
       { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+    )
+  }
+
+  function applyColorSelection(selection: ToolbarSelection, kind: 'color' | 'highlight', color: TextColorId | null) {
+    const node = effectiveNodeById(selection.nodeId)
+    if (!node || node.layoutMode === 'code') return
+    if (kind === 'highlight' && color) {
+      lastHighlightColorRef.current = color
+      saveLastHighlightColor(color)
+    }
+    const doc = setTextColor(node.text, kind, selection.start, selection.end, color)
+    const version = ++localVersion.current
+    setPendingField(node.id, 'text', doc, version)
+    const beforeCursor: Cursor = { placementId: selection.placementId, start: selection.end, end: selection.end, target: 'content' }
+    const cursor: Cursor = { placementId: selection.placementId, start: selection.start, end: selection.end, target: 'content' }
+    commit(
+      { op: 'editText', nodeId: node.id, text: doc, placementId: selection.placementId, beforeCursor },
+      cursor,
+      { target: 'content', focusSelection: { start: selection.start, end: selection.end }, preserveSelection: true },
+    )
+  }
+
+  function setNodeTypeFromToolbar(nodeId: NodeId, layoutMode: LayoutMode) {
+    const node = effectiveNodeById(nodeId)
+    if (!node) return
+    const nextMode: LayoutMode = layoutMode === 'list'
+      ? 'list'
+      : (node.layoutMode === layoutMode ? 'list' : layoutMode)
+    if (node.layoutMode === nextMode) return
+    const version = ++localVersion.current
+    setPendingLayoutMode(nodeId, nextMode, version)
+    const placementId = placementByNode.get(nodeId) ?? null
+    const sel = selectionOffset()
+    commit(
+      { op: 'setLayoutMode', nodeId, layoutMode: nextMode },
+      { placementId, start: sel.start, end: sel.end, target: 'content' },
+      { target: 'content', focusSelection: { start: sel.start, end: sel.end }, preserveSelection: true },
     )
   }
 
@@ -3833,6 +4323,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
 
     if (selectedIdsRef.current.size > 0) {
+      const multiShortcutMode = layoutModeFromShortcut(event)
+      if (multiShortcutMode) {
+        event.preventDefault()
+        if (multiShortcutMode === 'code') batchConvertToCodeBlock()
+        else if (multiShortcutMode === 'quote') batchConvertToQuoteBlock()
+        else batchSetLayoutMode(multiShortcutMode)
+        return
+      }
       if (event.key === 'Escape') {
         event.preventDefault()
         clearSelection()
@@ -4019,19 +4517,48 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return
     }
 
-    if ((event.metaKey || event.ctrlKey) && event.altKey && (event.code === 'Digit6' || event.key === '6')) {
+    const shortcutMode = layoutModeFromShortcut(event)
+    if (shortcutMode) {
       event.preventDefault()
-      toggleCodeBlockRow(row)
+      if (shortcutMode === 'code') {
+        toggleCodeBlockRow(row)
+      } else if (shortcutMode === 'list') {
+        setRowLayoutMode(row, 'list')
+      } else {
+        setRowLayoutMode(row, node.layoutMode === shortcutMode ? 'list' : shortcutMode)
+      }
       return
     }
 
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && (key === 'h' || event.code === 'KeyH')) {
+      if (node.layoutMode === 'code') return
+      event.preventDefault()
+      if (selection.end > selection.start) {
+        const lastColor = lastHighlightColorRef.current
+        const activeHl = activeColorInRange(node.text, 'highlight', selection.start, selection.end)
+        const nextColor = activeHl === lastColor ? null : lastColor
+        applyColorSelection(
+          { placementId: placement.id, nodeId: node.id, start: selection.start, end: selection.end },
+          'highlight',
+          nextColor,
+        )
+      }
+      return
+    }
+
+    const isStrikeShortcut = ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && (key === 'x' || event.code === 'KeyX'))
+      || (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey && (event.code === 'Digit5' || event.key === '5' || event.key === '%'))
+
     if (
-      ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && ['b', 'i', 'u'].includes(key))
+      isStrikeShortcut
+      || ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && ['b', 'i', 'u'].includes(key))
       || ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && key === 'c')
     ) {
       if (node.layoutMode === 'code') return
       event.preventDefault()
-      const kind: FormatKind = key === 'b' ? 'bold' : key === 'i' ? 'italic' : key === 'u' ? 'underline' : 'code'
+      const kind: FormatKind = isStrikeShortcut
+        ? 'strike'
+        : key === 'b' ? 'bold' : key === 'i' ? 'italic' : key === 'u' ? 'underline' : 'code'
       if (selection.start === selection.end) {
         const prev = pendingFormatsRef.current
         const nextStates = prev && prev.placementId === placement.id && prev.offset === selection.start
@@ -4051,6 +4578,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (event.key === 'Enter' && event.shiftKey) {
       event.preventDefault()
       event.stopPropagation()
+      if (node.layoutMode === 'quote') {
+        const nextText = currentText.slice(0, selection.start) + '\n' + currentText.slice(selection.end)
+        const nextOffset = selection.start + 1
+        const el = contentFor(placement.id)
+        if (el) syncPlainContentDom(el, nextText, true)
+        restoreCaret(placement.id, nextOffset, nextOffset)
+        handleTextInput(placement.id, node, nextText, selection, { start: nextOffset, end: nextOffset })
+        return
+      }
       openNote(placement.id, node)
       return
     }
@@ -4189,6 +4725,81 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const ownSiblings = children(latest, parentOfPlacement)
       const ownIndex = ownSiblings.findIndex(sibling => sibling.id === placement.id)
 
+      if (!text && RESET_ON_EMPTY_ENTER.has(node.layoutMode)) {
+        const version = ++localVersion.current
+        setPendingLayoutMode(node.id, 'list', version)
+        setPendingFocus({ placementId: placement.id, start: 0, end: 0, target: 'content' })
+        commit(
+          { op: 'setLayoutMode', nodeId: node.id, layoutMode: 'list' },
+          { placementId: placement.id, start: 0, end: 0, target: 'content' },
+          { focusSelection: { start: 0, end: 0 } },
+        )
+        return
+      }
+
+      if (node.layoutMode === 'quote') {
+        if (selStart === selEnd && selStart === text.length && text.endsWith('\n')) {
+          const rawDoc = node.text.text === text ? node.text : applyTextEdit(node.text, text)
+          const [trimmedDoc] = splitRichText(rawDoc, text.length - 1)
+          const el = contentFor(placement.id)
+          if (el) syncPlainContentDom(el, trimmedDoc.text, false)
+          const version = ++localVersion.current
+          setPendingField(node.id, 'text', trimmedDoc, version)
+          const hasChildren = children(latest, placement.id).length > 0
+          const parentId = placement.collapsed || !hasChildren ? parentOfPlacement : placement.id
+          const siblings = children(latest, parentId)
+          const idx = siblings.findIndex(sibling => sibling.id === placement.id)
+          const beforeRank = parentId === placement.id ? undefined : siblings[idx]?.rank
+          const afterRank = parentId === placement.id ? siblings[0]?.rank : siblings[idx + 1]?.rank
+          const rank = rankBetween(beforeRank, afterRank)
+          const newPlacementId = shortId() as PlacementId
+          const newNodeId = shortId() as NodeId
+          const optimisticSplit: OptimisticSplit = {
+            newPlacementId,
+            newNodeId,
+            sourcePlacementId: placement.id,
+            sourceNodeId: node.id,
+            parentPlacementId: parentId,
+            rank,
+            offset: trimmedDoc.text.length,
+            version,
+            leftDoc: trimmedDoc,
+            rightDoc: { text: '', marks: [] },
+            newLayoutMode: 'list',
+          }
+          addOptimisticSplit(optimisticSplit)
+          if (queryRef.current.trim()) {
+            setCreatedInSearchIds(previous => {
+              const next = new Set(previous)
+              next.add(newPlacementId)
+              return next
+            })
+            setEditingPlacementId(newPlacementId)
+          }
+          setPendingFocus({ placementId: newPlacementId, start: 0, end: 0, target: 'content' })
+          commit(
+            {
+              op: 'batch',
+              commands: [
+                { op: 'editText', nodeId: node.id, text: trimmedDoc, placementId: placement.id },
+                { op: 'splitPlacement', placementId: placement.id, offset: trimmedDoc.text.length, parentPlacementId: parentId, rank, newNodeId, newPlacementId, newLayoutMode: 'list' },
+              ],
+              beforeCursor: { placementId: placement.id, start: text.length, end: text.length, target: 'content' },
+            },
+            { placementId: newPlacementId, start: 0, end: 0, target: 'content' },
+            { restore: false, splitPlacementId: newPlacementId },
+          )
+          return
+        }
+        const nextText = text.slice(0, selStart) + '\n' + text.slice(selEnd)
+        const nextOffset = selStart + 1
+        const el = contentFor(placement.id)
+        if (el) syncPlainContentDom(el, nextText, true)
+        restoreCaret(placement.id, nextOffset, nextOffset)
+        handleTextInput(placement.id, node, nextText, selection, { start: nextOffset, end: nextOffset })
+        return
+      }
+
       if (selStart === 0 && selEnd === 0 && text.length > 0) {
         const beforeRank = ownIndex > 0 ? ownSiblings[ownIndex - 1]?.rank : undefined
         const rank = rankBetween(beforeRank, placement.rank)
@@ -4217,6 +4828,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const rank = rankBetween(before, after)
       const newPlacementId = shortId() as PlacementId
       const newNodeId = shortId() as NodeId
+      const newLayoutMode: LayoutMode =
+        node.layoutMode === 'todo' || node.layoutMode === 'numbered' || node.layoutMode === 'paragraph'
+          ? node.layoutMode
+          : 'list'
       const [leftDoc, rightDoc] = splitRichText(workingDoc, offset)
       const optimisticSplit: OptimisticSplit = {
         newPlacementId,
@@ -4229,6 +4844,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         version: localVersion.current,
         leftDoc,
         rightDoc,
+        newLayoutMode,
       }
       addOptimisticSplit(optimisticSplit)
       if (queryRef.current.trim()) {
@@ -4246,7 +4862,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             op: 'batch',
             commands: [
               { op: 'editText', nodeId: node.id, text: workingDoc, placementId: placement.id },
-              { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
+              { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId, newLayoutMode },
             ],
             beforeCursor: { placementId: placement.id, start: selStart, end: selEnd, target: 'content' },
           },
@@ -4255,7 +4871,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         )
       } else {
         commit(
-          { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId },
+          { op: 'splitPlacement', placementId: placement.id, offset, parentPlacementId: parentId, rank, newNodeId, newPlacementId, newLayoutMode },
           { placementId: placement.id, start: offset, end: offset, target: 'content' },
           { restore: false, splitPlacementId: newPlacementId },
         )
@@ -4359,6 +4975,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if (event.key === 'Backspace' && selection.start === 0 && selection.end === 0) {
       event.preventDefault()
+      if (REVERT_ON_BACKSPACE.has(node.layoutMode)) {
+        const version = ++localVersion.current
+        setPendingLayoutMode(node.id, 'list', version)
+        setPendingFocus({ placementId: placement.id, start: 0, end: 0, target: 'content' })
+        commit(
+          { op: 'setLayoutMode', nodeId: node.id, layoutMode: 'list' },
+          { placementId: placement.id, start: 0, end: 0, target: 'content' },
+          { focusSelection: { start: 0, end: 0 } },
+        )
+        return
+      }
       const list = displayRows
       const index = list.findIndex(candidate => candidate.placement.id === placement.id)
       const previous = list[index - 1]
@@ -4450,13 +5077,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         if (!isCaretOnVisualEdge(event.currentTarget, edge)) return
         event.preventDefault()
         if (selectedIdsRef.current.size > 0) clearSelection()
-        const column = node.layoutMode === 'code'
+        const column = (node.layoutMode === 'code' || node.layoutMode === 'quote')
           ? selection.start - (currentText.lastIndexOf('\n', Math.max(0, selection.start - 1)) + 1)
           : selection.start
         const nextNode = effectiveNodeById(next.node.id) ?? next.node
         const nextText = nextNode.text.text
         let targetOffset = Math.min(column, nextText.length)
-        if (nextNode.layoutMode === 'code') {
+        if (nextNode.layoutMode === 'code' || nextNode.layoutMode === 'quote') {
           if (event.key === 'ArrowUp') {
             const lastNl = nextText.lastIndexOf('\n')
             const lastLineStart = lastNl >= 0 ? lastNl + 1 : 0
@@ -4497,6 +5124,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       tagColors={tagColors}
       displayDoc={displayDoc}
       hasChildren={(derived.childCounts.get(row.placement.id) ?? 0) > 0}
+      numberedIndex={numberedIndices.get(row.placement.id)}
       occurrenceCount={occurrenceCount}
       isMirrorRoot={isMirrorRoot}
       selected={selectedIds.has(row.placement.id)}
@@ -4549,6 +5177,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       )
     },
     toggleCodeBlockRow,
+    setRowLayoutMode,
+    openDatePickerForRow,
     addNoteRow: row => {
       setMirrorMenuFor(null)
       openNote(row.placement.id, effectiveNodeById(row.node.id) ?? row.node)
@@ -4612,6 +5242,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     batchIndentSelected,
     batchOutdentSelected,
     batchConvertToCodeBlock,
+    batchConvertToQuoteBlock,
+    batchSetLayoutMode,
     batchDeleteSelected,
     clearSelection,
     zoomHome: () => {
@@ -5331,6 +5963,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         onIndent={batchIndentSelected}
         onOutdent={batchOutdentSelected}
         onConvertToCodeBlock={batchConvertToCodeBlock}
+        onSetLayoutMode={batchSetLayoutMode}
         onMove={() => setBatchMoveOpen(true)}
         onDelete={batchDeleteSelected}
         onClear={clearSelection}
@@ -5340,6 +5973,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         linkTriggerToken={linkTriggerToken}
         onFormat={applyFormat}
         onLink={applyLinkSelection}
+        onSetNodeType={setNodeTypeFromToolbar}
+        onColor={applyColorSelection}
       />
       <input
         ref={fileInputRef}

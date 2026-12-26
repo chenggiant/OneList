@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import type { Attachment, BacklinkEntry, Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
+import type { Attachment, BacklinkEntry, LayoutMode, Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
 import type { Row } from '../workspace'
 import type { Query } from '../search'
 import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
@@ -7,7 +7,7 @@ import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
 import { referenceTitle } from './richText'
-import { RichPreview } from './RichPreview'
+import { CodeSearchPreview, RichPreview } from './RichPreview'
 import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './PlainTextEditor'
 import { NoteEditor } from './NoteEditor'
 import { AttachmentsView } from './AttachmentsView'
@@ -24,6 +24,7 @@ export type NodeRowChrome = {
   handleKind?: 'row' | 'card'
   handleLabel?: string
   style?: CSSProperties
+  numberedIndex?: number
 }
 
 export type RowSuggestions = {
@@ -52,6 +53,7 @@ type Props = {
   searchQuery: Query
   searchHit: boolean
   chrome?: NodeRowChrome
+  numberedIndex?: number
   mirrorMenuOpen: boolean
   suggestions?: RowSuggestions
   onToggleCollapse: (placementId: PlacementId) => void
@@ -65,6 +67,8 @@ type Props = {
   onToggleComplete: (row: Row) => void
   onToggleLayout: (row: Row) => void
   onToggleCodeBlock: (row: Row) => void
+  onSetLayoutMode?: (row: Row, mode: LayoutMode) => void
+  onRequestDatePicker?: (row: Row) => void
   onAddNote: (row: Row) => void
   onOpenMovePicker: (row: Row) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
@@ -124,6 +128,7 @@ function sameChrome(a: NodeRowChrome | undefined, b: NodeRowChrome | undefined):
       && left.dragId === right.dragId
       && left.handleKind === right.handleKind
       && left.handleLabel === right.handleLabel
+      && left.numberedIndex === right.numberedIndex
       && sameStyle(left.style, right.style)
   }
   return a.className === b.className
@@ -133,6 +138,7 @@ function sameChrome(a: NodeRowChrome | undefined, b: NodeRowChrome | undefined):
     && a.dragId === b.dragId
     && a.handleKind === b.handleKind
     && a.handleLabel === b.handleLabel
+    && a.numberedIndex === b.numberedIndex
     && sameStyle(a.style, b.style)
 }
 
@@ -197,7 +203,8 @@ function propsEqual(prev: Props, next: Props): boolean {
     || prev.mirrorMenuOpen !== next.mirrorMenuOpen
     || prev.searchHit !== next.searchHit
     || prev.searchQuery !== next.searchQuery
-    || prev.tagColors !== next.tagColors) return false
+    || prev.tagColors !== next.tagColors
+    || prev.numberedIndex !== next.numberedIndex) return false
   if (next.backlinks.length > 0 && !sameBacklinkSources(next.backlinks, prev.nodes, next.nodes)) return false
   if (!sameChrome(prev.chrome, next.chrome) || !sameSuggestions(prev.suggestions, next.suggestions)) return false
   return prev.onToggleCollapse === next.onToggleCollapse
@@ -211,6 +218,8 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onToggleComplete === next.onToggleComplete
     && prev.onToggleLayout === next.onToggleLayout
     && prev.onToggleCodeBlock === next.onToggleCodeBlock
+    && prev.onSetLayoutMode === next.onSetLayoutMode
+    && prev.onRequestDatePicker === next.onRequestDatePicker
     && prev.onAddNote === next.onAddNote
     && prev.onOpenMovePicker === next.onOpenMovePicker
     && prev.onBulletPointerDown === next.onBulletPointerDown
@@ -266,6 +275,7 @@ export const NodeRow = memo(function NodeRow({
   searchQuery,
   searchHit,
   chrome = {},
+  numberedIndex,
   mirrorMenuOpen,
   suggestions,
   onToggleCollapse,
@@ -279,6 +289,8 @@ export const NodeRow = memo(function NodeRow({
   onToggleComplete,
   onToggleLayout,
   onToggleCodeBlock,
+  onSetLayoutMode,
+  onRequestDatePicker,
   onAddNote,
   onOpenMovePicker,
   onBulletPointerDown,
@@ -322,12 +334,26 @@ export const NodeRow = memo(function NodeRow({
   const menuRef = useRef<HTMLDivElement>(null)
   const [menuPos, setMenuPos] = useState<{ left: number; top: number; placement: 'bottom' | 'top' } | null>(null)
   const { placement, node } = row
-  const isCodeBlock = node.layoutMode === 'code'
+  const layoutMode = node.layoutMode
+  const isCodeBlock = layoutMode === 'code'
+  const isTodo = layoutMode === 'todo'
+  const isNumbered = layoutMode === 'numbered'
+  const isDivider = layoutMode === 'divider'
+  const isHoverBulletType = isTodo
+    || isNumbered
+    || layoutMode === 'h1'
+    || layoutMode === 'h2'
+    || layoutMode === 'h3'
+    || layoutMode === 'paragraph'
+    || layoutMode === 'quote'
+    || isDivider
+  const effectiveNumberedIndex = numberedIndex ?? chrome.numberedIndex
   const nodeTypeAttr = isCodeBlock
     ? 'code-block'
-    : (node.layoutMode !== 'list' && node.layoutMode !== 'board' ? node.layoutMode : undefined)
+    : (layoutMode !== 'list' && layoutMode !== 'board' ? layoutMode : undefined)
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
   const existingReferenceRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference')
+  const hasCodeSearchHighlight = isCodeBlock && searchHit && searchQuery.text.length > 0
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
   const hasBracketedReference = !isCodeBlock && displayDoc.marks.some(mark => {
     if (mark.kind !== 'reference') return false
@@ -338,6 +364,35 @@ export const NodeRow = memo(function NodeRow({
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
   const isFolded = placement.collapsed && hasChildren
+
+  function selectLayoutMode(mode: LayoutMode) {
+    if (mode === 'board') {
+      onToggleLayout(row)
+      return
+    }
+    if (mode === 'code') {
+      onToggleCodeBlock(row)
+      return
+    }
+    if (mode === 'list') {
+      if (isCodeBlock) {
+        onToggleCodeBlock(row)
+      } else if (layoutMode === 'board') {
+        onToggleLayout(row)
+      } else if (layoutMode !== 'list' && onSetLayoutMode) {
+        onSetLayoutMode(row, 'list')
+      } else {
+        onToggleMirrorMenu(placement.id)
+      }
+      return
+    }
+    if (onSetLayoutMode) {
+      if (layoutMode === mode) onToggleMirrorMenu(placement.id)
+      else onSetLayoutMode(row, mode)
+    } else {
+      onToggleMirrorMenu(placement.id)
+    }
+  }
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
@@ -445,6 +500,9 @@ export const NodeRow = memo(function NodeRow({
         + (isFolded ? ' folded' : '')
         + (isMirrorRoot ? ' mirrored' : '')
         + (isCodeBlock ? ' code-block-row' : '')
+        + (layoutMode !== 'list' && layoutMode !== 'board' && !isCodeBlock ? ` wf-type-${layoutMode}` : '')
+        + (isHoverBulletType ? ' wf-hover-bullet' : '')
+        + (isDivider && node.text.text.length > 0 ? ' has-divider-title' : '')
         + (mirrorMenuOpen ? ' menu-open' : '')
         + (selected ? ' addedToSelection' : '')
         + (dragOverFiles ? ' wf-file-drop-target' : '')
@@ -559,53 +617,97 @@ export const NodeRow = memo(function NodeRow({
             <BulletMark mirrored={isMirrorRoot} />
           </span>
         </a>
+        {isTodo && (
+          <button
+            type="button"
+            className={'wf-todo-checkbox' + (node.completedAt ? ' checked' : '')}
+            data-testid="todo-checkbox"
+            role="checkbox"
+            aria-checked={Boolean(node.completedAt)}
+            aria-label={node.completedAt ? 'Mark to-do incomplete' : 'Mark to-do complete'}
+            onMouseDown={event => event.preventDefault()}
+            onClick={event => {
+              event.stopPropagation()
+              onToggleComplete(row)
+            }}
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <rect x="2" y="2" width="12" height="12" rx="3" className="wf-todo-box" />
+              {node.completedAt && (
+                <path d="M4.75 8.25 7 10.5 11.25 5.75" className="wf-todo-check" />
+              )}
+            </svg>
+          </button>
+        )}
+        {isNumbered && (
+          <span className="wf-numbered-marker" data-testid="numbered-marker" aria-hidden="true">
+            {effectiveNumberedIndex ?? 1}.
+          </span>
+        )}
         <div className="body">
-          <div className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '')}>
-            <PlainTextEditor
-              placementId={placement.id}
-              nodeId={node.id}
-              text={node.text.text}
-              isCodeBlock={isCodeBlock}
-              existingDateRanges={existingDateRanges}
-              existingReferenceRanges={existingReferenceRanges}
-              onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
-              onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
-              onLinkQuery={onLinkQuery}
-              onMirrorQuery={onMirrorQuery}
-              onSlashQuery={onSlashQuery}
-              onDateQuery={onDateQuery}
-              onPasteFiles={files => onPasteFiles(node.id, files)}
-              onPasteLines={lines => onPasteLines(placement.id, node, lines)}
-              onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
-              onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
-              onBlur={() => onTextBlur(placement.id)}
-            />
-            {isCodeBlock && (
-              <button
-                type="button"
-                className="code-block-copy"
-                data-testid="code-block-copy"
-                aria-label="Copy code"
-                title="Copy code"
-                onMouseDown={event => event.preventDefault()}
-                onClick={handleCopyCode}
-              >
-                {copiedCode ? 'Copied' : 'Copy'}
-              </button>
-            )}
-            {hasPreview && (
-              <RichPreview
-                doc={displayDoc}
-                nodes={nodes}
-                placementByNode={placementByNode}
-                tagColors={tagColors}
-                searchQuery={searchHit ? searchQuery : undefined}
-                onNavigate={onNavigate}
-                onToggleTag={onToggleTag}
-                onOpenTagColor={onOpenTagColor}
-                onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
-                onSearchDate={onSearchDate}
-                onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
+          <div className={isDivider ? 'wf-divider-wrap' : undefined}>
+            <div className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '')}>
+              <PlainTextEditor
+                placementId={placement.id}
+                nodeId={node.id}
+                text={node.text.text}
+                isCodeBlock={isCodeBlock}
+                existingDateRanges={existingDateRanges}
+                existingReferenceRanges={existingReferenceRanges}
+                onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
+                onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
+                onLinkQuery={onLinkQuery}
+                onMirrorQuery={onMirrorQuery}
+                onSlashQuery={onSlashQuery}
+                onDateQuery={onDateQuery}
+                onPasteFiles={files => onPasteFiles(node.id, files)}
+                onPasteLines={lines => onPasteLines(placement.id, node, lines)}
+                onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
+                onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
+                onBlur={() => onTextBlur(placement.id)}
+              />
+              {isCodeBlock && (
+                <button
+                  type="button"
+                  className="code-block-copy"
+                  data-testid="code-block-copy"
+                  aria-label="Copy code"
+                  title="Copy code"
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={handleCopyCode}
+                >
+                  {copiedCode ? 'Copied' : 'Copy'}
+                </button>
+              )}
+              {hasCodeSearchHighlight && (
+                <CodeSearchPreview text={node.text.text} searchQuery={searchQuery} />
+              )}
+              {hasPreview && (
+                <RichPreview
+                  doc={displayDoc}
+                  nodes={nodes}
+                  placementByNode={placementByNode}
+                  tagColors={tagColors}
+                  searchQuery={searchHit ? searchQuery : undefined}
+                  onNavigate={onNavigate}
+                  onToggleTag={onToggleTag}
+                  onOpenTagColor={onOpenTagColor}
+                  onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
+                  onSearchDate={onSearchDate}
+                  onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
+                />
+              )}
+            </div>
+            {isDivider && (
+              <span
+                className="wf-divider-line"
+                data-testid="divider-line"
+                aria-hidden="true"
+                onMouseDown={event => {
+                  event.preventDefault()
+                  const contentEl = event.currentTarget.parentElement?.querySelector<HTMLElement>('[data-testid="node-content"]')
+                  contentEl?.focus()
+                }}
               />
             )}
           </div>
@@ -631,7 +733,7 @@ export const NodeRow = memo(function NodeRow({
               onOpenLightbox={onOpenLightbox}
             />
           )}
-          {searchHit && <SearchPreview node={node} query={searchQuery} onFilter={onFilterToken} />}
+          {searchHit && !isCodeBlock && <SearchPreview node={node} query={searchQuery} onFilter={onFilterToken} />}
           {suggestions && <EditorSuggestions
             items={suggestions.items}
             activeIndex={suggestions.activeIndex}
@@ -696,6 +798,17 @@ export const NodeRow = memo(function NodeRow({
           <button
             type="button"
             className="wf-rm-tile"
+            data-testid="row-menu-date"
+            aria-label="Add date"
+            title="Add date"
+            onClick={() => onRequestDatePicker?.(row)}
+          >
+            <Icon name="calendar" size={15} />
+            <span>Date</span>
+          </button>
+          <button
+            type="button"
+            className="wf-rm-tile"
             data-testid="row-menu-move"
             aria-label="Move to…"
             title="Move to…"
@@ -717,30 +830,105 @@ export const NodeRow = memo(function NodeRow({
           </button>
         </div>
         <div className="wf-rm-section-label">Turn into</div>
-        <div className="wf-rm-segment" role="group" aria-label="Turn into">
+        <div className="wf-rm-turn-into-grid" role="group" aria-label="Turn into">
           <button
             type="button"
-            className={'wf-rm-seg-btn' + (node.layoutMode === 'list' ? ' active' : '')}
-            aria-pressed={node.layoutMode === 'list'}
-            title="Turn into Bullet"
-            onClick={() => {
-              if (node.layoutMode === 'board') onToggleLayout(row)
-              else if (isCodeBlock) onToggleCodeBlock(row)
-              else onToggleMirrorMenu(placement.id)
-            }}
+            className={'wf-rm-seg-btn' + (layoutMode === 'list' ? ' active' : '')}
+            data-testid="row-menu-bullet"
+            aria-pressed={layoutMode === 'list'}
+            title={`Turn into Bullet (${IS_MAC ? '⌥⌘0' : 'Alt+Ctrl+0'})`}
+            onClick={() => selectLayoutMode('list')}
           >
-            <Icon name="list" size={13} />
             <span>Bullet</span>
           </button>
           <button
             type="button"
-            className={'wf-rm-seg-btn' + (node.layoutMode === 'board' ? ' active' : '')}
-            data-testid="row-menu-layout"
-            aria-pressed={node.layoutMode === 'board'}
-            title={node.layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}
-            onClick={() => onToggleLayout(row)}
+            className={'wf-rm-seg-btn' + (layoutMode === 'numbered' ? ' active' : '')}
+            data-testid="row-menu-numbered"
+            aria-pressed={layoutMode === 'numbered'}
+            title={`Turn into Numbered (${IS_MAC ? '⌥⌘9' : 'Alt+Ctrl+9'})`}
+            onClick={() => selectLayoutMode('numbered')}
           >
-            <Icon name="board" size={13} />
+            <span>Numbered</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'todo' ? ' active' : '')}
+            data-testid="row-menu-todo"
+            aria-pressed={layoutMode === 'todo'}
+            title={`Turn into To-do (${IS_MAC ? '⌥⌘8' : 'Alt+Ctrl+8'})`}
+            onClick={() => selectLayoutMode('todo')}
+          >
+            <span>To-do</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'h1' ? ' active' : '')}
+            data-testid="row-menu-h1"
+            aria-pressed={layoutMode === 'h1'}
+            title={`Turn into Heading 1 (${IS_MAC ? '⌥⌘1' : 'Alt+Ctrl+1'})`}
+            onClick={() => selectLayoutMode('h1')}
+          >
+            <span>H1</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'h2' ? ' active' : '')}
+            data-testid="row-menu-h2"
+            aria-pressed={layoutMode === 'h2'}
+            title={`Turn into Heading 2 (${IS_MAC ? '⌥⌘2' : 'Alt+Ctrl+2'})`}
+            onClick={() => selectLayoutMode('h2')}
+          >
+            <span>H2</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'h3' ? ' active' : '')}
+            data-testid="row-menu-h3"
+            aria-pressed={layoutMode === 'h3'}
+            title={`Turn into Heading 3 (${IS_MAC ? '⌥⌘3' : 'Alt+Ctrl+3'})`}
+            onClick={() => selectLayoutMode('h3')}
+          >
+            <span>H3</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'paragraph' ? ' active' : '')}
+            data-testid="row-menu-paragraph"
+            aria-pressed={layoutMode === 'paragraph'}
+            title={`Turn into Paragraph (${IS_MAC ? '⌥⌘4' : 'Alt+Ctrl+4'})`}
+            onClick={() => selectLayoutMode('paragraph')}
+          >
+            <span>Paragraph</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'quote' ? ' active' : '')}
+            data-testid="row-menu-quote"
+            aria-pressed={layoutMode === 'quote'}
+            title={`Turn into Quote (${IS_MAC ? '⌥⌘7' : 'Alt+Ctrl+7'})`}
+            onClick={() => selectLayoutMode('quote')}
+          >
+            <span>Quote</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'divider' ? ' active' : '')}
+            data-testid="row-menu-divider"
+            aria-pressed={layoutMode === 'divider'}
+            title="Turn into Divider"
+            onClick={() => selectLayoutMode('divider')}
+          >
+            <span>Divider</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (layoutMode === 'board' ? ' active' : '')}
+            data-testid="row-menu-layout"
+            aria-pressed={layoutMode === 'board'}
+            title={layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}
+            onClick={() => selectLayoutMode('board')}
+          >
             <span>Board</span>
           </button>
           <button
@@ -749,9 +937,8 @@ export const NodeRow = memo(function NodeRow({
             data-testid="row-menu-code-block"
             aria-pressed={isCodeBlock}
             title={`Turn into Code block (${IS_MAC ? '⌥⌘6' : 'Alt+Ctrl+6'})`}
-            onClick={() => onToggleCodeBlock(row)}
+            onClick={() => selectLayoutMode('code')}
           >
-            <Icon name="code" size={13} />
             <span>Code</span>
           </button>
         </div>

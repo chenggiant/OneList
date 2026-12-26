@@ -9,15 +9,43 @@ from urllib.parse import urlsplit
 
 from backend.dates import is_valid_iso_date
 
-MARK_KINDS = frozenset({"bold", "italic", "underline", "code", "link", "tag", "mention", "reference", "date"})
-SIMPLE_MARKS = frozenset({"bold", "italic", "underline", "code"})
+MARK_KINDS = frozenset({
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "code",
+    "color",
+    "highlight",
+    "link",
+    "tag",
+    "mention",
+    "reference",
+    "date",
+})
+SIMPLE_MARKS = frozenset({"bold", "italic", "underline", "strike", "code"})
 ATOMIC_MARK_KINDS = frozenset({"date", "reference", "tag", "mention"})
+VALID_TEXT_COLORS = frozenset({
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "teal",
+    "sky",
+    "blue",
+    "purple",
+    "pink",
+    "gray",
+})
 CURSOR_TARGETS = frozenset({"content", "note"})
 MARK_FIELDS = {
     "bold": {"kind", "start", "end"},
     "italic": {"kind", "start", "end"},
     "underline": {"kind", "start", "end"},
+    "strike": {"kind", "start", "end"},
     "code": {"kind", "start", "end"},
+    "color": {"kind", "start", "end", "color"},
+    "highlight": {"kind", "start", "end", "color"},
     "link": {"kind", "start", "end", "href"},
     "tag": {"kind", "start", "end", "value"},
     "mention": {"kind", "start", "end", "value"},
@@ -132,6 +160,12 @@ def _validate_mark(mark: Any, text: str, utf16_len: int, index: int) -> dict[str
     _utf16_index(text, end, f"mark {index} end")
     result: dict[str, Any] = {"kind": kind, "start": start, "end": end}
     if kind in SIMPLE_MARKS:
+        return result
+    if kind in {"color", "highlight"}:
+        color = mark["color"]
+        if not isinstance(color, str) or color not in VALID_TEXT_COLORS:
+            raise DocumentError(f"mark {index} color must be a supported color")
+        result["color"] = color
         return result
     if kind == "link":
         result["href"] = validate_href(mark["href"])

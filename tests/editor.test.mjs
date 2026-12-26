@@ -3,14 +3,18 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import {
+  activeColorInRange,
+  applyInlineMarkdownTrigger,
   applyInternalLink,
   applyLink,
   applyTextEdit,
   diffText,
+  hasActiveFormat,
   insertDateMark,
   insertExternalLink,
   insertReference,
   mergeRichText,
+  normalizeMarks,
   parseExternalUrl,
   parseInternalLinkTarget,
   reconcileExternalLinks,
@@ -18,9 +22,12 @@ import {
   replaceLinkLabel,
   safeHref,
   setFormat,
+  setTextColor,
   splitRichText,
+  TEXT_COLORS,
   toggleFormat,
 } from '../src/editor/richText.ts'
+import { computeNumberedIndices } from '../src/derived.ts'
 import { TYPING_IDLE_MS, TypingGroupTracker } from '../src/editor/typing.ts'
 
 const node = (id, text) => ({
@@ -304,4 +311,200 @@ test('slashQuery allows digits and hyphens for commands like /h1, /h2, /h3, /1, 
   assert.deepEqual(slashQuery('/to-do', 6), { tokenStart: 0, tokenEnd: 6, query: 'to-do' })
   assert.equal(slashQuery('https://example.com/h1', 22), null)
   assert.equal(slashQuery('1/2', 3), null)
+})
+
+test('strike format toggles, splits, merges, and shifts across edits', () => {
+  const doc = { text: 'Ship legacy endpoint', marks: [] }
+  const struck = toggleFormat(doc, 'strike', 5, 11)
+  assert.deepEqual(struck.marks, [{ kind: 'strike', start: 5, end: 11 }])
+  assert.equal(hasActiveFormat(struck, 'strike', 5, 11), true)
+  assert.equal(hasActiveFormat(struck, 'strike', 0, 11), false)
+
+  const [left, right] = splitRichText(struck, 8)
+  assert.deepEqual(left.marks, [{ kind: 'strike', start: 5, end: 8 }])
+  assert.deepEqual(right.marks, [{ kind: 'strike', start: 0, end: 3 }])
+
+  const merged = mergeRichText(left, right)
+  assert.deepEqual(merged.marks, [{ kind: 'strike', start: 5, end: 11 }])
+
+  const edited = applyTextEdit(struck, 'Ship old legacy endpoint', { start: 5, end: 5 })
+  assert.deepEqual(edited.marks, [{ kind: 'strike', start: 9, end: 15 }])
+
+  const off = toggleFormat(struck, 'strike', 5, 11)
+  assert.deepEqual(off.marks, [])
+})
+
+test('TEXT_COLORS, setTextColor, activeColorInRange, normalizeMarks, split, and merge', () => {
+  assert.deepEqual(
+    TEXT_COLORS.map(c => c.id),
+    ['red', 'orange', 'yellow', 'green', 'teal', 'sky', 'blue', 'purple', 'pink', 'gray'],
+  )
+
+  const doc = { text: 'Meet with sales team today', marks: [] }
+  const red = setTextColor(doc, 'color', 10, 20, 'red')
+  assert.deepEqual(red.marks, [{ kind: 'color', start: 10, end: 20, color: 'red' }])
+  assert.equal(activeColorInRange(red, 'color', 10, 20), 'red')
+  assert.equal(activeColorInRange(red, 'color', 12, 18), 'red')
+  assert.equal(activeColorInRange(red, 'color', 8, 20), null)
+  assert.equal(activeColorInRange(red, 'highlight', 10, 20), null)
+
+  // Highlight coexists with text color
+  const both = setTextColor(red, 'highlight', 10, 20, 'yellow')
+  assert.equal(activeColorInRange(both, 'color', 10, 20), 'red')
+  assert.equal(activeColorInRange(both, 'highlight', 10, 20), 'yellow')
+
+  // Overlapping color change subtracts previous color cleanly
+  const replacedMid = setTextColor(both, 'color', 13, 17, 'blue')
+  assert.deepEqual(
+    replacedMid.marks.filter(m => m.kind === 'color'),
+    [
+      { kind: 'color', start: 10, end: 13, color: 'red' },
+      { kind: 'color', start: 13, end: 17, color: 'blue' },
+      { kind: 'color', start: 17, end: 20, color: 'red' },
+    ],
+  )
+  assert.equal(activeColorInRange(replacedMid, 'color', 10, 20), null)
+  assert.equal(activeColorInRange(replacedMid, 'color', 13, 17), 'blue')
+
+  // Adjacent identical color ranges merge automatically in normalizeMarks and mergeRichText
+  const mergedAdjacent = normalizeMarks(
+    [
+      { kind: 'color', start: 0, end: 4, color: 'green' },
+      { kind: 'color', start: 4, end: 9, color: 'green' },
+      { kind: 'highlight', start: 0, end: 3, color: 'sky' },
+      { kind: 'highlight', start: 3, end: 6, color: 'sky' },
+    ],
+    20,
+  )
+  assert.deepEqual(mergedAdjacent, [
+    { kind: 'highlight', start: 0, end: 6, color: 'sky' },
+    { kind: 'color', start: 0, end: 9, color: 'green' },
+  ])
+
+  const [left, right] = splitRichText(both, 15)
+  assert.deepEqual(left.marks, [
+    { kind: 'color', start: 10, end: 15, color: 'red' },
+    { kind: 'highlight', start: 10, end: 15, color: 'yellow' },
+  ])
+  assert.deepEqual(right.marks, [
+    { kind: 'color', start: 0, end: 5, color: 'red' },
+    { kind: 'highlight', start: 0, end: 5, color: 'yellow' },
+  ])
+  const rejoined = mergeRichText(left, right)
+  assert.deepEqual(rejoined.marks, [
+    { kind: 'color', start: 10, end: 20, color: 'red' },
+    { kind: 'highlight', start: 10, end: 20, color: 'yellow' },
+  ])
+
+  // Clearing color only removes that channel
+  const clearedText = setTextColor(both, 'color', 10, 20, null)
+  assert.deepEqual(clearedText.marks, [{ kind: 'highlight', start: 10, end: 20, color: 'yellow' }])
+})
+
+test('applyInlineMarkdownTrigger converts bold, italic, strike, code, and safe links', () => {
+  // Bold
+  const bold = applyInlineMarkdownTrigger({ text: 'Make **bold**', marks: [] }, 13)
+  assert.ok(bold)
+  assert.equal(bold.doc.text, 'Make bold')
+  assert.equal(bold.caret, 9)
+  assert.deepEqual(bold.doc.marks, [{ kind: 'bold', start: 5, end: 9 }])
+
+  // Partial bold (**bold*) must NOT prematurely trigger italic
+  assert.equal(applyInlineMarkdownTrigger({ text: 'Make **bold*', marks: [] }, 12), null)
+
+  // Italic
+  const italic = applyInlineMarkdownTrigger({ text: 'Use *italic* here', marks: [{ kind: 'bold', start: 13, end: 17 }] }, 12)
+  assert.ok(italic)
+  assert.equal(italic.doc.text, 'Use italic here')
+  assert.equal(italic.caret, 10)
+  assert.deepEqual(italic.doc.marks, [
+    { kind: 'italic', start: 4, end: 10 },
+    { kind: 'bold', start: 11, end: 15 },
+  ])
+
+  // Math spacing should not trigger italic
+  assert.equal(applyInlineMarkdownTrigger({ text: '2 * 3 *', marks: [] }, 7), null)
+
+  // Strikethrough
+  const strike = applyInlineMarkdownTrigger({ text: 'Remove ~~old~~', marks: [] }, 14)
+  assert.ok(strike)
+  assert.equal(strike.doc.text, 'Remove old')
+  assert.equal(strike.caret, 10)
+  assert.deepEqual(strike.doc.marks, [{ kind: 'strike', start: 7, end: 10 }])
+
+  // Inline code
+  const code = applyInlineMarkdownTrigger({ text: 'Run `npm test`', marks: [] }, 14)
+  assert.ok(code)
+  assert.equal(code.doc.text, 'Run npm test')
+  assert.equal(code.caret, 12)
+  assert.deepEqual(code.doc.marks, [{ kind: 'code', start: 4, end: 12 }])
+
+  // Triple backtick must not trigger inline code
+  assert.equal(applyInlineMarkdownTrigger({ text: '```', marks: [] }, 3), null)
+
+  // Link with safe URL (and balanced parens)
+  const link = applyInlineMarkdownTrigger({ text: 'Read [Docs](https://en.wikipedia.org/wiki/Agent_(AI)) now', marks: [] }, 53)
+  assert.ok(link)
+  assert.equal(link.doc.text, 'Read Docs now')
+  assert.equal(link.caret, 9)
+  assert.deepEqual(link.doc.marks, [
+    { kind: 'link', start: 5, end: 9, href: 'https://en.wikipedia.org/wiki/Agent_(AI)' },
+  ])
+
+  // Unsafe link rejected
+  assert.equal(applyInlineMarkdownTrigger({ text: '[xss](javascript:alert(1))', marks: [] }, 26), null)
+
+  // Escaped delimiters ignored
+  assert.equal(applyInlineMarkdownTrigger({ text: 'Keep \\*literal\\*', marks: [] }, 16), null)
+
+  // Inside existing code mark ignored
+  assert.equal(
+    applyInlineMarkdownTrigger({ text: '**code**', marks: [{ kind: 'code', start: 0, end: 8 }] }, 8),
+    null,
+  )
+})
+
+test('computeNumberedIndices handles contiguous runs, breaks, nesting, and independent parents', () => {
+  const row = (id, parentPlacementId, layoutMode, depth = 0) => ({
+    depth,
+    placement: {
+      id,
+      parentPlacementId,
+      nodeId: `n_${id}`,
+      childEdgeId: null,
+      kind: 'edge',
+      rank: id,
+      collapsed: false,
+    },
+    node: {
+      id: `n_${id}`,
+      text: { text: id, marks: [] },
+      note: { text: '', marks: [] },
+      completedAt: null,
+      layoutMode,
+    },
+  })
+
+  const rows = [
+    row('a', 'root', 'numbered', 0),
+    row('a1', 'a', 'numbered', 1),
+    row('a2', 'a', 'numbered', 1),
+    row('b', 'root', 'numbered', 0),
+    row('break', 'root', 'list', 0),
+    row('c', 'root', 'numbered', 0),
+    row('d', 'root', 'numbered', 0),
+    row('t', 'root', 'todo', 0),
+    row('e', 'root', 'numbered', 0),
+  ]
+
+  const indices = computeNumberedIndices(rows)
+  assert.equal(indices.get('a'), 1)
+  assert.equal(indices.get('a1'), 1)
+  assert.equal(indices.get('a2'), 2)
+  assert.equal(indices.get('b'), 2)
+  assert.equal(indices.has('break'), false)
+  assert.equal(indices.get('c'), 1)
+  assert.equal(indices.get('d'), 2)
+  assert.equal(indices.has('t'), false)
+  assert.equal(indices.get('e'), 1)
 })

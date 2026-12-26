@@ -75,6 +75,15 @@
   display: none;
 }
 
+.board-column-row > .line > .wf-todo-checkbox,
+.board-card-row > .line > .wf-todo-checkbox,
+.board-nested-row > .line > .wf-todo-checkbox,
+.board-column-row > .line > .wf-numbered-marker,
+.board-card-row > .line > .wf-numbered-marker,
+.board-nested-row > .line > .wf-numbered-marker {
+  margin-left: 0;
+}
+
 .board-column-row > .line > .row-gutter,
 .board-card-row > .line > .row-gutter {
   position: static;
@@ -240,7 +249,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  width: 256px;
+  width: 272px;
   max-height: calc(100dvh - 24px);
   overflow-y: auto;
   padding: 6px;
@@ -273,8 +282,8 @@
 
 .wf-rm-quick-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
 }
 
 .wf-rm-tile {
@@ -330,7 +339,8 @@
   color: var(--wf-text-tertiary);
 }
 
-.wf-rm-segment {
+.wf-rm-segment,
+.wf-rm-turn-into-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 2px;

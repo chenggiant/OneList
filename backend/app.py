@@ -570,10 +570,11 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
         src_pid = _require_str(command, "placementId")
         parent_pid = _require_str(command, "parentPlacementId")
         rank = _require_str(command, "rank")
-        layout_mode = command.get("layoutMode", "list")
-        if layout_mode is None:
-            layout_mode = "list"
-        if layout_mode not in LAYOUT_MODES:
+        raw_layout_mode = (
+            command.get("newLayoutMode") if "newLayoutMode" in command else command.get("layoutMode")
+        )
+        layout_mode = "list" if raw_layout_mode is None else raw_layout_mode
+        if not isinstance(layout_mode, str) or layout_mode not in LAYOUT_MODES:
             raise HTTPException(400, "Invalid layout mode")
         row = db.execute(
             "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "
@@ -857,10 +858,11 @@ def execute_command(
                 src_pid = _require_str(command, "placementId")
                 parent_pid = _require_str(command, "parentPlacementId")
                 rank = _require_str(command, "rank")
-                layout_mode = command.get("layoutMode", "list")
-                if layout_mode is None:
-                    layout_mode = "list"
-                if layout_mode not in LAYOUT_MODES:
+                raw_layout_mode = (
+                    command.get("newLayoutMode") if "newLayoutMode" in command else command.get("layoutMode")
+                )
+                layout_mode = "list" if raw_layout_mode is None else raw_layout_mode
+                if not isinstance(layout_mode, str) or layout_mode not in LAYOUT_MODES:
                     raise HTTPException(400, "Invalid layout mode")
                 row = db.execute(
                     "SELECT p.node_id, p.parent_placement_id, p.rank, n.text_json "

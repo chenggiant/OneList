@@ -323,10 +323,32 @@ def _property_for(lower: str) -> str | None:
         return "isMirror"
     if lower in {"is:backlinks", "is:backlink"}:
         return "isBacklinks"
+    if lower in {"is:todo", "is:to-do"}:
+        return "isTodo"
+    if lower in {"is:numbered", "is:number"}:
+        return "isNumbered"
+    if lower == "is:h1":
+        return "isH1"
+    if lower == "is:h2":
+        return "isH2"
+    if lower == "is:h3":
+        return "isH3"
+    if lower == "is:heading":
+        return "isHeading"
+    if lower in {"is:paragraph", "is:p"}:
+        return "isParagraph"
+    if lower in {"is:quote", "is:blockquote"}:
+        return "isQuote"
+    if lower == "is:divider":
+        return "isDivider"
     if lower == "is:board":
         return "isBoard"
+    if lower == "is:table":
+        return "isTable"
     if lower in {"is:code-block", "is:codeblock", "is:code"}:
         return "isCodeBlock"
+    if lower in {"is:bullet", "is:bullets", "is:list"}:
+        return "isBullet"
     return None
 
 
@@ -691,7 +713,7 @@ def parse_query(
                 current["completion"].append("completed")
             if "completed" not in query["completion"]:
                 query["completion"].append("completed")
-        elif lower in {"is:incomplete", "is:open", "is:todo"}:
+        elif lower in {"is:incomplete", "is:open"}:
             kind = "incomplete"
             if "incomplete" not in current["completion"]:
                 current["completion"].append("incomplete")
@@ -871,10 +893,33 @@ def _has_property(node: dict[str, Any], doc: dict[str, Any], prop: str, ctx: dic
         return ctx["occurrenceCounts"].get(node["id"], 0) > 1
     if prop == "isBacklinks":
         return node["id"] in ctx["backlinkTargetIds"]
+    layout_mode = node.get("layoutMode") or "list"
+    if prop == "isTodo":
+        return layout_mode == "todo"
+    if prop == "isNumbered":
+        return layout_mode == "numbered"
+    if prop == "isH1":
+        return layout_mode == "h1"
+    if prop == "isH2":
+        return layout_mode == "h2"
+    if prop == "isH3":
+        return layout_mode == "h3"
+    if prop == "isHeading":
+        return layout_mode in {"h1", "h2", "h3"}
+    if prop == "isParagraph":
+        return layout_mode == "paragraph"
+    if prop == "isQuote":
+        return layout_mode == "quote"
+    if prop == "isDivider":
+        return layout_mode == "divider"
     if prop == "isBoard":
-        return node.get("layoutMode") == "board"
+        return layout_mode == "board"
+    if prop == "isTable":
+        return layout_mode == "table"
     if prop == "isCodeBlock":
-        return node.get("layoutMode") == "code"
+        return layout_mode == "code"
+    if prop == "isBullet":
+        return layout_mode == "list"
     return False
 
 

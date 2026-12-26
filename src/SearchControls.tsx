@@ -18,10 +18,21 @@ import './search-controls.css'
 const SEARCH_OPERATORS = [
   'is:complete',
   'is:incomplete',
+  'is:todo',
+  'is:numbered',
+  'is:h1',
+  'is:h2',
+  'is:h3',
+  'is:heading',
+  'is:paragraph',
+  'is:quote',
+  'is:divider',
+  'is:code-block',
+  'is:board',
+  'is:table',
+  'is:bullet',
   'is:mirror',
   'is:backlinks',
-  'is:board',
-  'is:code-block',
   'has:note',
   'has:file',
   'has:image',
@@ -55,7 +66,7 @@ type FilterPreset = { label: string; token: string; icon: Glyph; matches: string
 
 const STATUS_PRESETS: FilterPreset[] = [
   { label: 'Completed', token: 'is:complete', icon: 'check', matches: ['is:complete', 'is:completed'] },
-  { label: 'Incomplete', token: '-is:complete', icon: 'circle', matches: ['-is:complete', '-is:completed', 'is:incomplete', 'is:open', 'is:todo'] },
+  { label: 'Incomplete', token: '-is:complete', icon: 'circle', matches: ['-is:complete', '-is:completed', 'is:incomplete', 'is:open'] },
 ]
 
 const CONTAINS_PRESETS: FilterPreset[] = [
@@ -66,10 +77,18 @@ const CONTAINS_PRESETS: FilterPreset[] = [
 ]
 
 const TYPE_PRESETS: FilterPreset[] = [
+  { label: 'To-do', token: 'is:todo', icon: 'check', matches: ['is:todo', 'is:to-do'] },
+  { label: 'Numbered', token: 'is:numbered', icon: 'list', matches: ['is:numbered', 'is:number'] },
+  { label: 'Heading', token: 'is:heading', icon: 'doc', matches: ['is:heading'] },
+  { label: 'Paragraph', token: 'is:paragraph', icon: 'book', matches: ['is:paragraph', 'is:p'] },
+  { label: 'Quote', token: 'is:quote', icon: 'edit', matches: ['is:quote', 'is:blockquote'] },
+  { label: 'Divider', token: 'is:divider', icon: 'sliders', matches: ['is:divider'] },
+  { label: 'Code block', token: 'is:code-block', icon: 'code', matches: ['is:code-block', 'is:codeblock', 'is:code'] },
+  { label: 'Board', token: 'is:board', icon: 'board', matches: ['is:board'] },
+  { label: 'Table', token: 'is:table', icon: 'layers', matches: ['is:table'] },
+  { label: 'Bullet', token: 'is:bullet', icon: 'bullet', matches: ['is:bullet', 'is:bullets', 'is:list'] },
   { label: 'Mirrored', token: 'is:mirror', icon: 'mirror', matches: ['is:mirror', 'is:mirrored'] },
   { label: 'Backlinks', token: 'is:backlinks', icon: 'link', matches: ['is:backlinks', 'is:backlink'] },
-  { label: 'Board', token: 'is:board', icon: 'board', matches: ['is:board'] },
-  { label: 'Code block', token: 'is:code-block', icon: 'code', matches: ['is:code-block', 'is:codeblock', 'is:code'] },
 ]
 
 const ALL_FILTER_PRESETS: FilterPreset[] = [...STATUS_PRESETS, ...CONTAINS_PRESETS, ...TYPE_PRESETS]

@@ -116,7 +116,7 @@ export function slashQuery(text: string, caret: number) {
 }
 
 export function syncPlainContentDom(element: HTMLElement, text: string, isCodeBlock: boolean) {
-  if (!isCodeBlock) {
+  if (!isCodeBlock && !text.endsWith('\n')) {
     if (element.textContent === text && element.children.length === 0) return
     const focused = document.activeElement === element
     const saved = focused ? selectionOffset() : null

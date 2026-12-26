@@ -679,3 +679,93 @@ test('clause-scoped highlighting respects word-prefix vs quoted terms and avoids
   assert.deepEqual(findTextTermMatches('read', { value: 're', exact: false }, 'my-read', 3), [{ start: 0, end: 2 }])
   assert.deepEqual(resolveHighlightTerms('Review Projects @sam', nestedQuery, 'text').textTerms, [])
 })
+
+test('is:todo matches layoutMode=todo (not incomplete bullets) and all node-type search operators support negation', () => {
+  const qTodo = parseQuery('is:todo')
+  assert.deepEqual(qTodo.completion, [])
+  assert.deepEqual(qTodo.properties, ['isTodo'])
+  assert.deepEqual(parseQuery('-is:todo').excludedProperties, ['isTodo'])
+  assert.deepEqual(parseQuery('is:incomplete').completion, ['incomplete'])
+  assert.deepEqual(parseQuery('"is:todo" "is:quote"').properties, [])
+  assert.deepEqual(parseQuery('"is:todo" "is:quote"').text, ['is:todo', 'is:quote'])
+
+  const typedNode = (id, text, layoutMode, completedAt = null) => ({
+    ...makeNode(id, text, '', completedAt),
+    layoutMode,
+  })
+  const nodes = [
+    typedNode('bullet', 'Regular bullet', 'list'),
+    typedNode('todoOpen', 'Open task', 'todo'),
+    typedNode('todoDone', 'Done task', 'todo', '2026-12-26T00:00:00Z'),
+    typedNode('numbered', 'Step one', 'numbered'),
+    typedNode('h1', 'Heading One', 'h1'),
+    typedNode('childTodo', 'Nested todo', 'todo'),
+    typedNode('h2', 'Heading Two', 'h2'),
+    typedNode('h3', 'Heading Three', 'h3'),
+    typedNode('para', 'Paragraph text', 'paragraph'),
+    typedNode('quote', 'Wise quote', 'quote'),
+    typedNode('divider', 'Section divider', 'divider'),
+    typedNode('code', 'const x = 1', 'code'),
+    typedNode('board', 'Kanban board', 'board'),
+    typedNode('table', 'Grid table', 'table'),
+  ]
+  const placements = [
+    makePlacement('home', null, null, 'a'),
+    makePlacement('p-bullet', 'home', 'bullet', 'a'),
+    makePlacement('p-todo-open', 'home', 'todoOpen', 'b'),
+    makePlacement('p-todo-done', 'home', 'todoDone', 'c'),
+    makePlacement('p-numbered', 'home', 'numbered', 'd'),
+    makePlacement('p-h1', 'home', 'h1', 'e'),
+    makePlacement('p-child-todo', 'p-h1', 'childTodo', 'a'),
+    makePlacement('p-h2', 'home', 'h2', 'f'),
+    makePlacement('p-h3', 'home', 'h3', 'g'),
+    makePlacement('p-para', 'home', 'para', 'h'),
+    makePlacement('p-quote', 'home', 'quote', 'i'),
+    makePlacement('p-divider', 'home', 'divider', 'j'),
+    makePlacement('p-code', 'home', 'code', 'k'),
+    makePlacement('p-board', 'home', 'board', 'l'),
+    makePlacement('p-table', 'home', 'table', 'm'),
+  ]
+  const workspace = makeWorkspace(nodes, placements)
+  const hits = (q, opts) => [...searchRows(workspace, 'home', q, opts).hits]
+
+  // is:todo strictly matches layoutMode === 'todo', never regular incomplete bullets
+  assert.deepEqual(hits('is:todo'), ['p-todo-open', 'p-todo-done', 'p-child-todo'])
+  assert.deepEqual(hits('is:todo', { showCompleted: false }), ['p-todo-open', 'p-child-todo'])
+  assert.deepEqual(hits('is:todo -is:complete'), ['p-todo-open', 'p-child-todo'])
+  assert.deepEqual(hits('is:todo is:complete', { showCompleted: false }), ['p-todo-done'])
+  assert.equal(hits('-is:todo').includes('p-bullet'), true)
+  assert.equal(hits('-is:todo').includes('p-todo-open'), false)
+  assert.equal(hits('-is:todo').includes('p-todo-done'), false)
+  assert.equal(hits('is:incomplete').includes('p-bullet'), true)
+  assert.equal(hits('is:incomplete').includes('p-todo-done'), false)
+
+  // All node-type operators and aliases
+  assert.deepEqual(hits('is:numbered'), ['p-numbered'])
+  assert.deepEqual(hits('is:number'), ['p-numbered'])
+  assert.deepEqual(hits('is:h1'), ['p-h1'])
+  assert.deepEqual(hits('is:h2'), ['p-h2'])
+  assert.deepEqual(hits('is:h3'), ['p-h3'])
+  assert.deepEqual(hits('is:heading'), ['p-h1', 'p-h2', 'p-h3'])
+  assert.deepEqual(hits('is:paragraph'), ['p-para'])
+  assert.deepEqual(hits('is:p'), ['p-para'])
+  assert.deepEqual(hits('is:quote'), ['p-quote'])
+  assert.deepEqual(hits('is:divider'), ['p-divider'])
+  assert.deepEqual(hits('is:code'), ['p-code'])
+  assert.deepEqual(hits('is:code-block'), ['p-code'])
+  assert.deepEqual(hits('is:board'), ['p-board'])
+  assert.deepEqual(hits('is:table'), ['p-table'])
+  assert.deepEqual(hits('is:bullet'), ['p-bullet'])
+  assert.deepEqual(hits('is:list'), ['p-bullet'])
+
+  // Negation, OR union, and nested > chains
+  const nonHeadings = hits('-is:heading')
+  assert.equal(nonHeadings.includes('p-h1'), false)
+  assert.equal(nonHeadings.includes('p-h2'), false)
+  assert.equal(nonHeadings.includes('p-h3'), false)
+  assert.equal(nonHeadings.includes('p-para'), true)
+  assert.equal(hits('-is:quote').includes('p-quote'), false)
+  assert.equal(hits('-is:divider').includes('p-divider'), false)
+  assert.deepEqual(hits('is:h1 OR is:quote'), ['p-h1', 'p-quote'])
+  assert.deepEqual(hits('is:heading > is:todo'), ['p-child-todo'])
+})

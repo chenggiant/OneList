@@ -3,7 +3,7 @@ import { Icon } from './icons'
 import type { Attachment, BacklinkEntry, NodeId, Placement, PlacementId } from './domain'
 import type { Row } from './workspace'
 import type { WorkspaceDerived } from './derived'
-import { samePlacement, sameRow } from './derived'
+import { computeNumberedIndices, samePlacement, sameRow } from './derived'
 import type { Query } from './search'
 import type { NodeRowChrome } from './editor/NodeRow'
 
@@ -52,8 +52,8 @@ function rowsFor(
   return rows
 }
 
-function listChrome(row: Row): NodeRowChrome {
-  return { dragKind: 'row', dragId: row.placement.id, handleKind: 'row' }
+function listChrome(row: Row, numberedIndex?: number): NodeRowChrome {
+  return { dragKind: 'row', dragId: row.placement.id, handleKind: 'row', numberedIndex }
 }
 
 function renderNestedRows(
@@ -68,10 +68,13 @@ function renderNestedRows(
   onAddChild: (parentId: PlacementId) => void,
   mode: BoardMode,
 ): ReactNode[] {
-  return rowsFor(derived, parentId, depth, showCompleted, includedIds).flatMap(row => {
+  const siblings = rowsFor(derived, parentId, depth, showCompleted, includedIds)
+  const numberedIndices = computeNumberedIndices(siblings)
+  return siblings.flatMap(row => {
+    const numberedIndex = numberedIndices.get(row.placement.id)
     const rowElement = renderRow(row, mode === 'board'
-      ? { className: 'board-nested-row', indent: 0, style: { paddingLeft: indent * 14 } }
-      : listChrome(row))
+      ? { className: 'board-nested-row', indent: 0, style: { paddingLeft: indent * 14 }, numberedIndex }
+      : listChrome(row, numberedIndex))
     if (row.placement.collapsed && !includedIds) return [rowElement]
     if (row.node.layoutMode === 'board') {
       return [
@@ -100,6 +103,7 @@ function renderNestedRows(
 
 type CardProps = {
   row: Row
+  numberedIndex?: number
   derived: WorkspaceDerived
   depth: number
   showCompleted: boolean
@@ -112,6 +116,7 @@ type CardProps = {
 
 function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
   if (!sameRow(prev.row, next.row)
+    || prev.numberedIndex !== next.numberedIndex
     || prev.depth !== next.depth
     || prev.showCompleted !== next.showCompleted
     || prev.includedIds !== next.includedIds
@@ -129,6 +134,7 @@ function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
 
 const BoardCard = memo(function BoardCard({
   row,
+  numberedIndex,
   derived,
   depth,
   showCompleted,
@@ -150,8 +156,8 @@ const BoardCard = memo(function BoardCard({
       data-drag-id={boardMode ? placement.id : undefined}
     >
       {renderRow(row, boardMode
-        ? { className: 'board-card-row', indent: 0, handleKind: 'card', handleLabel: 'Drag card', boardRole: 'card' }
-        : listChrome(row))}
+        ? { className: 'board-card-row', indent: 0, handleKind: 'card', handleLabel: 'Drag card', boardRole: 'card', numberedIndex }
+        : listChrome(row, numberedIndex))}
       {showChildren && (
         node.layoutMode === 'board' ? (
           <Board
@@ -178,6 +184,7 @@ const BoardCard = memo(function BoardCard({
 
 type ColumnProps = {
   column: Row
+  numberedIndex?: number
   cards: Row[]
   derived: WorkspaceDerived
   baseDepth: number
@@ -191,6 +198,7 @@ type ColumnProps = {
 
 function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
   if (!sameRow(prev.column, next.column)
+    || prev.numberedIndex !== next.numberedIndex
     || prev.baseDepth !== next.baseDepth
     || prev.showCompleted !== next.showCompleted
     || prev.includedIds !== next.includedIds
@@ -214,6 +222,7 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
 
 const BoardColumn = memo(function BoardColumn({
   column,
+  numberedIndex,
   cards,
   derived,
   baseDepth,
@@ -227,6 +236,7 @@ const BoardColumn = memo(function BoardColumn({
   const { placement, node } = column
   const boardMode = mode === 'board'
   const showChildren = !placement.collapsed || Boolean(includedIds)
+  const cardNumberedIndices = computeNumberedIndices(cards)
   return (
     <div
       className={`${boardMode ? 'board-column' : 'projection-column'}${node.completedAt ? ' done' : ''}`}
@@ -236,8 +246,8 @@ const BoardColumn = memo(function BoardColumn({
       data-drag-id={boardMode ? placement.id : undefined}
     >
       {renderRow(column, boardMode
-        ? { className: 'board-column-row', indent: 0, boardRole: 'column' }
-        : listChrome(column))}
+        ? { className: 'board-column-row', indent: 0, boardRole: 'column', numberedIndex }
+        : listChrome(column, numberedIndex))}
       {showChildren && (
         <div className={boardMode ? 'board-cards' : 'projection-cards'}>
           {!boardMode && node.layoutMode === 'board'
@@ -257,6 +267,7 @@ const BoardColumn = memo(function BoardColumn({
                 <BoardCard
                   key={card.placement.id}
                   row={card}
+                  numberedIndex={cardNumberedIndices.get(card.placement.id)}
                   derived={derived}
                   depth={baseDepth + 1}
                   showCompleted={showCompleted}
@@ -312,6 +323,7 @@ export const Board = memo(function Board({
 }: BoardProps) {
   const boardMode = mode === 'board'
   const columns = rowsFor(derived, boardPlacement.id, baseDepth, showCompleted, includedIds)
+  const columnNumberedIndices = computeNumberedIndices(columns)
   return (
     <div
       className={inline ? (boardMode ? 'board inline-board' : 'projection inline-board') : (boardMode ? 'board' : 'projection')}
@@ -322,6 +334,7 @@ export const Board = memo(function Board({
         <BoardColumn
           key={column.placement.id}
           column={column}
+          numberedIndex={columnNumberedIndices.get(column.placement.id)}
           cards={column.placement.collapsed && !includedIds ? [] : rowsFor(derived, column.placement.id, baseDepth + 1, showCompleted, includedIds)}
           derived={derived}
           baseDepth={baseDepth}

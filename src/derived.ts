@@ -99,8 +99,12 @@ function sameMark(a: Mark, b: Mark): boolean {
     case 'bold':
     case 'italic':
     case 'underline':
+    case 'strike':
     case 'code':
       return true
+    case 'color':
+    case 'highlight':
+      return b.kind === a.kind && a.color === b.color
     case 'link':
       return b.kind === 'link' && a.href === b.href
     case 'tag':
@@ -145,4 +149,20 @@ export function sameNode(a: Node, b: Node): boolean {
 export function sameRow(a: Row, b: Row): boolean {
   if (a === b) return true
   return a.depth === b.depth && samePlacement(a.placement, b.placement) && sameNode(a.node, b.node)
+}
+
+export function computeNumberedIndices(rows: readonly Row[]): Map<PlacementId, number> {
+  const result = new Map<PlacementId, number>()
+  const counters = new Map<string, number>()
+  for (const row of rows) {
+    const parentKey = row.placement.parentPlacementId ?? '__root__'
+    if (row.node.layoutMode === 'numbered') {
+      const next = (counters.get(parentKey) ?? 0) + 1
+      counters.set(parentKey, next)
+      result.set(row.placement.id, next)
+    } else {
+      counters.set(parentKey, 0)
+    }
+  }
+  return result
 }

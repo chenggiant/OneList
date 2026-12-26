@@ -52,7 +52,7 @@ def test_rich_text_boundary_validation_rejects_bad_documents_and_keeps_state(mon
             {"text": "ok", "marks": [], "extra": True},
             {"text": 5, "marks": []},
             {"text": "ok", "marks": "nope"},
-            {"text": "ok", "marks": [{"kind": "strike", "start": 0, "end": 1}]},
+            {"text": "ok", "marks": [{"kind": "unknown_mark", "start": 0, "end": 1}]},
             {"text": "ok", "marks": [{"kind": "bold", "start": 0, "end": 1, "href": "https://example.com"}]},
             {"text": "ok", "marks": [{"kind": "bold", "start": False, "end": 1}]},
             {"text": "ok", "marks": [{"kind": "bold", "start": -1, "end": 1}]},
