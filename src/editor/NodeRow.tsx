@@ -2,7 +2,9 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties,
 import type { Attachment, BacklinkEntry, Mark, Node, NodeId, Placement, PlacementId, RichText, Workspace } from '../domain'
 import type { Row } from '../workspace'
 import type { Query } from '../search'
-import { BulletMark, ExpandTriangle, RowDotsIcon } from '../icons'
+import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
 import { referenceTitle } from './richText'
 import { RichPreview } from './RichPreview'
@@ -55,6 +57,7 @@ type Props = {
   onToggleCollapse: (placementId: PlacementId) => void
   onZoom: (placementId: PlacementId) => void
   onToggleMirrorMenu: (placementId: PlacementId) => void
+  onCopyInternalLink: (placementId: PlacementId) => void
   onCreateMirror: (row: Row) => void
   onDetachMirror: (row: Row) => void
   onRemoveOccurrence: (row: Row) => void
@@ -69,6 +72,7 @@ type Props = {
   onDropFiles: (nodeId: NodeId, files: File[]) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
   onPasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
+  onPasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onResizeAttachment: (attachmentId: string, width: number) => void
   onDeleteAttachment: (attachmentId: string) => void
   onOpenLightbox: (attachment: Attachment) => void
@@ -199,6 +203,7 @@ function propsEqual(prev: Props, next: Props): boolean {
   return prev.onToggleCollapse === next.onToggleCollapse
     && prev.onZoom === next.onZoom
     && prev.onToggleMirrorMenu === next.onToggleMirrorMenu
+    && prev.onCopyInternalLink === next.onCopyInternalLink
     && prev.onCreateMirror === next.onCreateMirror
     && prev.onDetachMirror === next.onDetachMirror
     && prev.onRemoveOccurrence === next.onRemoveOccurrence
@@ -213,6 +218,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onDropFiles === next.onDropFiles
     && prev.onPasteFiles === next.onPasteFiles
     && prev.onPasteLines === next.onPasteLines
+    && prev.onPasteText === next.onPasteText
     && prev.onResizeAttachment === next.onResizeAttachment
     && prev.onDeleteAttachment === next.onDeleteAttachment
     && prev.onOpenLightbox === next.onOpenLightbox
@@ -265,6 +271,7 @@ export const NodeRow = memo(function NodeRow({
   onToggleCollapse,
   onZoom,
   onToggleMirrorMenu,
+  onCopyInternalLink,
   onCreateMirror,
   onDetachMirror,
   onRemoveOccurrence,
@@ -279,6 +286,7 @@ export const NodeRow = memo(function NodeRow({
   onDropFiles,
   onPasteFiles,
   onPasteLines,
+  onPasteText,
   onResizeAttachment,
   onDeleteAttachment,
   onOpenLightbox,
@@ -312,12 +320,17 @@ export const NodeRow = memo(function NodeRow({
   const copyTimerRef = useRef<number | null>(null)
   const menuTriggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number; placement: 'bottom' | 'top' } | null>(null)
   const { placement, node } = row
   const isCodeBlock = node.layoutMode === 'code'
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
+  const existingReferenceRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference')
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
-  const hasReference = !isCodeBlock && displayDoc.marks.some(mark => mark.kind === 'reference')
+  const hasBracketedReference = !isCodeBlock && displayDoc.marks.some(mark => {
+    if (mark.kind !== 'reference') return false
+    const raw = displayDoc.text.slice(mark.start, mark.end)
+    return raw.startsWith('[[') && raw.endsWith(']]')
+  })
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
@@ -338,15 +351,15 @@ export const NodeRow = memo(function NodeRow({
       if (!trigger || !menu) return
       const triggerRect = trigger.getBoundingClientRect()
       const menuRect = menu.getBoundingClientRect()
-      const menuW = menuRect.width || 200
-      const menuH = menuRect.height || 320
+      const menuW = menuRect.width || 256
+      const menuH = menuRect.height || 240
       const pad = 12
       const left = Math.max(pad, Math.min(triggerRect.left, window.innerWidth - menuW - pad))
       const fitsBelow = triggerRect.bottom + 4 + menuH <= window.innerHeight - pad
       const top = fitsBelow
         ? triggerRect.bottom + 4
         : Math.max(pad, triggerRect.top - 4 - menuH)
-      setMenuPos({ left: Math.round(left), top: Math.round(top) })
+      setMenuPos({ left: Math.round(left), top: Math.round(top), placement: fitsBelow ? 'bottom' : 'top' })
     }
     updatePosition()
     window.addEventListener('resize', updatePosition)
@@ -361,11 +374,11 @@ export const NodeRow = memo(function NodeRow({
     const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])]
     if (!items.length) return
     const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement)
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
       event.preventDefault()
       event.stopPropagation()
       items[(activeIndex + 1 + items.length) % items.length]?.focus()
-    } else if (event.key === 'ArrowUp') {
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
       event.preventDefault()
       event.stopPropagation()
       items[(activeIndex - 1 + items.length) % items.length]?.focus()
@@ -429,6 +442,7 @@ export const NodeRow = memo(function NodeRow({
         + (isFolded ? ' folded' : '')
         + (isMirrorRoot ? ' mirrored' : '')
         + (isCodeBlock ? ' code-block-row' : '')
+        + (mirrorMenuOpen ? ' menu-open' : '')
         + (selected ? ' addedToSelection' : '')
         + (dragOverFiles ? ' wf-file-drop-target' : '')
         + (chrome.className ? ' ' + chrome.className : '')
@@ -543,13 +557,14 @@ export const NodeRow = memo(function NodeRow({
           </span>
         </a>
         <div className="body">
-          <div className={'editor' + (hasPreview ? ' has-preview' : '') + (hasReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '')}>
+          <div className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '')}>
             <PlainTextEditor
               placementId={placement.id}
               nodeId={node.id}
               text={node.text.text}
               isCodeBlock={isCodeBlock}
               existingDateRanges={existingDateRanges}
+              existingReferenceRanges={existingReferenceRanges}
               onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
               onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
               onLinkQuery={onLinkQuery}
@@ -558,6 +573,7 @@ export const NodeRow = memo(function NodeRow({
               onDateQuery={onDateQuery}
               onPasteFiles={files => onPasteFiles(node.id, files)}
               onPasteLines={lines => onPasteLines(placement.id, node, lines)}
+              onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
               onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
               onBlur={() => onTextBlur(placement.id)}
             />
@@ -626,6 +642,7 @@ export const NodeRow = memo(function NodeRow({
         ref={menuRef}
         className="row-menu"
         data-testid="mirror-menu"
+        data-placement={menuPos?.placement ?? 'bottom'}
         role="menu"
         aria-label="Node options"
         onKeyDown={handleMenuKeyDown}
@@ -644,51 +661,170 @@ export const NodeRow = memo(function NodeRow({
           visibility: 'hidden',
         }}
       >
-        {isBoardItem && (
+        {occurrenceCount > 1 && (
+          <div className="wf-rm-mirror-banner" data-testid="mirror-count-banner">
+            <Icon name="mirror" size={12} />
+            <span>Mirrored in {occurrenceCount} locations</span>
+          </div>
+        )}
+        <div className="wf-rm-quick-grid">
           <button
             type="button"
-            data-testid="row-menu-zoom"
+            className={'wf-rm-tile' + (node.completedAt ? ' is-done' : '')}
+            data-testid="row-menu-complete"
+            aria-label={node.completedAt ? 'Uncomplete' : 'Complete'}
+            title={`${node.completedAt ? 'Uncomplete' : 'Complete'} (${IS_MAC ? '⌘↵' : 'Ctrl+↵'})`}
+            onClick={() => onToggleComplete(row)}
+          >
+            <Icon name="check" size={15} />
+            <span>{node.completedAt ? 'Undo' : 'Done'}</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-tile' + (node.note.text ? ' is-active' : '')}
+            data-testid="row-menu-note"
+            aria-label={node.note.text ? 'Edit note' : 'Add note'}
+            title={`${node.note.text ? 'Edit note' : 'Add note'} (⇧↵)`}
+            onClick={() => onAddNote(row)}
+          >
+            <Icon name="edit" size={15} />
+            <span>Note</span>
+          </button>
+          <button
+            type="button"
+            className="wf-rm-tile"
+            data-testid="row-menu-move"
+            aria-label="Move to…"
+            title="Move to…"
+            onClick={() => onOpenMovePicker(row)}
+          >
+            <Icon name="move" size={15} />
+            <span>Move</span>
+          </button>
+          <button
+            type="button"
+            className="wf-rm-tile"
+            data-testid="upload-file-menu-button"
+            aria-label="Upload file"
+            title="Upload file"
+            onClick={() => onUploadFileRequest(node.id)}
+          >
+            <Icon name="paperclip" size={15} />
+            <span>File</span>
+          </button>
+        </div>
+        <div className="wf-rm-section-label">Turn into</div>
+        <div className="wf-rm-segment" role="group" aria-label="Turn into">
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (node.layoutMode === 'list' ? ' active' : '')}
+            aria-pressed={node.layoutMode === 'list'}
+            title="Turn into Bullet"
+            onClick={() => {
+              if (node.layoutMode === 'board') onToggleLayout(row)
+              else if (isCodeBlock) onToggleCodeBlock(row)
+              else onToggleMirrorMenu(placement.id)
+            }}
+          >
+            <Icon name="list" size={13} />
+            <span>Bullet</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (node.layoutMode === 'board' ? ' active' : '')}
+            data-testid="row-menu-layout"
+            aria-pressed={node.layoutMode === 'board'}
+            title={node.layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}
+            onClick={() => onToggleLayout(row)}
+          >
+            <Icon name="board" size={13} />
+            <span>Board</span>
+          </button>
+          <button
+            type="button"
+            className={'wf-rm-seg-btn' + (isCodeBlock ? ' active' : '')}
+            data-testid="row-menu-code-block"
+            aria-pressed={isCodeBlock}
+            title={`Turn into Code block (${IS_MAC ? '⌥⌘6' : 'Alt+Ctrl+6'})`}
+            onClick={() => onToggleCodeBlock(row)}
+          >
+            <Icon name="code" size={13} />
+            <span>Code</span>
+          </button>
+        </div>
+        <hr className="wf-menu-divider" />
+        <div className="wf-rm-list">
+          {isBoardItem && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              data-testid="row-menu-zoom"
+              onClick={() => {
+                onToggleMirrorMenu(placement.id)
+                onZoom(placement.id)
+              }}
+            >
+              <Icon name="expandFull" size={14} />
+              <span>Zoom in</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="wf-rm-item"
+            data-testid="row-menu-copy-link"
+            aria-label="Copy internal link"
             onClick={() => {
               onToggleMirrorMenu(placement.id)
-              onZoom(placement.id)
+              onCopyInternalLink(placement.id)
             }}
-          >Zoom in</button>
-        )}
-        <button
-          type="button"
-          data-testid="row-menu-complete"
-          onClick={() => onToggleComplete(row)}
-        >{node.completedAt ? 'Uncomplete' : 'Complete'}</button>
-        <button
-          type="button"
-          data-testid="row-menu-note"
-          onClick={() => onAddNote(row)}
-        >{node.note.text ? 'Edit note' : 'Add note'}</button>
-        <button
-          type="button"
-          data-testid="row-menu-layout"
-          onClick={() => onToggleLayout(row)}
-        >{node.layoutMode === 'board' ? 'Turn into List' : 'Turn into Board'}</button>
-        <button
-          type="button"
-          data-testid="row-menu-code-block"
-          onClick={() => onToggleCodeBlock(row)}
-        >{isCodeBlock ? 'Turn into Bullet' : 'Turn into Code block'}</button>
-        <button
-          type="button"
-          data-testid="row-menu-move"
-          onClick={() => onOpenMovePicker(row)}
-        >Move to…</button>
-        <button
-          type="button"
-          data-testid="upload-file-menu-button"
-          onClick={() => onUploadFileRequest(node.id)}
-        >Upload file</button>
+          >
+            <Icon name="link" size={14} />
+            <span>Copy internal link</span>
+          </button>
+          <button
+            type="button"
+            className="wf-rm-item"
+            aria-label="Create mirror"
+            onClick={() => onCreateMirror(row)}
+          >
+            <Icon name="mirror" size={14} />
+            <span>Create mirror</span>
+          </button>
+          {occurrenceCount > 1 && (
+            <button
+              type="button"
+              className="wf-rm-item"
+              aria-label="Detach mirror"
+              onClick={() => onDetachMirror(row)}
+            >
+              <Icon name="unlink" size={14} />
+              <span>Detach mirror</span>
+            </button>
+          )}
+        </div>
         <hr className="wf-menu-divider" />
-        <button type="button" onClick={() => onCreateMirror(row)}>Create mirror</button>
-        {occurrenceCount > 1 && <button type="button" onClick={() => onDetachMirror(row)}>Detach mirror</button>}
-        <button type="button" onClick={() => onRemoveOccurrence(row)}>Remove occurrence</button>
-        <button type="button" className="danger" onClick={() => onDeleteAllMirrors(row)}>Delete all mirrors</button>
+        <div className="wf-rm-footer">
+          <button
+            type="button"
+            className="wf-rm-footer-btn"
+            aria-label="Remove occurrence"
+            title={occurrenceCount > 1 ? 'Remove this mirror occurrence' : 'Remove occurrence'}
+            onClick={() => onRemoveOccurrence(row)}
+          >
+            <Icon name="close" size={13} />
+            <span>{occurrenceCount > 1 ? 'Remove copy' : 'Remove'}</span>
+          </button>
+          <button
+            type="button"
+            className="wf-rm-footer-btn danger"
+            aria-label="Delete all mirrors"
+            title={occurrenceCount > 1 ? 'Delete all mirrors' : 'Delete item'}
+            onClick={() => onDeleteAllMirrors(row)}
+          >
+            <Icon name="trash" size={13} />
+            <span>{occurrenceCount > 1 ? 'Delete all' : 'Delete'}</span>
+          </button>
+        </div>
       </div>}
       {!isBoardItem && !placement.collapsed && backlinks.length > 0 && (
         <InlineBacklinks

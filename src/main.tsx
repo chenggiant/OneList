@@ -14,6 +14,7 @@ import {
   deleteStarred,
   loadTagColors,
   saveTagColor,
+  fetchLinkTitle,
 } from './api'
 import {
   type Attachment,
@@ -37,11 +38,11 @@ import { parseQuery, searchRows, suggestionsFor, toggleQueryToken, trailingToken
 import { CrumbChevron, ExpandTriangle, Icon } from './icons'
 import { NodeRow, type NodeRowChrome } from './editor/NodeRow'
 import { SelectionToolbar, type ToolbarSelection } from './editor/SelectionToolbar'
-import { InternalLinkPicker, linkCandidates } from './editor/InternalLinkPicker'
+import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
 import { formatIsoDate } from './dates'
-import { applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertReference, reconcileReferences, removeDateMark, replaceDateMark, setFormat, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
@@ -182,6 +183,7 @@ type RowHandlers = {
   onToggleCollapse: (placementId: PlacementId) => void
   onZoom: (placementId: PlacementId) => void
   onToggleMirrorMenu: (placementId: PlacementId) => void
+  onCopyInternalLink: (placementId: PlacementId) => void
   onCreateMirror: (row: Row) => void
   onDetachMirror: (row: Row) => void
   onRemoveOccurrence: (row: Row) => void
@@ -196,6 +198,7 @@ type RowHandlers = {
   onDropFiles: (nodeId: NodeId, files: File[]) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
   onPasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
+  onPasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onResizeAttachment: (attachmentId: string, width: number) => void
   onDeleteAttachment: (attachmentId: string) => void
   onOpenLightbox: (attachment: Attachment) => void
@@ -232,6 +235,7 @@ type AppActions = {
   toggleCollapse: (placementId: PlacementId) => void
   zoom: (placementId: PlacementId) => void
   toggleMirrorMenu: (placementId: PlacementId) => void
+  copyInternalLink: (placementId: PlacementId) => void
   createMirror: (row: Row) => void
   detachMirror: (row: Row) => void
   removeOccurrence: (row: Row) => void
@@ -245,6 +249,7 @@ type AppActions = {
   uploadFileRequest: (nodeId: NodeId) => void
   uploadFiles: (nodeId: NodeId, files: File[]) => void
   pasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
+  pasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   resizeAttachment: (attachmentId: string, width: number) => void
   deleteAttachment: (attachmentId: string) => void
   openLightbox: (attachment: Attachment) => void
@@ -282,6 +287,10 @@ type AppActions = {
   batchConvertToCodeBlock: () => void
   batchDeleteSelected: () => void
   clearSelection: () => void
+}
+
+function shortId(): string {
+  return crypto.randomUUID().replace(/-/g, '').slice(0, 12)
 }
 
 function mergeNode(node: Node, pending: PendingMap): Node {
@@ -638,6 +647,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [createdInSearchIds, setCreatedInSearchIds] = useState<Set<PlacementId>>(() => new Set())
   const [showCompleted, setShowCompleted] = useState<boolean>(() => loadShowCompleted())
   const [picker, setPicker] = useState<PickerState | null>(null)
+  const [createLinkDest, setCreateLinkDest] = useState<{
+    placementId: PlacementId
+    nodeId: NodeId
+    tokenStart: number
+    tokenEnd: number
+    title: string
+  } | null>(null)
+  const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
   const [editorSuggestions, setEditorSuggestions] = useState<EditorSuggestion | null>(null)
   const [mirrorMenuFor, setMirrorMenuFor] = useState<PlacementId | null>(null)
   const mirrorMenuForRef = useRef(mirrorMenuFor)
@@ -696,6 +714,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onToggleCollapse: placementId => actionsRef.current!.toggleCollapse(placementId),
     onZoom: placementId => actionsRef.current!.zoom(placementId),
     onToggleMirrorMenu: placementId => actionsRef.current!.toggleMirrorMenu(placementId),
+    onCopyInternalLink: placementId => actionsRef.current!.copyInternalLink(placementId),
     onCreateMirror: row => actionsRef.current!.createMirror(row),
     onDetachMirror: row => actionsRef.current!.detachMirror(row),
     onRemoveOccurrence: row => actionsRef.current!.removeOccurrence(row),
@@ -710,6 +729,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onDropFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
     onPasteFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
     onPasteLines: (placementId, node, lines) => actionsRef.current!.pasteLines(placementId, node, lines),
+    onPasteText: (placementId, node, value, selection) => actionsRef.current!.pasteText(placementId, node, value, selection),
     onResizeAttachment: (attachmentId, width) => actionsRef.current!.resizeAttachment(attachmentId, width),
     onDeleteAttachment: attachmentId => actionsRef.current!.deleteAttachment(attachmentId),
     onOpenLightbox: attachment => actionsRef.current!.openLightbox(attachment),
@@ -852,7 +872,20 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const tagColors = useMemo(() => new Map<string, string>(Object.entries(tagColorMap)), [tagColorMap])
   const isBoardRoot = Boolean(rootPlacement && rootNode?.layoutMode === 'board')
   const pickerCandidates = picker ? linkCandidates(effectiveNodeList, picker.nodeId, picker.query) : []
-  const activePickerIndex = picker && pickerCandidates.length ? Math.min(picker.active, pickerCandidates.length - 1) : 0
+  const pickerTotalItems = picker ? pickerItemCount(pickerCandidates.length, picker.query) : 0
+  const activePickerIndex = picker && pickerTotalItems ? Math.min(picker.active, pickerTotalItems - 1) : 0
+  const defaultLinkParentId: PlacementId = root
+  const defaultLinkParentLabel = root === workspace.rootPlacementId
+    ? 'Home'
+    : (rootNode?.text.text.trim() || 'Untitled')
+  const placementsByIdRef = useRef(derived.index.placements)
+  placementsByIdRef.current = derived.index.placements
+  const effectiveNodesRef = useRef(effectiveNodes)
+  effectiveNodesRef.current = effectiveNodes
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+  }, [])
   const boardView = useMemo<BoardRowView>(() => ({
     openNotes,
     mirrorMenuFor,
@@ -1540,6 +1573,53 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (window.innerWidth <= 760) setSidebarOpen(false)
   }
 
+  function showToast(message: string) {
+    setToastMessage(message)
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null
+      setToastMessage(null)
+    }, 2000)
+  }
+
+  function copyInternalLink(placementId: PlacementId) {
+    const url = `${window.location.origin}/#/${placementId}`
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(url).then(
+        () => showToast('Internal link copied'),
+        () => {
+          try {
+            const area = document.createElement('textarea')
+            area.value = url
+            area.style.position = 'fixed'
+            area.style.opacity = '0'
+            document.body.appendChild(area)
+            area.select()
+            document.execCommand('copy')
+            area.remove()
+            showToast('Internal link copied')
+          } catch { /* ignore */ }
+        },
+      )
+    } else {
+      try {
+        const area = document.createElement('textarea')
+        area.value = url
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        document.execCommand('copy')
+        area.remove()
+        showToast('Internal link copied')
+      } catch { /* ignore */ }
+    }
+  }
+
+  function reconcileWithCurrent(doc: RichText): RichText {
+    return reconcileReferences(doc, currentNodeList(), placementsByIdRef.current, window.location.origin)
+  }
+
   function navigateToLink(nodeId: NodeId) {
     typing.current.boundary()
     setPicker(null)
@@ -1550,17 +1630,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setEditingPlacementId(null)
     const latest = current.current
     const target = effectiveNodeById(nodeId)
-    const offset = target?.text.text.length ?? 0
     const hadQuery = Boolean(query.trim())
     if (hadQuery) updateQuery('')
     if (target?.completedAt && !showCompleted) {
       setShowCompleted(true)
       saveShowCompleted(true)
-    }
-    const visibleMatch = visible(latest, root).find(row => row.placement.nodeId === nodeId)
-    if (visibleMatch) {
-      setPendingFocus({ placementId: visibleMatch.placement.id, start: offset, end: offset, target: 'content' })
-      return
     }
     const preferredId = placementByNode.get(nodeId)
     const placement = (preferredId ? latest.placements.find(candidate => candidate.id === preferredId) : undefined)
@@ -1657,6 +1731,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function handleLinkQuery(state: LinkQueryState | null) {
     if (!state) {
+      setPicker(null)
+      return
+    }
+    const sourceNode = effectiveNodeById(state.nodeId as NodeId)
+    const insideExistingRef = sourceNode?.text.marks.some(
+      mark => mark.kind === 'reference' && mark.start <= state.tokenStart && mark.end >= state.tokenEnd,
+    )
+    if (insideExistingRef) {
       setPicker(null)
       return
     }
@@ -2133,6 +2215,42 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       return
     }
 
+    if (commandId === 'link' && sourceNode) {
+      const text = sourceNode.text.text
+      const start = Math.max(0, Math.min(trigger.tokenStart, text.length))
+      const end = Math.max(start, Math.min(trigger.tokenEnd, text.length))
+      const withBrackets = text.slice(0, start) + '[[]]' + text.slice(end)
+      const bracketDoc = reconcileWithCurrent(applyTextEdit(sourceNode.text, withBrackets, { start, end }))
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'text', bracketDoc, version)
+      const el = contentFor(trigger.placementId)
+      if (el) {
+        syncPlainContentDom(el, withBrackets, false)
+        restoreCaret(trigger.placementId, start + 2, start + 2)
+      }
+      setPendingFocus({ placementId: trigger.placementId, start: start + 2, end: start + 2, target: 'content' })
+      commit(
+        {
+          op: 'editText',
+          nodeId: sourceNode.id,
+          text: bracketDoc,
+          placementId: trigger.placementId,
+          beforeCursor: slashBeforeCursor,
+        },
+        { placementId: trigger.placementId, start: start + 2, end: start + 2, target: 'content' },
+        { focusSelection: { start: start + 2, end: start + 2 } },
+      )
+      setPicker({
+        placementId: trigger.placementId,
+        nodeId: trigger.nodeId,
+        tokenStart: start,
+        tokenEnd: start + 4,
+        query: '',
+        rect: trigger.rect,
+        active: 0,
+      })
+      return
+    }
     if (editCmd) {
       commit(
         editCmd,
@@ -2160,6 +2278,206 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     } else if (commandId === 'mirror' && sourceRow) {
       setMirrorPicker(sourceRow)
     }
+  }
+
+  async function resolveAndUpgradeLinkTitle(placementId: PlacementId, nodeId: NodeId, href: string) {
+    const title = await fetchLinkTitle(href)
+    if (!title || title === href) return
+    const latestNode = effectiveNodesRef.current.get(nodeId)
+      ?? current.current.nodes.find(candidate => candidate.id === nodeId)
+    if (!latestNode || latestNode.layoutMode === 'code') return
+    const latestText = pendingRef.current[nodeId]?.text?.doc ?? latestNode.text
+    const upgraded = replaceLinkLabel(latestText, href, href, title)
+    if (!upgraded) return
+    const el = contentFor(placementId)
+    const isFocusedHere = Boolean(el && document.activeElement === el)
+    const adjustPos = (pos: number) => {
+      const delta = upgraded.newEnd - upgraded.oldEnd
+      if (pos >= upgraded.oldEnd) return pos + delta
+      if (pos > upgraded.oldStart) return Math.min(pos, upgraded.newEnd)
+      return pos
+    }
+    const sel = isFocusedHere ? selectionOffset() : { start: upgraded.newEnd, end: upgraded.newEnd }
+    const nextStart = isFocusedHere ? adjustPos(sel.start) : upgraded.newEnd
+    const nextEnd = isFocusedHere ? adjustPos(sel.end) : upgraded.newEnd
+    if (el) {
+      syncPlainContentDom(el, upgraded.doc.text, false)
+      if (isFocusedHere) restoreCaret(placementId, nextStart, nextEnd)
+    }
+    const version = ++localVersion.current
+    setPendingField(nodeId, 'text', upgraded.doc, version)
+    if (isFocusedHere) {
+      setPendingFocus({ placementId, start: nextStart, end: nextEnd, target: 'content' })
+    }
+    commit(
+      {
+        op: 'editText',
+        nodeId,
+        text: upgraded.doc,
+        placementId,
+        beforeCursor: { placementId, start: upgraded.oldStart, end: upgraded.oldEnd, target: 'content' },
+      },
+      { placementId, start: nextStart, end: nextEnd, target: 'content' },
+      isFocusedHere ? { focusSelection: { start: nextStart, end: nextEnd } } : { restore: false },
+    )
+  }
+
+  function handlePasteText(
+    placementId: PlacementId,
+    node: Node,
+    rawText: string,
+    selection: { start: number; end: number },
+  ): boolean {
+    const sourceNode = effectiveNodeById(node.id) ?? node
+    if (sourceNode.layoutMode === 'code') return false
+    const from = Math.max(0, Math.min(selection.start, sourceNode.text.text.length))
+    const to = Math.max(from, Math.min(selection.end, sourceNode.text.text.length))
+    const resolved = parseInternalLinkTarget(rawText.trim(), placementsByIdRef.current, window.location.origin)
+    if (resolved) {
+      const targetNode = effectiveNodeById(resolved.nodeId)
+      typing.current.boundary()
+      setPicker(null)
+      setMirrorTrigger(null)
+      setSlashTrigger(null)
+      setEditorSuggestions(null)
+      if (to > from) {
+        const doc = applyInternalLink(sourceNode.text, from, to, resolved.nodeId)
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'text', doc, version)
+        restoreCaret(placementId, from, to)
+        setPendingFocus({ placementId, start: from, end: to, target: 'content' })
+        commit(
+          {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId,
+            beforeCursor: { placementId, start: from, end: to, target: 'content' },
+          },
+          { placementId, start: from, end: to, target: 'content' },
+          { target: 'content', focusSelection: { start: from, end: to }, preserveSelection: true },
+        )
+        return true
+      }
+      const inserted = insertReference(sourceNode.text, from, to, resolved.nodeId, targetNode?.text.text || 'Untitled')
+      const doc = reconcileWithCurrent(inserted.doc)
+      const el = contentFor(placementId)
+      if (el) {
+        syncPlainContentDom(el, doc.text, false)
+        restoreCaret(placementId, inserted.caret, inserted.caret)
+      }
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'text', doc, version)
+      setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+      commit(
+        {
+          op: 'editText',
+          nodeId: sourceNode.id,
+          text: doc,
+          placementId,
+          beforeCursor: { placementId, start: from, end: to, target: 'content' },
+        },
+        { placementId, start: inserted.caret, end: inserted.caret, target: 'content' },
+        { focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      return true
+    }
+
+    const externalUrl = parseExternalUrl(rawText)
+    if (externalUrl) {
+      typing.current.boundary()
+      setPicker(null)
+      setMirrorTrigger(null)
+      setSlashTrigger(null)
+      setEditorSuggestions(null)
+      if (to > from) {
+        const doc = applyLink(sourceNode.text, from, to, externalUrl)
+        if (!doc) return false
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'text', doc, version)
+        restoreCaret(placementId, from, to)
+        setPendingFocus({ placementId, start: from, end: to, target: 'content' })
+        commit(
+          {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId,
+            beforeCursor: { placementId, start: from, end: to, target: 'content' },
+          },
+          { placementId, start: from, end: to, target: 'content' },
+          { target: 'content', focusSelection: { start: from, end: to }, preserveSelection: true },
+        )
+        return true
+      }
+      const inserted = insertExternalLink(sourceNode.text, from, to, externalUrl)
+      const doc = reconcileWithCurrent(inserted.doc)
+      const el = contentFor(placementId)
+      if (el) {
+        syncPlainContentDom(el, doc.text, false)
+        restoreCaret(placementId, inserted.caret, inserted.caret)
+      }
+      const version = ++localVersion.current
+      setPendingField(sourceNode.id, 'text', doc, version)
+      setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+      commit(
+        {
+          op: 'editText',
+          nodeId: sourceNode.id,
+          text: doc,
+          placementId,
+          beforeCursor: { placementId, start: from, end: to, target: 'content' },
+        },
+        { placementId, start: inserted.caret, end: inserted.caret, target: 'content' },
+        { focusSelection: { start: inserted.caret, end: inserted.caret } },
+      )
+      void resolveAndUpgradeLinkTitle(placementId, sourceNode.id, externalUrl)
+      return true
+    }
+
+    if (/https?:\/\//i.test(rawText)) {
+      const newText = sourceNode.text.text.slice(0, from) + rawText + sourceNode.text.text.slice(to)
+      const base = reconcileWithCurrent(applyTextEdit(sourceNode.text, newText, { start: from, end: to }))
+      const { doc, added } = reconcileExternalLinks(base, placementsByIdRef.current, window.location.origin, {
+        rangeStart: from,
+        rangeEnd: from + rawText.length,
+      })
+      if (added.length > 0) {
+        typing.current.boundary()
+        setPicker(null)
+        setMirrorTrigger(null)
+        setSlashTrigger(null)
+        setEditorSuggestions(null)
+        const nextCaret = from + rawText.length
+        const el = contentFor(placementId)
+        if (el) {
+          syncPlainContentDom(el, doc.text, false)
+          restoreCaret(placementId, nextCaret, nextCaret)
+        }
+        const version = ++localVersion.current
+        setPendingField(sourceNode.id, 'text', doc, version)
+        setPendingFocus({ placementId, start: nextCaret, end: nextCaret, target: 'content' })
+        commit(
+          {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId,
+            beforeCursor: { placementId, start: from, end: to, target: 'content' },
+          },
+          { placementId, start: nextCaret, end: nextCaret, target: 'content' },
+          { focusSelection: { start: nextCaret, end: nextCaret } },
+        )
+        const seenHrefs = new Set<string>()
+        for (const item of added) {
+          if (seenHrefs.has(item.href)) continue
+          seenHrefs.add(item.href)
+          void resolveAndUpgradeLinkTitle(placementId, sourceNode.id, item.href)
+        }
+        return true
+      }
+    }
+    return false
   }
 
   function handlePasteLines(placementId: PlacementId, node: Node, lines: PastedLine[]) {
@@ -2642,7 +2960,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!sourceNode) return
     const end = Math.max(picker.tokenStart, Math.min(picker.tokenEnd, sourceNode.text.text.length))
     const inserted = insertReference(sourceNode.text, picker.tokenStart, end, target.id, target.text.text || 'Untitled')
-    const doc = reconcileReferences(inserted.doc, currentNodeList())
+    const doc = reconcileWithCurrent(inserted.doc)
     const version = ++localVersion.current
     setPendingField(sourceNode.id, 'text', doc, version)
     const cursor: Cursor = { placementId: picker.placementId, start: inserted.caret, end: inserted.caret }
@@ -2656,6 +2974,58 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         text: doc,
         placementId: picker.placementId,
         beforeCursor: { placementId: picker.placementId, start: picker.tokenStart, end },
+      },
+      cursor,
+      { focusSelection: { start: inserted.caret, end: inserted.caret } },
+    )
+  }
+
+  function createAndLinkReference(
+    rawTitle: string,
+    parentPlacementId: PlacementId,
+    triggerOverride?: { placementId: PlacementId; nodeId: NodeId; tokenStart: number; tokenEnd: number },
+  ) {
+    const title = rawTitle.trim()
+    const trigger = triggerOverride ?? picker
+    if (!trigger || !title) return
+    const sourceNode = effectiveNodeById(trigger.nodeId)
+    if (!sourceNode) return
+    const newNodeId = shortId() as NodeId
+    const newPlacementId = shortId() as PlacementId
+    const lastChild = children(current.current, parentPlacementId).at(-1)
+    const rank = rankBetween(lastChild?.rank, undefined)
+    const end = Math.max(trigger.tokenStart, Math.min(trigger.tokenEnd, sourceNode.text.text.length))
+    const inserted = insertReference(sourceNode.text, trigger.tokenStart, end, newNodeId, title)
+    const doc = reconcileWithCurrent(inserted.doc)
+    const version = ++localVersion.current
+    setPendingField(sourceNode.id, 'text', doc, version)
+    const cursor: Cursor = { placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' }
+    const beforeCursor: Cursor = { placementId: trigger.placementId, start: trigger.tokenStart, end, target: 'content' }
+    setPicker(null)
+    setCreateLinkDest(null)
+    setEditorSuggestions(null)
+    setPendingFocus({ placementId: trigger.placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    commit(
+      {
+        op: 'batch',
+        commands: [
+          {
+            op: 'createPlacement',
+            parentPlacementId,
+            rank,
+            text: { text: title, marks: [] },
+            newNodeId,
+            newPlacementId,
+          },
+          {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId: trigger.placementId,
+            beforeCursor,
+          },
+        ],
+        beforeCursor,
       },
       cursor,
       { focusSelection: { start: inserted.caret, end: inserted.caret } },
@@ -2709,7 +3079,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       } else if (pendingFmt && pendingFmt.placementId === placementId) {
         pendingFormatsRef.current = null
       }
-      nextDoc = reconcileReferences(nextBase, currentNodeList())
+      nextDoc = reconcileWithCurrent(nextBase)
+      if (diff.newEnd > diff.start && /\s/.test(value.slice(diff.start, diff.newEnd)) && nextDoc.text.includes('://')) {
+        nextDoc = reconcileExternalLinks(nextDoc, placementsByIdRef.current, window.location.origin, {
+          onlyBeforeOffset: diff.start + 1,
+        }).doc
+      }
     }
     const version = ++localVersion.current
     const group = typing.current.next(node.id, 'text')
@@ -2853,7 +3228,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   function applyLinkSelection(selection: ToolbarSelection, href: string | null) {
     const node = effectiveNodeById(selection.nodeId)
     if (!node || node.layoutMode === 'code') return
-    const doc = applyLink(node.text, selection.start, selection.end, href)
+    const internalTarget = href ? parseInternalLinkTarget(href, placementsByIdRef.current, window.location.origin) : null
+    const doc = internalTarget
+      ? applyInternalLink(node.text, selection.start, selection.end, internalTarget.nodeId)
+      : applyLink(node.text, selection.start, selection.end, href)
     if (!doc) return
     const version = ++localVersion.current
     setPendingField(node.id, 'text', doc, version)
@@ -3194,19 +3572,34 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
     if (picker && picker.placementId === placement.id && !(event.metaKey || event.ctrlKey)) {
       const candidates = linkCandidates(currentNodeList(), picker.nodeId, picker.query)
+      const total = pickerItemCount(candidates.length, picker.query)
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
-        if (candidates.length) {
+        if (total) {
           const delta = event.key === 'ArrowDown' ? 1 : -1
-          setPicker(previous => previous ? { ...previous, active: (Math.min(previous.active, candidates.length - 1) + delta + candidates.length) % candidates.length } : previous)
+          setPicker(previous => previous ? { ...previous, active: (Math.min(previous.active, total - 1) + delta + total) % total } : previous)
         }
         return
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
         event.preventDefault()
-        const target = candidates[activePickerIndex]
-        if (target) chooseReference(target)
-        else setPicker(null)
+        const trimmed = picker.query.trim()
+        if (activePickerIndex < candidates.length) {
+          chooseReference(candidates[activePickerIndex])
+        } else if (trimmed && activePickerIndex === candidates.length) {
+          createAndLinkReference(trimmed, defaultLinkParentId)
+        } else if (trimmed && activePickerIndex === candidates.length + 1) {
+          setCreateLinkDest({
+            placementId: picker.placementId,
+            nodeId: picker.nodeId,
+            tokenStart: picker.tokenStart,
+            tokenEnd: picker.tokenEnd,
+            title: trimmed,
+          })
+          setPicker(null)
+        } else {
+          setPicker(null)
+        }
         return
       }
       if (event.key === 'Escape') {
@@ -3357,8 +3750,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           const beforeRank = parentId === placement.id ? undefined : siblings[idx]?.rank
           const afterRank = parentId === placement.id ? siblings[0]?.rank : siblings[idx + 1]?.rank
           const rank = rankBetween(beforeRank, afterRank)
-          const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
-          const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
+          const newPlacementId = shortId() as PlacementId
+          const newNodeId = shortId() as NodeId
           const optimisticSplit: OptimisticSplit = {
             newPlacementId,
             newNodeId,
@@ -3486,8 +3879,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const before = parentId === placement.id ? undefined : siblings[index]?.rank
       const after = parentId === placement.id ? siblings[0]?.rank : siblings[index + 1]?.rank
       const rank = rankBetween(before, after)
-      const newPlacementId = `p_local_${crypto.randomUUID()}` as PlacementId
-      const newNodeId = `n_local_${crypto.randomUUID()}` as NodeId
+      const newPlacementId = shortId() as PlacementId
+      const newNodeId = shortId() as NodeId
       const [leftDoc, rightDoc] = splitRichText(workingDoc, offset)
       const optimisticSplit: OptimisticSplit = {
         newPlacementId,
@@ -3828,6 +4221,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     uploadFileRequest: requestUploadForNode,
     uploadFiles: (nodeId, files) => { void uploadFilesToNode(nodeId, files) },
     pasteLines: handlePasteLines,
+    pasteText: handlePasteText,
     resizeAttachment: (attachmentId, width) => { void handleResizeAttachment(attachmentId, width) },
     deleteAttachment: attachmentId => { void handleDeleteAttachment(attachmentId) },
     openLightbox: attachment => setLightboxAttachment(attachment),
@@ -3866,6 +4260,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     noteNavigate: navigateFromNote,
     noteBlur: blurNote,
     navigate: navigateToLink,
+    copyInternalLink,
     openBacklinkSource,
     suggestionPick: pickSuggestion,
     suggestionHover: (placementId, index) => setEditorSuggestions(previous => previous && previous.placementId === placementId ? { ...previous, index } : previous),
@@ -4395,6 +4790,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           query={picker}
           activeIndex={activePickerIndex}
           nodes={effectiveNodeList}
+          defaultParentLabel={defaultLinkParentLabel}
           breadcrumbsFor={nodeId => {
             const pId = placementByNode.get(nodeId)
             const p = pId ? derived.index.placements.get(pId) : undefined
@@ -4402,6 +4798,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           }}
           onActive={index => setPicker(previous => previous ? { ...previous, active: index } : previous)}
           onChoose={chooseReference}
+          onCreateInDefault={title => createAndLinkReference(title, defaultLinkParentId)}
+          onCreateInDestination={title => {
+            setCreateLinkDest({
+              placementId: picker.placementId,
+              nodeId: picker.nodeId,
+              tokenStart: picker.tokenStart,
+              tokenEnd: picker.tokenEnd,
+              title,
+            })
+            setPicker(null)
+          }}
           onClose={() => setPicker(null)}
         />
       )}
@@ -4532,6 +4939,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onChoose={destinationId => batchMoveSelectedTo(destinationId)}
       onClose={() => setBatchMoveOpen(false)}
     />}
+    {createLinkDest && <MovePickerModal
+      sourceTitle={createLinkDest.title}
+      placeholder={`Create "${createLinkDest.title}" in…`}
+      ariaLabel={`Create "${createLinkDest.title}" in`}
+      destinations={mirrorDestinations(createLinkDest.nodeId)}
+      onChoose={destinationId => createAndLinkReference(createLinkDest.title, destinationId, createLinkDest)}
+      onClose={() => setCreateLinkDest(null)}
+    />}
+    {toastMessage && (
+      <div className="wf-toast" data-testid="toast" role="status" aria-live="polite">
+        {toastMessage}
+      </div>
+    )}
     {confirmDelete && <ConfirmDelete
       row={confirmDelete}
       onCancel={() => setConfirmDelete(null)}

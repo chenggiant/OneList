@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
 from backend.dates import parse_iso_date
+from backend.link_title import InvalidLinkUrlError, resolve_link_title
 from backend.documents import (
     CURSOR_TARGETS,
     DocumentError,
@@ -1591,6 +1592,18 @@ def upsert_tag_color(body: dict[str, Any]) -> dict[str, str]:
             )
         rows = db.execute("SELECT tag, color FROM tag_colors ORDER BY tag").fetchall()
         return {row["tag"]: row["color"] for row in rows}
+
+
+@app.get("/api/link-title")
+async def get_link_title(url: str = "") -> dict[str, str | None]:
+    raw = url.strip()
+    if not raw:
+        raise HTTPException(400, "url is required")
+    try:
+        title = await resolve_link_title(raw)
+    except InvalidLinkUrlError as error:
+        raise HTTPException(400, str(error)) from error
+    return {"url": raw, "title": title}
 
 
 @app.post("/api/history/undo")

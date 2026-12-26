@@ -1,13 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyInternalLink,
   applyLink,
   applyTextEdit,
   diffText,
   insertDateMark,
+  insertExternalLink,
   insertReference,
   mergeRichText,
+  parseExternalUrl,
+  parseInternalLinkTarget,
+  reconcileExternalLinks,
   reconcileReferences,
+  replaceLinkLabel,
   safeHref,
   setFormat,
   splitRichText,
@@ -63,19 +69,107 @@ test('link marks validate safe protocols and unlink cleanly', () => {
   assert.equal(unlinked.marks.length, 0)
 })
 
-test('references cover raw delimiters with stable target ids and shift with edits', () => {
+test('clean internal links replace brackets, add trailing space, survive edits, and support legacy [[Title]]', () => {
   const target = node('n_target', 'Target')
   const source = node('n_source', 'Source')
   const resolved = reconcileReferences({ text: 'See [[Target]]', marks: [] }, [target, source])
   assert.deepEqual(resolved.marks, [{ kind: 'reference', start: 4, end: 14, target: 'n_target' }])
-  const inserted = insertReference({ text: 'See [[', marks: [] }, 4, 6, 'n_target', 'Target')
-  assert.equal(inserted.doc.text, 'See [[Target]]')
-  assert.equal(inserted.caret, 14)
-  assert.deepEqual(inserted.doc.marks, [{ kind: 'reference', start: 4, end: 14, target: 'n_target' }])
-  const shifted = applyTextEdit(inserted.doc, 'Hi! See [[Target]]')
-  assert.deepEqual(shifted.marks, [{ kind: 'reference', start: 8, end: 18, target: 'n_target' }])
-  const broken = applyTextEdit(inserted.doc, 'See [[Target')
-  assert.deepEqual(broken.marks, [])
+  const brokenLegacy = applyTextEdit(resolved, 'See [[Target')
+  assert.deepEqual(brokenLegacy.marks, [])
+
+  const inserted = insertReference({ text: 'See [[]]', marks: [] }, 4, 8, 'n_target', 'Target')
+  assert.equal(inserted.doc.text, 'See Target ')
+  assert.equal(inserted.caret, 11)
+  assert.deepEqual(inserted.doc.marks, [{ kind: 'reference', start: 4, end: 10, target: 'n_target' }])
+
+  const shifted = applyTextEdit(inserted.doc, 'Hi! See Target ')
+  assert.deepEqual(shifted.marks, [{ kind: 'reference', start: 8, end: 14, target: 'n_target' }])
+
+  const typingAfter = applyTextEdit(inserted.doc, 'See Target more', { start: 11, end: 11 })
+  assert.deepEqual(typingAfter.marks, [{ kind: 'reference', start: 4, end: 10, target: 'n_target' }])
+
+  const editedInside = applyTextEdit(inserted.doc, 'See Targe ', { start: 10, end: 10 })
+  assert.deepEqual(editedInside.marks, [{ kind: 'reference', start: 4, end: 9, target: 'n_target' }])
+
+  const deletedAll = applyTextEdit(inserted.doc, 'See  ', { start: 4, end: 10 })
+  assert.deepEqual(deletedAll.marks, [])
+})
+
+test('parseInternalLinkTarget and reconcileReferences recognize same-origin internal URLs only', () => {
+  const target = node('n_target', 'Target')
+  const placements = new Map([
+    ['p_target', { id: 'p_target', parentPlacementId: 'home', nodeId: 'n_target', childEdgeId: null, kind: 'mirror', rank: 'a', collapsed: false }],
+  ])
+  assert.deepEqual(
+    parseInternalLinkTarget('http://127.0.0.1:5173/#/p_target', placements, 'http://127.0.0.1:5173'),
+    { placementId: 'p_target', nodeId: 'n_target' },
+  )
+  assert.deepEqual(
+    parseInternalLinkTarget('#/p_target', placements, 'http://127.0.0.1:5173'),
+    { placementId: 'p_target', nodeId: 'n_target' },
+  )
+  assert.equal(
+    parseInternalLinkTarget('https://other.example/#/p_target', placements, 'http://127.0.0.1:5173'),
+    null,
+  )
+  assert.equal(
+    parseInternalLinkTarget('http://127.0.0.1:5173/#/missing', placements, 'http://127.0.0.1:5173'),
+    null,
+  )
+
+  const doc = reconcileReferences(
+    { text: 'Check http://127.0.0.1:5173/#/p_target. External https://other.example/#/p_target', marks: [] },
+    [target],
+    placements,
+    'http://127.0.0.1:5173',
+  )
+  assert.deepEqual(doc.marks, [{ kind: 'reference', start: 6, end: 38, target: 'n_target' }])
+
+  const manual = applyInternalLink({ text: 'Open Target here', marks: [] }, 5, 11, 'n_target')
+  assert.deepEqual(manual.marks, [{ kind: 'reference', start: 5, end: 11, target: 'n_target' }])
+})
+
+test('external URL detection, insertExternalLink, replaceLinkLabel, and reconcileExternalLinks', () => {
+  assert.equal(parseExternalUrl('https://www.youtube.com/watch?v=DGI4vucR71w&list=PLPRcF5HR02_U&index=19'), 'https://www.youtube.com/watch?v=DGI4vucR71w&list=PLPRcF5HR02_U&index=19')
+  assert.equal(parseExternalUrl('example.com'), null)
+  assert.equal(parseExternalUrl('https://example.com hello'), null)
+  assert.equal(parseExternalUrl('javascript:alert(1)'), null)
+
+  const inserted = insertExternalLink({ text: 'Watch ', marks: [] }, 6, 6, 'https://youtu.be/abc')
+  assert.equal(inserted.doc.text, 'Watch https://youtu.be/abc ')
+  assert.equal(inserted.caret, 27)
+  assert.deepEqual(inserted.doc.marks, [{ kind: 'link', start: 6, end: 26, href: 'https://youtu.be/abc' }])
+
+  const withBold = {
+    text: 'Watch https://youtu.be/abc now',
+    marks: [
+      { kind: 'link', start: 6, end: 26, href: 'https://youtu.be/abc' },
+      { kind: 'bold', start: 27, end: 30 },
+    ],
+  }
+  const upgraded = replaceLinkLabel(withBold, 'https://youtu.be/abc', 'https://youtu.be/abc', 'Stanford AI')
+  assert.ok(upgraded)
+  assert.equal(upgraded.doc.text, 'Watch Stanford AI now')
+  assert.deepEqual(upgraded.doc.marks, [
+    { kind: 'link', start: 6, end: 17, href: 'https://youtu.be/abc' },
+    { kind: 'bold', start: 18, end: 21 },
+  ])
+  assert.equal(replaceLinkLabel(upgraded.doc, 'https://youtu.be/abc', 'https://youtu.be/abc', 'Other'), null)
+
+  const placements = new Map([
+    ['p_target', { id: 'p_target', parentPlacementId: 'home', nodeId: 'n_target', childEdgeId: null, kind: 'mirror', rank: 'a', collapsed: false }],
+  ])
+  const scanned = reconcileExternalLinks(
+    { text: 'Wiki https://en.wikipedia.org/wiki/Agent_(AI). Internal http://127.0.0.1:5173/#/p_target and https://example.com ', marks: [] },
+    placements,
+    'http://127.0.0.1:5173',
+    { onlyBeforeOffset: 112 },
+  )
+  assert.equal(scanned.added.length, 1)
+  assert.equal(scanned.added[0].href, 'https://en.wikipedia.org/wiki/Agent_(AI)')
+  assert.deepEqual(scanned.doc.marks, [
+    { kind: 'link', start: 5, end: 45, href: 'https://en.wikipedia.org/wiki/Agent_(AI)' },
+  ])
 })
 
 test('splitRichText slices text and clips marks into both sides', () => {

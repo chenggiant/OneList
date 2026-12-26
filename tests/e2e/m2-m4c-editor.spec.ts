@@ -82,20 +82,21 @@ test('selection toolbar toggles overlapping marks, keeps text once, and applies 
   await expect(page.locator('.rich-preview .external-link')).toHaveAttribute('href', 'https://example.com')
 })
 
-test('double bracket picker creates a raw reference mark, preview navigates, and zoomed backlinks return to source', async ({ outlinerPage: page, seedTree, request, reloadAndWait }) => {
+test('double bracket picker creates a clean internal link, preview stays visible and zooms, and backlinks return to source', async ({ outlinerPage: page, seedTree, request, reloadAndWait }) => {
   const ids = await seedTree([{ key: 'source', text: 'Source' }, { key: 'target', text: 'Target' }])
   const targetNodeId = await nodeRow(page, ids.target).getAttribute('data-node-id')
   const sourceNodeId = await nodeRow(page, ids.source).getAttribute('data-node-id')
   await setCaret(page, ids.source, 'end')
   await page.keyboard.type(' [[')
+  await expect(nodeContent(page, ids.source)).toHaveText('Source [[]]')
   await expect(page.getByTestId('internal-link-picker')).toBeVisible()
   await page.keyboard.type('Tar')
   await expect(page.getByTestId('internal-link-option')).toHaveText(['Target'])
   await page.keyboard.press('Enter')
-  await expect(nodeContent(page, ids.source)).toHaveText('Source [[Target]]')
+  await expect(nodeContent(page, ids.source)).toHaveText('Source Target ')
   await expect(page.getByTestId('internal-link-picker')).toHaveCount(0)
 
-  const expectedMark = { kind: 'reference', target: targetNodeId, start: 7, end: 17 }
+  const expectedMark = { kind: 'reference', target: targetNodeId, start: 7, end: 13 }
   await expect.poll(async () => {
     const workspace = await (await request.get(`${API}/api/workspace`)).json()
     return workspace.nodes.find((node: { id: string }) => node.id === sourceNodeId)?.text.marks
@@ -103,16 +104,14 @@ test('double bracket picker creates a raw reference mark, preview navigates, and
 
   const previewLink = page.locator('.rich-preview .internal-link')
   await expect(previewLink).toHaveText('Target')
+  await expect(nodeRow(page, ids.source).locator('.editor')).not.toHaveClass(/has-reference/)
   await previewLink.click()
-  await expectCaretAt(page, { placementId: ids.target, offset: 'Target'.length })
-
-  await nodeRow(page, ids.target).getByTestId('node-bullet').click()
   await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.target)
   await reloadAndWait()
   await expect(page.getByTestId('backlinks')).toContainText('Source')
   await page.getByTestId('backlink-item').click()
   await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', 'home')
-  await expectCaretAt(page, { placementId: ids.source, offset: 'Source [[Target]]'.length })
+  await expectCaretAt(page, { placementId: ids.source, offset: 'Source Target '.length })
 })
 
 test('picker and rich preview work inside the Board wrapper', async ({ outlinerPage: page, seedTree }) => {
@@ -128,7 +127,7 @@ test('picker and rich preview work inside the Board wrapper', async ({ outlinerP
   await page.keyboard.type(' [[Tar')
   await expect(page.getByTestId('internal-link-picker')).toBeVisible()
   await page.keyboard.press('Enter')
-  await expect(nodeContent(page, ids.child)).toHaveText('Child [[Target]]')
+  await expect(nodeContent(page, ids.child)).toHaveText('Child Target ')
   await expect(page.locator('.rich-preview .internal-link')).toHaveText('Target')
   const margin = await page.locator('.rich-preview').evaluate(element => getComputedStyle(element).marginLeft)
   expect(margin).toBe('0px')

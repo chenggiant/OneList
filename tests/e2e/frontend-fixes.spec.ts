@@ -229,9 +229,8 @@ test.describe('frontend review fixes', () => {
     await nodeRow(page, ids.source).locator('.rich-preview .internal-link').click()
     await expect(search).toHaveValue('')
     await expect(page.getByTestId('completed-visibility-toggle')).toHaveAttribute('aria-pressed', 'true')
-    await expectCaretAt(page, { placementId: ids.target, offset: 'Target'.length })
+    await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.target)
 
-    await nodeRow(page, ids.target).getByTestId('node-bullet').click()
     await reloadAndWait()
     await expect(page.getByTestId('backlinks')).toContainText('Source')
     await page.getByTestId('search-input').fill('does-not-match')
@@ -251,7 +250,9 @@ test.describe('frontend review fixes', () => {
     await setCaret(page, ids.source, 0)
     await page.keyboard.type('[[')
     await expect(page.getByTestId('internal-link-picker')).toBeVisible()
-    await nodeContent(page, ids.other).click()
+    const otherContent = nodeContent(page, ids.other)
+    const otherBox = await otherContent.boundingBox()
+    await otherContent.click({ position: { x: Math.max(10, (otherBox?.width ?? 600) - 20), y: Math.max(6, (otherBox?.height ?? 24) / 2) } })
     await expect(page.getByTestId('internal-link-picker')).toHaveCount(0)
 
     await nodeContent(page, ids.other).fill('')

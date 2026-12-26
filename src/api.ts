@@ -206,3 +206,25 @@ export async function saveTagColor(tag: string, color: string | null): Promise<R
   if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to update tag color'))
   return (await response.json()) as Record<string, string>
 }
+
+export async function fetchLinkTitle(url: string): Promise<string | null> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), 6000)
+  try {
+    const response = await fetch('/api/link-title?url=' + encodeURIComponent(url), {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+    if (!response.ok) return null
+    const data: unknown = await response.json()
+    if (data && typeof data === 'object' && 'title' in data) {
+      const title = (data as { title: unknown }).title
+      if (typeof title === 'string' && title.trim()) return title.trim()
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timer)
+  }
+}

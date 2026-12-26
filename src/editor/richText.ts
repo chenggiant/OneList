@@ -1,4 +1,4 @@
-import type { Mark, Node, NodeId, RichText } from '../domain'
+import type { Mark, Node, NodeId, Placement, PlacementId, RichText } from '../domain'
 import { formatDateRange, isValidIsoDate, normalizeDateRange } from '../dates.ts'
 
 export type FormatKind = 'bold' | 'italic' | 'underline' | 'code'
@@ -157,8 +157,12 @@ export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange
     const end = mapEnd(mark.end)
     if (end <= start) return null
     if (mark.kind === 'reference') {
-      const raw = newText.slice(start, end)
-      if (!raw.startsWith('[[') || !raw.endsWith(']]')) return null
+      const oldRaw = doc.text.slice(mark.start, mark.end)
+      const wasBracketed = oldRaw.startsWith('[[') && oldRaw.endsWith(']]')
+      if (wasBracketed) {
+        const raw = newText.slice(start, end)
+        if (!raw.startsWith('[[') || !raw.endsWith(']]')) return null
+      }
     }
     if (mark.kind === 'date') {
       const expected = formatDateRange(mark.date, mark.endDate)
@@ -209,14 +213,61 @@ export function buildTitleIndex(nodes: Iterable<Node>): Map<string, Node> {
   return byTitle
 }
 
-export function reconcileReferencesWithIndex(doc: RichText, byTitle: ReadonlyMap<string, Node>): RichText {
-  if (doc.marks.length === 0 && !doc.text.includes('[[')) return doc
+export function parseInternalLinkTarget(
+  raw: string,
+  placementsById: ReadonlyMap<PlacementId, Placement>,
+  origin?: string,
+  stripTrailingPunctuation = false,
+): { placementId: PlacementId; nodeId: NodeId } | null {
+  let candidate = raw.trim()
+  if (stripTrailingPunctuation) {
+    candidate = candidate.replace(/[.,);:!?]+$/, '')
+  }
+  if (!candidate) return null
+  let hashPart: string | null = null
+  if (candidate.startsWith('#/')) {
+    hashPart = candidate
+  } else if (/^https?:\/\//i.test(candidate)) {
+    const expectedOrigin = origin ?? (typeof window !== 'undefined' ? window.location.origin : undefined)
+    if (!expectedOrigin) return null
+    try {
+      const url = new URL(candidate)
+      if (url.origin !== expectedOrigin) return null
+      hashPart = url.hash
+    } catch {
+      return null
+    }
+  }
+  if (!hashPart) return null
+  const match = /^#\/([^/?#\s]+)$/.exec(hashPart)
+  if (!match) return null
+  let placementKey: string
+  try {
+    placementKey = decodeURIComponent(match[1])
+  } catch {
+    placementKey = match[1]
+  }
+  const placement = placementsById.get(placementKey as PlacementId)
+  if (!placement?.nodeId) return null
+  return { placementId: placement.id, nodeId: placement.nodeId }
+}
+
+const INTERNAL_URL_PATTERN = /(?:https?:\/\/[^\s]+|(?:^|(?<=\s))#\/[^\s]+)/g
+
+export function reconcileReferencesWithIndex(
+  doc: RichText,
+  byTitle: ReadonlyMap<string, Node>,
+  placementsById?: ReadonlyMap<PlacementId, Placement>,
+  origin?: string,
+): RichText {
+  const mayHaveInternalUrl = Boolean(placementsById && (doc.text.includes('http://') || doc.text.includes('https://') || doc.text.includes('#/')))
+  if (doc.marks.length === 0 && !doc.text.includes('[[') && !mayHaveInternalUrl) return doc
   const marks = normalizeMarks(doc.marks, doc.text.length)
-  if (!doc.text.includes('[[') && !marks.some(mark => mark.kind === 'reference')) return { text: doc.text, marks }
+  if (!doc.text.includes('[[') && !mayHaveInternalUrl && !marks.some(mark => mark.kind === 'reference')) {
+    return { text: doc.text, marks }
+  }
   const references = marks.filter((mark): mark is Extract<Mark, { kind: 'reference' }> => {
-    if (mark.kind !== 'reference') return false
-    const raw = doc.text.slice(mark.start, mark.end)
-    return raw.startsWith('[[') && raw.endsWith(']]')
+    return mark.kind === 'reference' && mark.end > mark.start
   })
   const result: Mark[] = marks.filter(mark => mark.kind !== 'reference')
   for (const mark of references) {
@@ -228,15 +279,34 @@ export function reconcileReferencesWithIndex(doc: RichText, byTitle: ReadonlyMap
   for (const match of doc.text.matchAll(pattern)) {
     const start = match.index
     const end = start + match[0].length
-    if (result.some(mark => mark.kind === 'reference' && mark.start === start && mark.end === end)) continue
+    if (result.some(mark => mark.kind === 'reference' && mark.start < end && start < mark.end)) continue
     const target = byTitle.get(match[1].trim().toLowerCase())
     if (target) result.push({ kind: 'reference', start, end, target: target.id })
+  }
+  if (mayHaveInternalUrl && placementsById) {
+    for (const match of doc.text.matchAll(INTERNAL_URL_PATTERN)) {
+      const raw = match[0]
+      const trimmed = raw.replace(/[.,);:!?]+$/, '')
+      if (!trimmed) continue
+      const start = match.index
+      const end = start + trimmed.length
+      if (result.some(mark => mark.kind === 'reference' && mark.start < end && start < mark.end)) continue
+      const resolved = parseInternalLinkTarget(trimmed, placementsById, origin, false)
+      if (resolved) {
+        result.push({ kind: 'reference', start, end, target: resolved.nodeId })
+      }
+    }
   }
   return { text: doc.text, marks: normalizeMarks(result, doc.text.length) }
 }
 
-export function reconcileReferences(doc: RichText, nodes: readonly Node[]): RichText {
-  return reconcileReferencesWithIndex(doc, buildTitleIndex(nodes))
+export function reconcileReferences(
+  doc: RichText,
+  nodes: readonly Node[],
+  placementsById?: ReadonlyMap<PlacementId, Placement>,
+  origin?: string,
+): RichText {
+  return reconcileReferencesWithIndex(doc, buildTitleIndex(nodes), placementsById, origin)
 }
 
 function formatRanges(doc: RichText, kind: FormatKind) {
@@ -314,26 +384,178 @@ export function applyLink(doc: RichText, start: number, end: number, rawHref: st
   return { text: doc.text, marks: normalizeMarks(marks, doc.text.length) }
 }
 
-export function insertReference(doc: RichText, start: number, end: number, target: NodeId, title: string): { doc: RichText; caret: number; raw: string } {
-  const label = title.trim() || 'Untitled'
-  const raw = `[[${label}]]`
+export function applyInternalLink(doc: RichText, start: number, end: number, target: NodeId): RichText {
   const from = Math.max(0, Math.min(start, doc.text.length))
   const to = Math.max(from, Math.min(end, doc.text.length))
-  const newText = doc.text.slice(0, from) + raw + doc.text.slice(to)
-  const adjusted = applyTextEdit(doc, newText)
+  if (to <= from) return doc
+  const marks: Mark[] = doc.marks.filter(mark => {
+    if (mark.kind !== 'link' && mark.kind !== 'reference') return true
+    return mark.end <= from || mark.start >= to
+  })
+  for (const mark of doc.marks) {
+    if (mark.kind !== 'link') continue
+    if (mark.end <= from || mark.start >= to) continue
+    if (mark.start < from) marks.push({ ...mark, start: mark.start, end: from })
+    if (mark.end > to) marks.push({ ...mark, start: to, end: mark.end })
+  }
+  marks.push({ kind: 'reference', start: from, end: to, target })
+  return { text: doc.text, marks: normalizeMarks(marks, doc.text.length) }
+}
+
+export function parseExternalUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || !/^https?:\/\//i.test(trimmed) || /\s/.test(trimmed)) return null
+  return safeHref(trimmed)
+}
+
+function stripTrailingUrlPunctuation(raw: string): string {
+  let result = raw.replace(/[.,;:!?]+$/, '')
+  while (result.endsWith(')') || result.endsWith(']')) {
+    const close = result[result.length - 1]
+    const open = close === ')' ? '(' : '['
+    let openCount = 0
+    let closeCount = 0
+    for (const ch of result) {
+      if (ch === open) openCount++
+      else if (ch === close) closeCount++
+    }
+    if (closeCount > openCount) result = result.slice(0, -1).replace(/[.,;:!?]+$/, '')
+    else break
+  }
+  return result
+}
+
+export function insertExternalLink(
+  doc: RichText,
+  start: number,
+  end: number,
+  href: string,
+  label?: string,
+): { doc: RichText; caret: number; linkStart: number; linkEnd: number } {
+  const display = label?.trim() || href
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  const tail = doc.text.slice(to)
+  const needsTrailingSpace = tail.length === 0 || !/^[\s.,!?;:)\]}]/.test(tail)
+  const insertedText = needsTrailingSpace ? display + ' ' : display
+  const newText = doc.text.slice(0, from) + insertedText + tail
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to })
+  const linkEnd = from + display.length
+  const marks: Mark[] = []
+  for (const mark of adjusted.marks) {
+    if (mark.kind !== 'link' && mark.kind !== 'reference') {
+      marks.push(mark)
+      continue
+    }
+    if (mark.end <= from || mark.start >= linkEnd) {
+      marks.push(mark)
+      continue
+    }
+    if (mark.kind === 'link') {
+      if (mark.start < from) marks.push({ ...mark, start: mark.start, end: from })
+      if (mark.end > linkEnd) marks.push({ ...mark, start: linkEnd, end: mark.end })
+    }
+  }
+  marks.push({ kind: 'link', start: from, end: linkEnd, href })
+  return {
+    doc: { text: newText, marks: normalizeMarks(marks, newText.length) },
+    caret: from + insertedText.length,
+    linkStart: from,
+    linkEnd,
+  }
+}
+
+export function replaceLinkLabel(
+  doc: RichText,
+  href: string,
+  expectedText: string,
+  newLabel: string,
+): { doc: RichText; oldStart: number; oldEnd: number; newEnd: number } | null {
+  const label = newLabel.trim()
+  if (!label || label === expectedText) return null
+  const targetMark = doc.marks.find(
+    (mark): mark is Extract<Mark, { kind: 'link' }> =>
+      mark.kind === 'link'
+      && mark.href === href
+      && doc.text.slice(mark.start, mark.end) === expectedText,
+  )
+  if (!targetMark) return null
+  const oldStart = targetMark.start
+  const oldEnd = targetMark.end
+  const newEnd = oldStart + label.length
+  const newText = doc.text.slice(0, oldStart) + label + doc.text.slice(oldEnd)
+  const adjusted = applyTextEdit(doc, newText, { start: oldStart, end: oldEnd })
+  const marks = adjusted.marks.filter(mark => {
+    if (mark.kind !== 'link') return true
+    return mark.end <= oldStart || mark.start >= newEnd
+  })
+  marks.push({ kind: 'link', start: oldStart, end: newEnd, href })
+  return {
+    doc: { text: newText, marks: normalizeMarks(marks, newText.length) },
+    oldStart,
+    oldEnd,
+    newEnd,
+  }
+}
+
+const EXTERNAL_URL_SCAN = /https?:\/\/[^\s]+/gi
+
+export function reconcileExternalLinks(
+  doc: RichText,
+  placementsById?: ReadonlyMap<PlacementId, Placement>,
+  origin?: string,
+  options?: { onlyBeforeOffset?: number; rangeStart?: number; rangeEnd?: number },
+): { doc: RichText; added: Array<{ start: number; end: number; href: string }> } {
+  if (!doc.text.includes('://')) return { doc, added: [] }
+  const added: Array<{ start: number; end: number; href: string }> = []
+  const marks: Mark[] = [...doc.marks]
+  for (const match of doc.text.matchAll(EXTERNAL_URL_SCAN)) {
+    const start = match.index
+    const cleaned = stripTrailingUrlPunctuation(match[0])
+    if (!cleaned) continue
+    const end = start + cleaned.length
+    if (options?.onlyBeforeOffset !== undefined && end >= options.onlyBeforeOffset) continue
+    if (options?.rangeStart !== undefined && end <= options.rangeStart) continue
+    if (options?.rangeEnd !== undefined && start >= options.rangeEnd) continue
+    if (marks.some(mark => (mark.kind === 'link' || mark.kind === 'reference') && mark.start < end && start < mark.end)) continue
+    if (placementsById && parseInternalLinkTarget(cleaned, placementsById, origin, false)) continue
+    const href = safeHref(cleaned)
+    if (!href) continue
+    marks.push({ kind: 'link', start, end, href })
+    added.push({ start, end, href })
+  }
+  if (added.length === 0) return { doc, added }
+  return {
+    doc: { text: doc.text, marks: normalizeMarks(marks, doc.text.length) },
+    added,
+  }
+}
+
+export function insertReference(doc: RichText, start: number, end: number, target: NodeId, title: string): { doc: RichText; caret: number; raw: string } {
+  const label = title.trim() || 'Untitled'
+  const from = Math.max(0, Math.min(start, doc.text.length))
+  const to = Math.max(from, Math.min(end, doc.text.length))
+  const tail = doc.text.slice(to)
+  const needsTrailingSpace = tail.length === 0 || !/^[\s.,!?;:)\]}]/.test(tail)
+  const insertedText = needsTrailingSpace ? label + ' ' : label
+  const newText = doc.text.slice(0, from) + insertedText + tail
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to })
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'reference') return true
-    return mark.end <= from || mark.start >= from + raw.length
+    return mark.end <= from || mark.start >= from + label.length
   })
-  marks.push({ kind: 'reference', start: from, end: from + raw.length, target })
-  return { doc: { text: newText, marks: normalizeMarks(marks, newText.length) }, caret: from + raw.length, raw }
+  marks.push({ kind: 'reference', start: from, end: from + label.length, target })
+  return { doc: { text: newText, marks: normalizeMarks(marks, newText.length) }, caret: from + insertedText.length, raw: label }
 }
 
 export function referenceTitle(doc: RichText, mark: Extract<Mark, { kind: 'reference' }>, nodes: ReadonlyMap<NodeId, Node>) {
-  const target = nodes.get(mark.target)
-  if (target?.text.text.trim()) return target.text.text
   const raw = doc.text.slice(mark.start, mark.end)
-  return raw.startsWith('[[') && raw.endsWith(']]') ? raw.slice(2, -2) : raw
+  if (raw.startsWith('[[') && raw.endsWith(']]')) {
+    const target = nodes.get(mark.target)
+    if (target?.text.text.trim()) return target.text.text
+    return raw.slice(2, -2)
+  }
+  return raw
 }
 
 export function insertDateMark(

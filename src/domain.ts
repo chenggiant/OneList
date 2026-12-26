@@ -32,7 +32,7 @@ export type Cursor = { placementId: PlacementId | null; start: number; end: numb
 export type Command =
   | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId }
   | { op: 'mergePlacement'; placementId: PlacementId; targetPlacementId: PlacementId; beforeCursor?: Cursor }
-  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText }
+  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText; newNodeId?: NodeId; newPlacementId?: PlacementId; collapsed?: boolean }
   | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: LayoutMode }
   | { op: 'createMirror'; nodeId: NodeId; parentPlacementId: PlacementId; rank: string }
   | { op: 'detachMirror'; placementId: PlacementId }

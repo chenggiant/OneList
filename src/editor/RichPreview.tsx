@@ -80,21 +80,27 @@ function anchorForReference(
   placementByNode?: ReadonlyMap<NodeId, PlacementId>,
   onNavigate?: (nodeId: NodeId) => void,
   staticOnly = false,
+  searchQuery?: Query,
 ): VElement {
   const title = referenceTitle(doc, mark, nodes)
-  const raw = doc.text.slice(mark.start, mark.end)
   if (staticOnly) {
     return { tag: 'span', props: { className: 'internal-link' }, children: [title] }
   }
   const targetPlacementId = placementByNode?.get(mark.target)
+  const lowerTitle = title.toLowerCase()
+  const matched = Boolean(searchQuery?.text.length && searchQuery.text.some(term => term && lowerTitle.includes(term)))
   const props: Record<string, unknown> = {
-    className: 'internal-link',
+    className: 'internal-link' + (matched ? ' link-match' : ''),
     'data-testid': 'internal-link',
     'data-node-id': mark.target,
     href: targetPlacementId ? '#/' + targetPlacementId : '#/',
-    title: raw,
   }
   if (onNavigate) {
+    props.onMouseDown = (event: MouseEvent<HTMLAnchorElement>) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+    }
     props.onClick = (event: MouseEvent<HTMLAnchorElement>) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       event.preventDefault()
@@ -335,7 +341,7 @@ export function buildPreviewNodes(
     if (reference) {
       if (start !== reference.start) continue
       const content = wrapCoveringFormats(
-        anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly),
+        anchorForReference(doc, reference, nodes, placementByNode, onNavigate, staticOnly, searchQuery),
         doc.marks,
         reference.start,
         reference.end,
@@ -395,6 +401,7 @@ export function buildPreviewNodes(
                   className: 'external-link',
                   'data-testid': 'external-link',
                   href,
+                  title: href,
                   target: '_blank',
                   rel: 'noopener noreferrer',
                 })

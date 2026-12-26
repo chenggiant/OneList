@@ -49,6 +49,7 @@ type Props = {
   text: string
   isCodeBlock?: boolean
   existingDateRanges?: ReadonlyArray<{ start: number; end: number }>
+  existingReferenceRanges?: ReadonlyArray<{ start: number; end: number }>
   onInput: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>, composing: boolean, currentText: string) => void
   onLinkQuery: (state: LinkQueryState | null) => void
@@ -57,11 +58,16 @@ type Props = {
   onDateQuery?: (state: DateQueryState | null) => void
   onPasteFiles?: (files: File[]) => void
   onPasteLines?: (lines: PastedLine[]) => void
+  onPasteText?: (text: string, selection: { start: number; end: number }) => boolean
   onSuggest?: (text: string, caret: number) => void
   onBlur?: () => void
 }
 
-export function linkQuery(text: string, caret: number) {
+export function linkQuery(
+  text: string,
+  caret: number,
+  existingReferenceRanges?: ReadonlyArray<{ start: number; end: number }>,
+) {
   const prefix = text.slice(0, caret)
   const tokenStart = prefix.lastIndexOf('[[')
   if (tokenStart < 0) return null
@@ -72,7 +78,13 @@ export function linkQuery(text: string, caret: number) {
   if (close >= 0) {
     const nextOpen = tail.indexOf('[[')
     const newline = tail.indexOf('\n')
-    if ((nextOpen < 0 || close < nextOpen) && (newline < 0 || close < newline)) return null
+    if ((nextOpen < 0 || close < nextOpen) && (newline < 0 || close < newline)) {
+      const closeEnd = caret + close + 2
+      if (existingReferenceRanges?.some(range => range.start === tokenStart && range.end >= tokenStart + 4 && caret <= range.end + 1)) {
+        return null
+      }
+      return { tokenStart, tokenEnd: closeEnd, query: text.slice(tokenStart + 2, caret + close) }
+    }
   }
   return { tokenStart, tokenEnd: caret, query }
 }
@@ -148,6 +160,7 @@ export function PlainTextEditor({
   text,
   isCodeBlock = false,
   existingDateRanges,
+  existingReferenceRanges,
   onInput,
   onKeyDown,
   onLinkQuery,
@@ -156,6 +169,7 @@ export function PlainTextEditor({
   onDateQuery,
   onPasteFiles,
   onPasteLines,
+  onPasteText,
   onSuggest,
   onBlur,
 }: Props) {
@@ -222,7 +236,7 @@ export function PlainTextEditor({
       onSuggest?.('', 0)
       return
     }
-    publishTrigger(linkQuery(value, caret), onLinkQuery)
+    publishTrigger(linkQuery(value, caret, existingReferenceRanges), onLinkQuery)
     publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
     publishTrigger(slashQuery(value, caret), onSlashQuery)
     publishDateTrigger(value, caret)
@@ -246,14 +260,51 @@ export function PlainTextEditor({
           && !composing.current
           && !event.nativeEvent.isComposing
           && performance.now() - lastCompositionEndRef.current < 80
-        onKeyDown(event, composing.current || safariPostCompEnter, event.currentTarget.textContent ?? '')
+        const currentText = event.currentTarget.textContent ?? ''
+        const isComposingEvent = composing.current || event.nativeEvent.isComposing || safariPostCompEnter
+        if (!isComposingEvent && !isCodeBlock && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          if (event.key === 'Backspace') {
+            const sel = selectionOffset()
+            if (
+              sel.start === sel.end
+              && currentText.slice(sel.start - 2, sel.start) === '[['
+              && currentText.slice(sel.start, sel.start + 2) === ']]'
+            ) {
+              event.preventDefault()
+              const nextValue = currentText.slice(0, sel.start - 1) + currentText.slice(sel.start + 2)
+              const nextCaret = sel.start - 1
+              syncPlainContentDom(event.currentTarget, nextValue, false)
+              restoreCaret(placementId, nextCaret, nextCaret)
+              const after = { start: nextCaret, end: nextCaret }
+              onInput(nextValue, sel, after)
+              before.current = after
+              publishTextState(nextValue, nextCaret)
+              return
+            }
+          } else if (event.key === ']') {
+            const sel = selectionOffset()
+            if (
+              sel.start === sel.end
+              && currentText[sel.start] === ']'
+              && linkQuery(currentText, sel.start, existingReferenceRanges)
+            ) {
+              event.preventDefault()
+              const nextCaret = sel.start + 1
+              restoreCaret(placementId, nextCaret, nextCaret)
+              before.current = { start: nextCaret, end: nextCaret }
+              publishTextState(currentText, nextCaret)
+              return
+            }
+          }
+        }
+        onKeyDown(event, isComposingEvent, currentText)
       }}
       onKeyUp={event => {
         if (composing.current || event.nativeEvent.isComposing || event.key === 'Escape' || isCodeBlock) return
         const value = event.currentTarget.textContent ?? ''
         const caret = selectionOffset().end
         if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
-          publishTrigger(linkQuery(value, caret), onLinkQuery)
+          publishTrigger(linkQuery(value, caret, existingReferenceRanges), onLinkQuery)
           publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
           publishTrigger(slashQuery(value, caret), onSlashQuery)
           publishDateTrigger(value, caret)
@@ -303,6 +354,9 @@ export function PlainTextEditor({
         const element = event.currentTarget
         const currentValue = element.textContent ?? ''
         const sel = selectionOffset()
+        if (onPasteText?.(single, sel)) {
+          return
+        }
         const nextValue = currentValue.slice(0, sel.start) + single + currentValue.slice(sel.end)
         const nextCaret = sel.start + single.length
         syncPlainContentDom(element, nextValue, false)
@@ -337,7 +391,25 @@ export function PlainTextEditor({
         if (composing.current) return
         const value = event.currentTarget.textContent ?? ''
         const after = selectionOffset()
-        onInput(value, before.current, after)
+        const prev = before.current
+        if (
+          !isCodeBlock
+          && prev
+          && prev.start === prev.end
+          && after.start === after.end
+          && after.end === prev.start + 1
+          && value.slice(after.end - 2, after.end) === '[['
+          && value.slice(after.end, after.end + 1) !== ']'
+        ) {
+          const closed = value.slice(0, after.end) + ']]' + value.slice(after.end)
+          syncPlainContentDom(event.currentTarget, closed, false)
+          restoreCaret(placementId, after.end, after.end)
+          onInput(closed, prev, after)
+          before.current = after
+          publishTextState(closed, after.end)
+          return
+        }
+        onInput(value, prev, after)
         before.current = after
         publishTextState(value, after.end)
       }}

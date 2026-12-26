@@ -561,13 +561,13 @@ export function InlineMirrorPicker({
   )
 }
 
-export type SlashCommandId = 'complete' | 'move' | 'board' | 'codeBlock' | 'date' | 'note' | 'upload' | 'mirror' | 'delete'
+export type SlashCommandId = 'complete' | 'link' | 'move' | 'board' | 'codeBlock' | 'date' | 'note' | 'upload' | 'mirror' | 'delete'
 
 export type SlashCommandItem = {
   id: SlashCommandId
   label: string
   keywords: string[]
-  icon: 'check' | 'move' | 'board' | 'list' | 'code' | 'calendar' | 'edit' | 'paperclip' | 'copy' | 'trash'
+  icon: 'check' | 'link' | 'move' | 'board' | 'list' | 'code' | 'calendar' | 'edit' | 'paperclip' | 'copy' | 'trash'
   testId: string
   danger?: boolean
 }
@@ -583,6 +583,13 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['complete', 'uncomplete', 'done', 'check', 'todo'],
       icon: 'check',
       testId: 'slash-complete',
+    },
+    {
+      id: 'link',
+      label: 'Insert link',
+      keywords: ['link', 'internal', 'reference', 'backlink'],
+      icon: 'link',
+      testId: 'slash-link',
     },
     {
       id: 'move',
@@ -714,11 +721,15 @@ export function SlashCommandMenu({
 export function MovePickerModal({
   sourceTitle,
   destinations,
+  placeholder,
+  ariaLabel,
   onChoose,
   onClose,
 }: {
   sourceTitle: string
   destinations: ReadonlyArray<{ id: PlacementId; label: string }>
+  placeholder?: string
+  ariaLabel?: string
   onChoose: (destinationId: PlacementId) => void
   onClose: () => void
 }) {
@@ -770,7 +781,7 @@ export function MovePickerModal({
         className="wf-jump-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Move to"
+        aria-label={ariaLabel ?? 'Move to'}
         data-testid="move-picker"
         onKeyDown={event => {
           if (event.key === 'Escape') {
@@ -793,8 +804,8 @@ export function MovePickerModal({
             aria-activedescendant={activeDescendantId}
             className="wf-jump-input"
             data-testid="move-picker-input"
-            placeholder={`Move "${sourceTitle || 'Untitled'}" to…`}
-            aria-label="Move destination"
+            placeholder={placeholder ?? `Move "${sourceTitle || 'Untitled'}" to…`}
+            aria-label={ariaLabel ?? 'Move destination'}
             value={term}
             onChange={event => {
               setTerm(event.target.value)
