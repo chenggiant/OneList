@@ -1,4 +1,4 @@
-"""Wave 4 backend tests covering GAP-05-06, GAP-05-07, GAP-01-06, GAP-01-08, GAP-06-07/08/10, GAP-02-08/10, GAP-01-03."""
+"""Wave 4 backend tests for core behaviors,,,/08/10,/10,."""
 
 from __future__ import annotations
 
@@ -31,9 +31,7 @@ def open_client(monkeypatch, tmp_path: Path, name: str = "wave4.sqlite3") -> tup
     return TestClient(backend_app.app), db_path
 
 
-# ---------------------------------------------------------------------------
-# 1. Color & Formatting Search (GAP-05-06)
-# ---------------------------------------------------------------------------
+# 1. Color & Formatting Search
 
 
 def test_color_and_formatting_search_operators_across_title_note_and_tag_colors(monkeypatch, tmp_path):
@@ -71,7 +69,7 @@ def test_color_and_formatting_search_operators_across_title_note_and_tag_colors(
             },
         ).is_success
 
-        # Text color in note (teal -> also matched by cyan alias)
+        # Text color in note (teal to also matched by cyan alias)
         assert client.post(
             "/api/commands",
             json={
@@ -98,7 +96,7 @@ def test_color_and_formatting_search_operators_across_title_note_and_tag_colors(
             },
         ).is_success
 
-        # Highlight color in note (gray -> also matched by grey alias)
+        # Highlight color in note (gray to also matched by grey alias)
         assert client.post(
             "/api/commands",
             json={
@@ -200,9 +198,7 @@ def test_color_and_formatting_search_operators_across_title_note_and_tag_colors(
                 assert neg["excludedFormatFilters"] and neg["tokens"][0]["kind"] == "excludedFormat"
 
 
-# ---------------------------------------------------------------------------
-# 2. Content & Location Search (GAP-05-07)
-# ---------------------------------------------------------------------------
+# 2. Content & Location Search
 
 
 def test_content_and_location_search_has_link_has_video_and_in_backlink(monkeypatch, tmp_path):
@@ -275,7 +271,7 @@ def test_content_and_location_search_has_link_has_video_and_in_backlink(monkeypa
         )
         assert vid_up.status_code == 200
 
-        # Reference mark in source_ref -> target_a
+        # Reference mark in source_ref to target_a
         assert client.post(
             "/api/commands",
             json={
@@ -289,7 +285,7 @@ def test_content_and_location_search_has_link_has_video_and_in_backlink(monkeypa
             },
         ).is_success
 
-        # Reference mark in note of source_note_ref -> target_b
+        # Reference mark in note of source_note_ref to target_b
         assert client.post(
             "/api/commands",
             json={
@@ -346,9 +342,7 @@ def test_content_and_location_search_has_link_has_video_and_in_backlink(monkeypa
         assert pids["target_a"] not in hits('-in:backlink:"sprint review"')
 
 
-# ---------------------------------------------------------------------------
-# 3. Starred Drag-Reorder (GAP-01-06)
-# ---------------------------------------------------------------------------
+# 3. Starred Drag-Reorder
 
 
 def test_starred_rank_migration_reorder_persistence_and_undo(monkeypatch, tmp_path):
@@ -438,9 +432,7 @@ def test_starred_rank_migration_reorder_persistence_and_undo(monkeypatch, tmp_pa
         assert [item["id"] for item in client2.get("/api/starred").json()] == [s3["id"], s1["id"], s2["id"], s4["id"]]
 
 
-# ---------------------------------------------------------------------------
-# 4. Custom JumpTo Shortcuts (GAP-01-08)
-# ---------------------------------------------------------------------------
+# 4. Custom JumpTo Shortcuts
 
 
 def test_shortcuts_crud_uniqueness_cascade_and_reset(monkeypatch, tmp_path):
@@ -512,7 +504,7 @@ def test_shortcuts_crud_uniqueness_cascade_and_reset(monkeypatch, tmp_path):
         assert patched.json()["code"] == "meet"
         assert patched.json()["label"] == "Weekly Sync"
 
-        # PATCH duplicate code -> 409
+        # PATCH duplicate code to 409
         assert client.patch(f"/api/shortcuts/{sc1['id']}", json={"code": "URG"}).status_code == 409
         assert client.patch("/api/shortcuts/nonexistent", json={"label": "x"}).status_code == 404
 
@@ -544,9 +536,7 @@ def test_shortcuts_crud_uniqueness_cascade_and_reset(monkeypatch, tmp_path):
         assert client.get("/api/shortcuts").json() == []
 
 
-# ---------------------------------------------------------------------------
-# 5. Settings, Week Start & Found Dates (GAP-06-07, 06-08, 06-10, 02-10, 01-03)
-# ---------------------------------------------------------------------------
+# 5. Settings, Week Start & Found Dates
 
 
 def test_wave4_settings_keys_and_image_thumbnail_size_default_width(monkeypatch, tmp_path):
@@ -781,9 +771,7 @@ def test_found_dates_endpoint_scanning_filtering_scoping_and_dedup(monkeypatch, 
         assert client.get("/api/dates/found", params={"to": "2026-02-30"}).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 6. Verified Inline PDF Serving (GAP-02-08)
-# ---------------------------------------------------------------------------
+# 6. Verified Inline PDF Serving
 
 
 def test_verified_inline_pdf_serving_and_spoof_protection(monkeypatch, tmp_path):
@@ -823,7 +811,7 @@ def test_verified_inline_pdf_serving_and_spoof_protection(monkeypatch, tmp_path)
             assert res.headers["content-type"].startswith("application/octet-stream")
             assert res.headers["x-content-type-options"] == "nosniff"
 
-        # 2. Spoofed PDF (HTML payload claiming application/pdf) -> forced attachment even with ?inline=1
+        # 2. Spoofed PDF (HTML payload claiming application/pdf) to forced attachment even with ?inline=1
         spoof_pdf = client.post(
             f"/api/nodes/{nid}/attachments",
             content=b"<html><script>alert('xss')</script></html>",
@@ -838,7 +826,7 @@ def test_verified_inline_pdf_serving_and_spoof_protection(monkeypatch, tmp_path)
             assert res.headers["content-type"].startswith("application/octet-stream")
             assert res.headers["x-content-type-options"] == "nosniff"
 
-        # 3. %PDF- bytes uploaded with non-PDF MIME (text/html) -> forced attachment even with ?inline=1
+        # 3. %PDF- bytes uploaded with non-PDF MIME (text/html) to forced attachment even with ?inline=1
         wrong_mime = client.post(
             f"/api/nodes/{nid}/attachments",
             content=VALID_PDF,

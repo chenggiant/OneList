@@ -1,5 +1,5 @@
--- LoomTree / OneList local SQLite schema
--- Authoritative mirror of backend/migration.py (14 required tables).
+-- LoomTree local SQLite schema.
+-- Mirrors backend/migration.py (14 required tables).
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -9,9 +9,9 @@ CREATE TABLE IF NOT EXISTS schema_versions (
   applied_at TEXT NOT NULL
 );
 
--- layout_mode is validated in the application layer against the 11 supported modes:
--- list, numbered, todo, h1, h2, h3, paragraph, quote, divider, code, board.
--- column_width stores optional persisted Board column width in pixels (40..2400).
+-- layout_mode is validated in the application layer against 11 modes:
+-- list, numbered, todo, h1, h2, h3, paragraph, quote, divider, code, and board.
+-- column_width stores optional persisted Board column width in pixels (40 to 2400).
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
   text_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
@@ -162,5 +162,5 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at TEXT NOT NULL
 );
 
--- A move, mirror, or detach must validate the node-level descendant closure before writing.
+-- A move, mirror, or detach validates the node-level descendant closure before writing.
 -- The application returns HTTP 400 and rolls back the transaction when a cycle is found.

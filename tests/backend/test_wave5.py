@@ -33,9 +33,7 @@ def open_client(monkeypatch, tmp_path: Path, environment: str = "test"):
     return TestClient(runpy.run_path("backend/app.py")["app"])
 
 
-# ---------------------------------------------------------------------------
 # 1. DateMark time-of-day (HH:MM), date+time parsing, and timeFormat setting
-# ---------------------------------------------------------------------------
 
 def test_date_mark_time_validation_and_dates_parsing():
     # Valid DateMark without time remains unchanged
@@ -111,9 +109,7 @@ def test_time_format_setting(monkeypatch, tmp_path):
         assert client.put("/api/settings", json={"timeFormat": "military"}).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 2. Custom protocol deep links (GAP-06-18)
-# ---------------------------------------------------------------------------
+# 2. Custom protocol deep links
 
 def test_custom_protocol_deep_links_and_xss_rejection():
     assert validate_href("onelist://item/abc123") == "onelist://item/abc123"
@@ -142,9 +138,7 @@ def test_custom_protocol_deep_links_and_xss_rejection():
             validate_href(bad)
 
 
-# ---------------------------------------------------------------------------
-# 3. Tag Index (GET /api/tags) & Global Atomic renameTag (GAP-06-17)
-# ---------------------------------------------------------------------------
+# 3. Tag Index (GET /api/tags) & Global Atomic renameTag
 
 def test_tags_index_and_atomic_rename_with_undo_redo(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:
@@ -219,7 +213,7 @@ def test_tags_index_and_atomic_rename_with_undo_redo(monkeypatch, tmp_path):
         ws = client.get("/api/workspace").json()
         nodes_by_id = {n["id"]: n for n in ws["nodes"]}
         assert nodes_by_id[node_a]["text"]["text"] == "🚀 Ship #new now"
-        # Length shrank by 3 ("#OldTag" 7 -> "#new" 4): bold 3..16, italic 13..16
+        # Length shrank by 3 ("#OldTag" 7 to "#new" 4): bold 3..16, italic 13..16
         assert nodes_by_id[node_a]["text"]["marks"] == [
             {"kind": "bold", "start": 3, "end": 16},
             {"kind": "italic", "start": 13, "end": 16},
@@ -249,7 +243,7 @@ def test_tags_index_and_atomic_rename_with_undo_redo(monkeypatch, tmp_path):
         assert redo_resp.json().get("refreshMeta") is True
         assert client.get("/api/tag-colors").json() == {"#new": "blue"}
 
-        # Works inside batch too (renaming @alice -> @bob)
+        # Works inside batch too (renaming @alice to @bob)
         batch_resp = client.post(
             "/api/commands",
             json={"op": "batch", "commands": [{"op": "renameTag", "fromTag": "@alice", "toTag": "@bob"}]},
@@ -265,15 +259,13 @@ def test_tags_index_and_atomic_rename_with_undo_redo(monkeypatch, tmp_path):
         ).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 4. Bulk ZIP Export of Attachments (GAP-02-13)
-# ---------------------------------------------------------------------------
+# 4. Bulk ZIP Export of Attachments
 
 def test_attachments_bulk_zip_export(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:
         assert client.post("/api/test/reset").is_success
 
-        # 0 attachments -> valid empty ZIP
+        # 0 attachments to valid empty ZIP
         empty_zip = client.get("/api/attachments/export.zip")
         assert empty_zip.status_code == 200
         assert empty_zip.headers["content-type"] == "application/zip"
@@ -315,9 +307,7 @@ def test_attachments_bulk_zip_export(monkeypatch, tmp_path):
             assert zf.read("readme.txt") == b"hello notes"
 
 
-# ---------------------------------------------------------------------------
-# 5. Attachment Undo/Redo Integration (GAP-02-14)
-# ---------------------------------------------------------------------------
+# 5. Attachment Undo/Redo Integration
 
 def test_attachment_upload_resize_delete_undo_redo(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path) as client:
@@ -340,22 +330,22 @@ def test_attachment_upload_resize_delete_undo_redo(monkeypatch, tmp_path):
         resized = client.patch(f"/api/attachments/{att['id']}", json={"displayWidth": 300}).json()
         assert resized["displayWidth"] == 300
 
-        # Undo resize -> back to 480
+        # Undo resize to back to 480
         undo1 = client.post("/api/history/undo", headers={"X-Loomtree-Response": "delta"})
         assert undo1.status_code == 200
         assert undo1.json().get("refreshMeta") is True
         assert client.get("/api/attachments").json()[0]["displayWidth"] == 480
 
-        # Redo resize -> back to 300
+        # Redo resize to back to 300
         assert client.post("/api/history/redo").is_success
         assert client.get("/api/attachments").json()[0]["displayWidth"] == 300
 
-        # Delete attachment -> row gone (404 on content)
+        # Delete attachment to row gone (404 on content)
         assert client.delete(f"/api/attachments/{att['id']}").status_code == 200
         assert client.get("/api/attachments").json() == []
         assert client.get(att["url"]).status_code == 404
 
-        # Undo delete -> DB row AND working download URL restored!
+        # Undo delete to DB row AND working download URL restored!
         undo_del = client.post("/api/history/undo", headers={"X-Loomtree-Response": "delta"})
         assert undo_del.status_code == 200
         assert undo_del.json().get("refreshMeta") is True
@@ -367,15 +357,13 @@ def test_attachment_upload_resize_delete_undo_redo(monkeypatch, tmp_path):
         assert dl.status_code == 200
         assert dl.content == PNG_1X1
 
-        # Redo delete -> removed again
+        # Redo delete to removed again
         assert client.post("/api/history/redo").is_success
         assert client.get("/api/attachments").json() == []
         assert client.get(att["url"]).status_code == 404
 
 
-# ---------------------------------------------------------------------------
-# 6. Local MCP Server JSON-RPC 2.0 end-to-end (GAP-01-17)
-# ---------------------------------------------------------------------------
+# 6. Local MCP Server JSON-RPC 2.0 end-to-end
 
 def test_mcp_server_jsonrpc_end_to_end(tmp_path):
     db_path = tmp_path / "mcp_test.sqlite3"
@@ -460,7 +448,7 @@ def test_mcp_server_jsonrpc_end_to_end(tmp_path):
     assert deleted == {"ok": True, "placementId": pid}
     assert json.loads(call_tool(10, "list_nodes", {})["content"][0]["text"])["nodes"] == []
 
-    # Error handling: missing placement -> isError=True, unknown tool -> -32602, unknown method -> -32601
+    # Error handling: missing placement to isError=True, unknown tool to -32602, unknown method to -32601
     missing = call_tool(11, "get_node", {"placementId": "does-not-exist"})
     assert missing["isError"] is True
 

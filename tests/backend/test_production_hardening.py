@@ -1,4 +1,4 @@
-"""Comprehensive tests for OneList backend security, concurrency, data integrity, ops, and search parity."""
+"""full tests for OneList backend security, concurrency, data integrity, ops, and search parity."""
 
 from __future__ import annotations
 
@@ -352,7 +352,7 @@ def test_undo_redo_restores_attachments_and_starred_items_and_detach_clones_atta
             json={"kind": "page", "placementId": pid, "label": "Pinned"},
         ).json()
 
-        # Delete placement -> cascades attachments & starred_items via explicit deletes
+        # Delete placement to cascades attachments & starred_items via explicit deletes
         deleted = client.post(
             "/api/commands",
             json={"op": "deletePlacement", "placementId": pid},
@@ -382,7 +382,7 @@ def test_undo_redo_restores_attachments_and_starred_items_and_detach_clones_atta
         # Undo again to restore for detachMirror test
         assert client.post("/api/history/undo", headers=headers).is_success
 
-        # Create mirror & detach -> attachment must be cloned (row + file)
+        # Create mirror & detach to attachment must be cloned (row + file)
         mirror = client.post(
             "/api/commands",
             json={"op": "createMirror", "nodeId": nid, "parentPlacementId": "home", "rank": "z"},

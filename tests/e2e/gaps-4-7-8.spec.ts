@@ -7,7 +7,7 @@ const PNG_1X1_BUFFER = Buffer.from(
   'base64',
 )
 
-test.describe('Gaps 4, 7, 8 — Workflowy Parity Suite', () => {
+test.describe('Gaps 4, 7, 8, Workflowy Parity Suite', () => {
   test('Gap 4: upload image & file via menu and /upload, resize persists, lightbox opens/closes, and delete', async ({
     outlinerPage: page,
     request,
@@ -16,7 +16,7 @@ test.describe('Gaps 4, 7, 8 — Workflowy Parity Suite', () => {
 
     const targetRow = nodeRow(page, BOOTSTRAP_IDS.placements.leafAlpha)
 
-    // Upload a PNG image via the row ••• menu -> Upload file
+    // Upload a PNG image via the row ••• menu to Upload file
     await targetRow.getByTestId('mirror-menu-button').click()
     await expect(targetRow.getByTestId('upload-file-menu-button')).toBeVisible()
     const [chooser] = await Promise.all([
@@ -53,7 +53,7 @@ test.describe('Gaps 4, 7, 8 — Workflowy Parity Suite', () => {
       /360px/,
     )
 
-    // Open image menu -> Show full-screen lightbox, then close via Escape
+    // Open image menu to Show full-screen lightbox, then close via Escape
     const reloadedRow = nodeRow(page, BOOTSTRAP_IDS.placements.leafAlpha)
     await reloadedRow.getByTestId('attachment-menu-button').click({ force: true })
     await expect(reloadedRow.getByTestId('attachment-menu')).toBeVisible()
@@ -136,7 +136,7 @@ test.describe('Gaps 4, 7, 8 — Workflowy Parity Suite', () => {
   }) => {
     await bootstrapWorkspace(page, request, { zoomToSandbox: true })
 
-    // 1. Star current page and star a search -> verify sidebar Starred section + rename + reload persistence
+    // 1. Star current page and star a search to verify sidebar Starred section + rename + reload persistence
     await page.getByTestId('star-page-button').click()
     await expect(page.getByTestId('star-page-button')).toHaveAttribute('aria-pressed', 'true')
 

@@ -6,8 +6,8 @@ const PNG_1X1_BUFFER = Buffer.from(
   'base64',
 )
 
-test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () => {
-  test('GAP-01-13: Sibling page navigation (Shift+9/0) and sibling focus navigation (Alt+Mod+Up/Down) + ShortcutsDrawer', async ({
+test.describe('Wave 5, Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () => {
+  test('Sibling page navigation (Shift+9/0) and sibling focus navigation (Alt+Mod+Up/Down) + ShortcutsDrawer', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -37,7 +37,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await page.keyboard.press('Alt+Control+ArrowUp')
     await expect(nodeContent(page, ids.secB)).toBeFocused()
 
-    // 2. Sibling page navigation when zoomed (Alt+Shift+0 -> next sibling page, Alt+Shift+9 -> prev sibling page)
+    // 2. Sibling page navigation when zoomed (Alt+Shift+0 to next sibling page, Alt+Shift+9 to prev sibling page)
     await nodeRow(page, ids.secA).getByTestId('node-bullet').click()
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.secA)
 
@@ -59,7 +59,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(drawer).toContainText('Focus previous / next sibling')
   })
 
-  test('GAP-05-13: Global Search everywhere escape hatch from zoomed section & complete filter popover', async ({
+  test('Global Search everywhere escape hatch from zoomed section & complete filter popover', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -109,7 +109,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(menu.locator('[data-filter-prefix="text:"]')).toBeVisible()
   })
 
-  test('GAP-06-14 & GAP-05-14: Date Picker No date, time-of-day (HH:mm), Time Format setting & Dates in Notes', async ({
+  test('Date Picker No date, time-of-day (HH:mm), Time Format setting & Dates in Notes', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -135,7 +135,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(titleDateTag).toHaveAttribute('data-time', '14:30')
     await expect(titleDateTag).toContainText('14:30')
 
-    // 2. Switch Time Format setting to 12h -> live reformat to 2:30 PM
+    // 2. Switch Time Format setting to 12h to live reformat to 2:30 PM
     await page.getByTestId('more-menu-button').click()
     await page.getByTestId('more-menu-settings').click()
     const timeFormatSelect = page.getByTestId('setting-time-format')
@@ -169,7 +169,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(nodeRow(page, ids.item).getByTestId('note-preview').getByTestId('date-tag')).toBeVisible()
   })
 
-  test('GAP-06-16: Mirror Polish — zoomed mirror badge, sidebar diamond styling, and multi-select Mirror', async ({
+  test('Mirror Polish, zoomed mirror badge, sidebar diamond styling, and multi-select Mirror', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -195,7 +195,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(sidebarMirrors.first().locator('.sidebar-mirror-diamond')).toBeVisible()
     await page.getByLabel('Close sidebar').click()
 
-    // 3. Zoom into mirrored node -> zoomed mirror badge appears & opens MirrorLocationsModal
+    // 3. Zoom into mirrored node to zoomed mirror badge appears & opens MirrorLocationsModal
     await nodeRow(page, ids.first).getByTestId('node-bullet').click()
     const badge = page.getByTestId('zoomed-mirror-badge')
     await expect(badge).toBeVisible()
@@ -205,7 +205,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(page.getByTestId('mirror-location-item')).toHaveCount(2)
   })
 
-  test('GAP-06-17: Tag Manager modal — tag list, colorize, global atomic rename & 1-step Undo', async ({
+  test('Tag Manager modal, tag list, colorize, global atomic rename & 1-step Undo', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -228,7 +228,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await legacyRow.getByTestId('tag-color-toggle').click()
     await legacyRow.getByTestId('tag-manager-swatch-green').click()
 
-    // Rename #legacy -> #modern globally
+    // Rename #legacy to #modern globally
     await legacyRow.getByTestId('tag-rename-button').click()
     await legacyRow.getByTestId('tag-rename-input').fill('#modern')
     await legacyRow.getByTestId('tag-rename-save').click()
@@ -247,7 +247,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(nodeContent(page, ids.n2)).toHaveText('Audit #legacy code @alice')
   })
 
-  test('GAP-02-13 & GAP-02-14: Bulk ZIP download link, attachment undo/redo, and drop-between-bullets upload', async ({
+  test('Bulk ZIP download link, attachment undo/redo, and drop-between-bullets upload', async ({
     outlinerPage: page,
     seedTree,
     request,
@@ -257,7 +257,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
       { key: 'b', text: 'Second doc' },
     ])
 
-    // 1. Upload an image via row menu -> attachment appears
+    // 1. Upload an image via row menu to attachment appears
     await nodeRow(page, ids.a).getByTestId('mirror-menu-button').click()
     const [fileChooser] = await Promise.all([
       page.waitForEvent('filechooser'),
@@ -286,7 +286,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     expect(zipBytes[0]).toBe(0x50)
     expect(zipBytes[1]).toBe(0x4b)
 
-    // 3. Delete attachment -> Undo restores it!
+    // 3. Delete attachment to Undo restores it!
     await nodeRow(page, ids.a).getByTestId('attachment-menu-button').click()
     await page.getByTestId('attachment-menu').getByRole('button', { name: 'Delete' }).click()
     await expect(nodeRow(page, ids.a).getByTestId('attachment-item')).toHaveCount(0)
@@ -296,7 +296,7 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(nodeRow(page, ids.a).getByTestId('attachment-item')).toHaveCount(1)
   })
 
-  test('GAP-01-15 & GAP-06-18: PWA manifest, Web Share Target, Mobile Quick Add & Custom Protocol Deep Links', async ({
+  test('PWA manifest, Web Share Target, Mobile Quick Add & Custom Protocol Deep Links', async ({
     outlinerPage: page,
     seedTree,
     request,

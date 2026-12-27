@@ -62,7 +62,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     expect(dupRow.nodeId).not.toBe(origRow.nodeId)
     expect(dupChild.nodeId).not.toBe(rowsAfterDup[1].nodeId)
 
-    // Edit duplicated child -> original child stays independent (not mirrored)
+    // Edit duplicated child to original child stays independent (not mirrored)
     await setCaret(page, dupChild.placementId, 'end')
     await page.keyboard.type(' copy')
     await expect(nodeContent(page, dupChild.placementId)).toHaveText('Step 1 copy')
@@ -124,13 +124,13 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     await menu.getByTestId('row-menu-template').click()
     await expect(nodeContent(page, ids.tpl)).toContainText('#template')
 
-    // Collapse template -> shows "+ New Daily Standup {{today}}" button
+    // Collapse template to shows "+ New Daily Standup {{today}}" button
     await nodeRow(page, ids.tpl).getByTestId('node-toggle').click()
     const newBtn = nodeRow(page, ids.tpl).getByTestId('template-instantiate-button')
     await expect(newBtn).toBeVisible()
     await expect(newBtn).toContainText('+ New Daily Standup')
 
-    // Click "+ New ..." -> instantiates expanded clone with expanded variables & date tag
+    // Click "+ New ..." to instantiates expanded clone with expanded variables & date tag
     await newBtn.click()
     const todayIso = await page.evaluate(() => {
       const d = new Date()
@@ -190,7 +190,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
       },
     ])
 
-    // Mirror Shared Task into Project B via row menu -> Create mirror
+    // Mirror Shared Task into Project B via row menu to Create mirror
     const menu1 = await openRowMenu(page, ids.shared)
     await menu1.getByRole('button', { name: 'Create mirror' }).click()
     const picker = page.getByTestId('mirror-picker')
@@ -206,7 +206,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     const allShared = (await getVisibleTree(page)).filter(r => r.text === 'Shared Task')
     const secondPlacementId = allShared.find(r => r.placementId !== ids.shared)!.placementId
 
-    // Open row menu on Shared Task -> click "See them"
+    // Open row menu on Shared Task to click "See them"
     const menu2 = await openRowMenu(page, ids.shared)
     await expect(menu2.getByTestId('mirror-see-all')).toBeVisible()
     await menu2.getByTestId('mirror-see-all').click()
@@ -220,7 +220,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     await expect(items.nth(0)).toContainText('Project A')
     await expect(items.nth(1)).toContainText('Project B')
 
-    // Click second location -> zooms directly to that placement
+    // Click second location to zooms directly to that placement
     await items.nth(1).click()
     await expect(modal).toBeHidden()
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', secondPlacementId)
@@ -313,7 +313,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     await expect(nodeRow(page, ids.item).getByTestId('external-link')).toHaveText('Birding handbook')
     await expect(nodeRow(page, ids.item).getByTestId('external-link')).toHaveAttribute('href', 'https://example.org/handbook')
 
-    // Reopen popover and Unlink -> plain text stays, link mark removed
+    // Reopen popover and Unlink to plain text stays, link mark removed
     await nodeRow(page, ids.item).getByTestId('external-link').hover()
     await nodeRow(page, ids.item).getByTestId('external-link-edit').click({ force: true })
     await page.getByTestId('link-popover-unlink').click()
@@ -402,7 +402,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
       },
     ])
 
-    // Open row menu on Project X -> Export -> preview is scoped ONLY to Project X
+    // Open row menu on Project X to Export to preview is scoped ONLY to Project X
     const menu = await openRowMenu(page, ids.proj)
     await menu.getByTestId('row-menu-export').click()
     const dialog = page.getByTestId('interchange-dialog')
@@ -451,19 +451,19 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
       },
     ])
 
-    // Double-click toggle on Root A -> collapses Root A AND Mid B recursively
+    // Double-click toggle on Root A to collapses Root A AND Mid B recursively
     await nodeRow(page, ids.a).getByTestId('node-toggle').dblclick()
     await expect(nodeRow(page, ids.a)).toHaveAttribute('data-collapsed', 'true')
     await expect(nodeRow(page, ids.b)).toHaveCount(0)
     await expect(nodeRow(page, ids.c)).toHaveCount(0)
 
-    // Single-click toggle on Root A -> expands only Root A, proving Mid B was ALSO collapsed!
+    // Single-click toggle on Root A to expands only Root A, proving Mid B was ALSO collapsed!
     await nodeRow(page, ids.a).getByTestId('node-toggle').click()
     await expect(nodeRow(page, ids.a)).toHaveAttribute('data-collapsed', 'false')
     await expect(nodeRow(page, ids.b)).toHaveAttribute('data-collapsed', 'true')
     await expect(nodeRow(page, ids.c)).toHaveCount(0)
 
-    // Double-click toggle on Root A again -> expands Root A AND Mid B recursively!
+    // Double-click toggle on Root A again to expands Root A AND Mid B recursively!
     await nodeRow(page, ids.a).getByTestId('node-toggle').dblclick()
     await expect(nodeRow(page, ids.a)).toHaveAttribute('data-collapsed', 'false')
     await expect(nodeRow(page, ids.b)).toHaveAttribute('data-collapsed', 'false')
@@ -487,7 +487,7 @@ test.describe('Wave 2: Duplicate, Templates, Mirrors, Links, Paste, Export/Impor
     await expect(nodeRow(page, ids.e)).toBeVisible()
   })
 
-  test('Sort Children A→Z via row menu, Z→A via More menu, persistence, and 1-step Undo', async ({ outlinerPage: page, seedTree }) => {
+  test('Sort Children A to Z via row menu, Z to A via More menu, persistence, and 1-step Undo', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       {
         key: 'tasks',

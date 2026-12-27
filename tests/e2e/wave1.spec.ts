@@ -67,7 +67,7 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     const checkbox2 = task2Row.getByTestId('todo-checkbox')
     await expect(checkbox2).toHaveAttribute('aria-checked', 'false')
 
-    // Click checkbox on task1 -> toggles completion cleanly
+    // Click checkbox on task1 to toggles completion cleanly
     await checkbox1.click()
     await expect(checkbox1).toHaveAttribute('aria-checked', 'true')
     await expect(task1Row).toHaveClass(/\bdone\b/)
@@ -113,7 +113,7 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('2.')
     await expect(nodeRow(page, ids.c).getByTestId('numbered-marker')).toHaveText('3.')
 
-    // Reorder: move b down -> order becomes a (1.), c (2.), b (3.)
+    // Reorder: move b down to order becomes a (1.), c (2.), b (3.)
     await setCaret(page, ids.b, 0)
     const moveDownKey = process.platform === 'darwin' ? 'Shift+Meta+ArrowDown' : 'Alt+Shift+ArrowDown'
     await page.keyboard.press(moveDownKey)
@@ -121,26 +121,26 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     await expect(nodeRow(page, ids.c).getByTestId('numbered-marker')).toHaveText('2.')
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('3.')
 
-    // Indent c under a -> a is 1., c restarts at 1., b updates to 2.
+    // Indent c under a to a is 1., c restarts at 1., b updates to 2.
     await setCaret(page, ids.c, 0)
     await page.keyboard.press('Tab')
     await expect(nodeRow(page, ids.a).getByTestId('numbered-marker')).toHaveText('1.')
     await expect(nodeRow(page, ids.c).getByTestId('numbered-marker')).toHaveText('1.')
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('2.')
 
-    // Outdent c back -> a (1.), c (2.), b (3.)
+    // Outdent c back to a (1.), c (2.), b (3.)
     await page.keyboard.press('Shift+Tab')
     await expect(nodeRow(page, ids.a).getByTestId('numbered-marker')).toHaveText('1.')
     await expect(nodeRow(page, ids.c).getByTestId('numbered-marker')).toHaveText('2.')
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('3.')
 
-    // Type break: convert middle item c to regular bullet -> a stays 1., b resets to 1.
+    // Type break: convert middle item c to regular bullet to a stays 1., b resets to 1.
     await page.keyboard.press(`Alt+${MOD}+Digit0`)
     await expect(nodeRow(page, ids.a).getByTestId('numbered-marker')).toHaveText('1.')
     await expect(nodeRow(page, ids.c).getByTestId('numbered-marker')).toHaveCount(0)
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('1.')
 
-    // Restore c to numbered -> 1., 2., 3., then complete c and hide completed -> a (1.), b (2.)
+    // Restore c to numbered to 1., 2., 3., then complete c and hide completed to a (1.), b (2.)
     await page.keyboard.press(`Alt+${MOD}+Digit9`)
     await expect(nodeRow(page, ids.b).getByTestId('numbered-marker')).toHaveText('3.')
     await page.keyboard.press(`${MOD}+Enter`)
@@ -322,16 +322,16 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     await expect(row.locator('[data-testid="rich-preview"] [data-text-color="red"]')).toHaveText('sales team')
     await expect(row.locator('[data-testid="rich-preview"] [data-highlight="green"]')).toHaveText('sales team')
 
-    // 2. Select "ship" and press Cmd/Ctrl+Shift+H -> applies last-used highlight color (green)
+    // 2. Select "ship" and press Cmd/Ctrl+Shift+H to applies last-used highlight color (green)
     await selectRange(page, ids.sample, 25, 29) // "ship"
     await page.keyboard.press(`${MOD}+Shift+KeyH`)
     await expect(row.locator('[data-testid="rich-preview"] [data-highlight="green"]').nth(1)).toHaveText('ship')
 
-    // Press Cmd/Ctrl+Shift+H again on "ship" -> toggles highlight off
+    // Press Cmd/Ctrl+Shift+H again on "ship" to toggles highlight off
     await page.keyboard.press(`${MOD}+Shift+KeyH`)
     await expect(row.locator('[data-testid="rich-preview"] [data-highlight="green"]')).toHaveCount(1)
 
-    // 3. Select "legacy" and press Cmd/Ctrl+Shift+X -> toggles strikethrough
+    // 3. Select "legacy" and press Cmd/Ctrl+Shift+X to toggles strikethrough
     await selectRange(page, ids.sample, 30, 36) // "legacy"
     await page.keyboard.press(`${MOD}+Shift+KeyX`)
     await expect(row.locator('[data-testid="rich-preview"] s')).toHaveText('legacy')
@@ -434,7 +434,7 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     const newTodoId = afterTodoRows[todoIdx + 1].placementId
     await expect(nodeRow(page, newTodoId)).toHaveAttribute('data-node-type', 'todo')
 
-    // Enter on empty todo -> reverts to regular list bullet (no extra row created)
+    // Enter on empty todo to reverts to regular list bullet (no extra row created)
     const rowCountBefore = afterTodoRows.length
     await page.keyboard.press('Enter')
     await expect(nodeRow(page, newTodoId)).not.toHaveAttribute('data-node-type', 'todo')
@@ -469,14 +469,14 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
     await expect.poll(async () => (await getVisibleTree(page)).length).toBe(countBeforeBs)
   })
 
-  test('Code block multi-select Opt+Cmd+6 and /code slash revert (GAP-04-01)', async ({ outlinerPage: page, seedTree }) => {
+  test('Code block multi-select Opt+Cmd+6 and /code slash revert', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       { key: 'l1', text: 'const x = 1' },
       { key: 'l2', text: 'const y = 2' },
       { key: 'l3', text: 'console.log(x + y)' },
     ])
 
-    // Multi-select all 3 rows and press Opt+Cmd+6 / Alt+Ctrl+6 -> combines into single code block
+    // Multi-select all 3 rows and press Opt+Cmd+6 / Alt+Ctrl+6 to combines into single code block
     await nodeRow(page, ids.l1).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
     await nodeRow(page, ids.l2).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
     await nodeRow(page, ids.l3).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
@@ -494,7 +494,7 @@ test.describe('Wave 1: Todos, Numbered Lists, Headings, Quotes, Dividers, Colors
       'console.log(x + y)',
     ])
 
-    // Re-combine via Alt+MOD+Digit6, then revert via node menu Bullet -> splits lines back into 3 bullets
+    // Re-combine via Alt+MOD+Digit6, then revert via node menu Bullet to splits lines back into 3 bullets
     await nodeRow(page, ids.l1).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
     await nodeRow(page, ids.l2).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
     await nodeRow(page, ids.l3).getByTestId('node-bullet').click({ modifiers: ['Alt'] })

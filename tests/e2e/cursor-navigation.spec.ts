@@ -15,10 +15,10 @@ const CURSOR_TREE = [
 ]
 
 test.describe('Workflowy Cursor Position & Cross-Node Navigation', () => {
-  test('Enter -> type B -> Tab and Shift+Tab keep cursor on B across depths 0->1, 1->2, 2->3 and empty B', async ({ outlinerPage: page, seedTree }) => {
+  test('Enter to type B to Tab and Shift+Tab keep cursor on B across depths 0 to 1, 1 to 2, 2 to 3 and empty B', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree(CURSOR_TREE)
 
-    // 1. Depth 1 -> Depth 2 (user-reported bug!): Enter on Depth 1 A, type B, press Tab
+    // 1. Depth 1 to Depth 2 (user-reported bug!): Enter on Depth 1 A, type B, press Tab
     await setCaret(page, ids.d1ItemA, 'end')
     await page.keyboard.press('Enter')
     await page.keyboard.type('Depth 2 B')
@@ -37,7 +37,7 @@ test.describe('Workflowy Cursor Position & Cross-Node Navigation', () => {
     await expect(nodeContent(page, d2PlacementId)).toHaveText('Depth 2 B!')
     await expect(nodeContent(page, ids.d1ItemA)).toHaveText('Depth 1 A')
 
-    // 2. Depth 2 -> Depth 3: Enter on Depth 2 B!, press Tab BEFORE typing, then type C
+    // 2. Depth 2 to Depth 3: Enter on Depth 2 B!, press Tab BEFORE typing, then type C
     await page.keyboard.press('Enter')
     await page.keyboard.press('Tab')
     await page.keyboard.type('Depth 3 C')
@@ -55,10 +55,10 @@ test.describe('Workflowy Cursor Position & Cross-Node Navigation', () => {
     await expect.poll(async () => (await getVisibleTree(page)).find(r => r.placementId === d3PlacementId)?.depth).toBe(2)
     await expectCaretAt(page, { placementId: d3PlacementId, offset: 5 })
 
-    // 4. Depth 1 -> Depth 2 with EMPTY B (Enter -> Tab -> type) stays in empty B
+    // 4. Depth 1 to Depth 2 with EMPTY B (Enter to Tab to type) stays in empty B
     await setCaret(page, ids.d1ItemA, 'end')
     // d1ItemA is now expanded with children, so Enter at end creates first child at depth 2;
-    // test Enter on Depth 3 C (which is at depth 2 now) -> Tab -> depth 3 -> Shift+Tab -> depth 2
+    // test Enter on Depth 3 C (which is at depth 2 now) to Tab to depth 3 to Shift+Tab to depth 2
     await setCaret(page, d3PlacementId, 'end')
     await page.keyboard.press('Enter')
     await page.keyboard.press('Tab')

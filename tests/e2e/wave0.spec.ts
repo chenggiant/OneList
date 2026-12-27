@@ -6,7 +6,7 @@ const zoomMod = process.platform === 'darwin' ? 'Meta' : 'Alt'
 const moveMod = process.platform === 'darwin' ? 'Meta+Shift' : 'Alt+Shift'
 
 test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
-  test('GAP-01-01: true Back and Forward visit history traverses stack and trims forward branch', async ({ outlinerPage: page, seedTree }) => {
+  test('true Back and Forward visit history traverses stack and trims forward branch', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       {
         key: 'alpha',
@@ -48,7 +48,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(root).toHaveAttribute('data-root-placement-id', ids.beta)
     await expect(fwdBtn).toBeDisabled()
 
-    // Back to Alpha, then zoom into Alpha Child -> trims Forward branch
+    // Back to Alpha, then zoom into Alpha Child to trims Forward branch
     await backBtn.click()
     await expect(root).toHaveAttribute('data-root-placement-id', ids.alpha)
     await expect(fwdBtn).toBeEnabled()
@@ -57,7 +57,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(root).toHaveAttribute('data-root-placement-id', ids.alphaChild)
     await expect(fwdBtn).toBeDisabled()
 
-    // Back -> Alpha -> Home
+    // Back to Alpha to Home
     await backBtn.click()
     await expect(root).toHaveAttribute('data-root-placement-id', ids.alpha)
     await backBtn.click()
@@ -65,7 +65,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(backBtn).toBeDisabled()
   })
 
-  test('GAP-01-02 / 03-11 / 05-14: keyboard nav, folding, sibling move, Cmd+O + hidden-completion toast, star & Cmd+;', async ({ outlinerPage: page, seedTree }) => {
+  test('keyboard nav, folding, sibling move, Cmd+O + hidden-completion toast, star & Cmd+;', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       {
         key: 'parent',
@@ -181,7 +181,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await page.keyboard.press('Escape')
   })
 
-  test('GAP-03-06: slash commands /h1 and /todo convert node types cleanly without marking todo completed', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('slash commands /h1 and /todo convert node types cleanly without marking todo completed', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const ids = await seedTree([
       { key: 'heading', text: 'Roadmap' },
       { key: 'todo', text: 'Buy milk' },
@@ -216,7 +216,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(nodeRow(page, ids.todo)).not.toHaveAttribute('data-node-type', 'todo')
   })
 
-  test('GAP-01-12: More menu opens SettingsModal and theme/font/density persist across reload', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('More menu opens SettingsModal and theme/font/density persist across reload', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     await seedTree([{ key: 'a', text: 'Settings item' }])
 
     // Import & Export remains accessible from the More menu and returns focus
@@ -227,7 +227,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(page.getByTestId('interchange-dialog')).toHaveCount(0)
     await expect(page.getByTestId('more-menu-button')).toBeFocused()
 
-    // Open More menu -> Settings
+    // Open More menu to Settings
     await page.getByTestId('more-menu-button').click()
     await expect(page.getByTestId('more-menu')).toBeVisible()
     await page.getByTestId('more-menu-settings').click()
@@ -254,7 +254,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(page.locator('html')).toHaveAttribute('data-density', 'compact')
   })
 
-  test('GAP-01-07: starred page rename and QuickJumpModal starred-first sorting beyond 25 matches', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('starred page rename and QuickJumpModal starred-first sorting beyond 25 matches', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const nodes = Array.from({ length: 30 }, (_, i) => ({
       key: `m${i + 1}`,
       text: `Meeting ${String(i + 1).padStart(2, '0')}`,
@@ -293,7 +293,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.m30)
   })
 
-  test('GAP-06-09: inline date suggestion accepts on Enter without splitting, and Escape+Enter splits normally', async ({ outlinerPage: page, seedTree }) => {
+  test('inline date suggestion accepts on Enter without splitting, and Escape+Enter splits normally', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       { key: 'a', text: '' },
       { key: 'b', text: '' },
@@ -319,7 +319,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(page.getByTestId('node-row')).toHaveCount(3)
   })
 
-  test('GAP-06-11: [[ remembers last linked parent across creations and reload', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('[[ remembers last linked parent across creations and reload', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const ids = await seedTree([
       { key: 'notes', text: 'Notes ' },
       { key: 'glossary', text: 'Glossary' },
@@ -349,7 +349,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await page.keyboard.press('Escape')
   })
 
-  test('GAP-05-09: Cmd/Ctrl+F focuses and selects search, Escape clears and returns focus to outline', async ({ outlinerPage: page, seedTree }) => {
+  test('Cmd/Ctrl+F focuses and selects search, Escape clears and returns focus to outline', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       { key: 'alpha', text: 'Alpha roadmap' },
       { key: 'beta', text: 'Beta notes' },
@@ -363,7 +363,7 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await page.keyboard.type('Alpha')
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([ids.alpha])
 
-    // Focus outline, press Cmd/Ctrl+F again -> focuses and selects existing query
+    // Focus outline, press Cmd/Ctrl+F again to focuses and selects existing query
     await setCaret(page, ids.alpha, 0)
     await page.keyboard.press(`${mod}+f`)
     await expect(searchInput).toBeFocused()

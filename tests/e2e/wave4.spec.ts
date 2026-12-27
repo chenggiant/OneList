@@ -11,8 +11,8 @@ const MINIMAL_PDF_BUFFER = Buffer.from(
   'utf-8',
 )
 
-test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts, Dates, Files & Multi-Pane', () => {
-  test('GAP-02-09 & GAP-06-13: Rich notes, zoomed page header, tag autocomplete in notes/header, and left-aligned tag color trigger', async ({
+test.describe('Wave 4, Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts, Dates, Files & Multi-Pane', () => {
+  test('Rich notes, zoomed page header, tag autocomplete in notes/header, and left-aligned tag color trigger', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -52,7 +52,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await toolbar.getByTestId('format-bold').click()
     await expect(nodeRow(page, ids.noteHost).getByTestId('note-preview').locator('b')).toHaveText('Review')
 
-    // Type space + URL + space inside note -> auto-links external URL
+    // Type space + URL + space inside note to auto-links external URL
     await noteEl.evaluate((el: HTMLTextAreaElement) => {
       el.focus()
       el.setSelectionRange(el.value.length, el.value.length)
@@ -63,14 +63,14 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
       'https://example.com/spec',
     )
 
-    // Type [[Target in note -> InternalLinkPicker inserts internal link
+    // Type [[Target in note to InternalLinkPicker inserts internal link
     await page.keyboard.type('[[Target')
     await expect(page.getByTestId('internal-link-picker')).toBeVisible()
     await page.keyboard.press('Enter')
     await expect(page.getByTestId('internal-link-picker')).toHaveCount(0)
     await expect(nodeRow(page, ids.noteHost).getByTestId('note-preview').locator('[data-testid="internal-link"]')).toBeVisible()
 
-    // Type #p in note -> EditorSuggestions autocomplete inserts #p1
+    // Type #p in note to EditorSuggestions autocomplete inserts #p1
     await page.keyboard.type(' #p')
     const suggestions = nodeRow(page, ids.noteHost).getByTestId('editor-suggestions')
     await expect(suggestions).toBeVisible()
@@ -86,7 +86,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(reloadedNotePreview.locator('[data-testid="internal-link"]')).toBeVisible()
     await expect(reloadedNotePreview.locator('[data-testid="inline-tag"]').first()).toHaveAttribute('data-tag-color', 'blue')
 
-    // 3. Zoom into noteHost -> Zoomed Page Header renders rich title & rich note with colored tag & SelectionToolbar
+    // 3. Zoom into noteHost to Zoomed Page Header renders rich title & rich note with colored tag & SelectionToolbar
     await nodeRow(page, ids.noteHost).getByTestId('node-bullet').click()
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.noteHost)
     const pageTitlePreview = page.getByTestId('page-title-preview')
@@ -115,7 +115,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(pageTitlePreview.locator('b')).toHaveText('Roadmap')
   })
 
-  test('GAP-05-06 & GAP-05-07: text:, highlight:, color:, has:link, has:video, and in:backlink: search operators', async ({
+  test('text:, highlight:, color:, has:link, has:video, and in:backlink: search operators', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -210,7 +210,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await search.fill('')
   })
 
-  test('GAP-01-03 & GAP-01-04: Sidebar Ctrl+L/Alt+L toggle, desktop reload persistence, mobile closed default, and inline hover + child creation', async ({
+  test('Sidebar Ctrl+L/Alt+L toggle, desktop reload persistence, mobile closed default, and inline hover + child creation', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -269,7 +269,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(page.locator('aside.wf-sidebar')).toHaveAttribute('aria-hidden', 'true')
   })
 
-  test('GAP-01-06: Drag-and-drop reordering of Starred entries persists across reload and JumpTo', async ({
+  test('Drag-and-drop reordering of Starred entries persists across reload and JumpTo', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -323,7 +323,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await page.keyboard.press('Escape')
   })
 
-  test('GAP-01-08: Custom JumpTo shortcuts via JumpTo hover, /shortcut slash command, and search-box button', async ({
+  test('Custom JumpTo shortcuts via JumpTo hover, /shortcut slash command, and search-box button', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -379,7 +379,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await page.getByTestId('shortcut-prompt-save').click()
     await expect(page.getByTestId('shortcut-prompt-modal')).toHaveCount(0)
 
-    // Reload, go Home, clear search, then trigger `urg` from JumpTo -> jumps to Work + #urgent
+    // Reload, go Home, clear search, then trigger `urg` from JumpTo to jumps to Work + #urgent
     await Promise.all([
       page.waitForResponse(r => r.url().includes('/api/shortcuts') && r.status() === 200),
       page.goto('/'),
@@ -395,7 +395,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(page.getByTestId('search-input')).toHaveValue('#urgent')
   })
 
-  test('GAP-06-07, GAP-06-08 & GAP-06-10: Date format live reformatting, Week Start Sunday/Monday sync, and Found Dates', async ({
+  test('Date format live reformatting, Week Start Sunday/Monday sync, and Found Dates', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -419,7 +419,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     const foundBody = (await foundRes.json()) as { dates: Array<{ placementId: string; date: string }> }
     expect(foundBody.dates.some(item => item.placementId === ids.d1 && item.date === '2026-12-25')).toBe(true)
 
-    // Switch Date Format via DatePicker Format dropdown to `ddd, MMM D, YYYY` -> live reformats to Fri, Dec 25, 2026
+    // Switch Date Format via DatePicker Format dropdown to `ddd, MMM D, YYYY` to live reformats to Fri, Dec 25, 2026
     await nodeRow(page, ids.d1).getByTestId('date-tag').click()
     await expect(page.getByTestId('date-picker')).toBeVisible()
     await expect(page.getByTestId('found-dates-list')).toContainText('Holiday')
@@ -433,7 +433,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([ids.d1])
     await page.getByTestId('search-clear').click()
 
-    // Open Settings -> switch Week Start to Monday -> verify DatePicker calendar headers switch to Mo..Su
+    // Open Settings to switch Week Start to Monday to verify DatePicker calendar headers switch to Mo..Su
     await page.getByTestId('more-menu-button').click()
     await page.getByTestId('more-menu-settings').click()
     await expect(page.getByTestId('setting-date-format')).toHaveValue('ddd, MMM D, YYYY')
@@ -452,7 +452,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.d1)
   })
 
-  test('GAP-02-08 & GAP-02-10: Inline PDF preview/fullscreen viewer and Default Image Thumbnail Size (Big/Small) + image menu Settings', async ({
+  test('Inline PDF preview/fullscreen viewer and Default Image Thumbnail Size (Big/Small) + image menu Settings', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -462,7 +462,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
       { key: 'smallImgRow', text: 'Compact Thumbnail' },
     ])
 
-    // 1. Upload valid PDF -> renders inline cover card -> clicking opens full-screen viewer modal with iframe
+    // 1. Upload valid PDF to renders inline cover card to clicking opens full-screen viewer modal with iframe
     const pdfRow = nodeRow(page, ids.pdfRow)
     await pdfRow.getByTestId('mirror-menu-button').click()
     const [pdfChooser] = await Promise.all([
@@ -494,7 +494,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await page.keyboard.press('Escape')
     await expect(pdfModal).toHaveCount(0)
 
-    // 2. Upload image with default Big thumbnail size -> open image menu -> Settings -> switch to Small
+    // 2. Upload image with default Big thumbnail size to open image menu to Settings to switch to Small
     const imgRow = nodeRow(page, ids.imgRow)
     await imgRow.getByTestId('mirror-menu-button').click()
     const [imgChooser] = await Promise.all([
@@ -515,7 +515,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await page.getByTestId('setting-image-thumbnail-size').selectOption('small')
     await page.keyboard.press('Escape')
 
-    // Upload a new image -> inherits Small (200px) default width & persists across reload
+    // Upload a new image to inherits Small (200px) default width & persists across reload
     const smallImgRow = nodeRow(page, ids.smallImgRow)
     await smallImgRow.getByTestId('mirror-menu-button').click()
     const [smallChooser] = await Promise.all([
@@ -534,7 +534,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(nodeRow(page, ids.smallImgRow).getByTestId('attachment-item').first()).toHaveAttribute('style', /200px/)
   })
 
-  test('GAP-01-09 & GAP-01-10: Multi-pane workspace, live synced editing, independent search, resize divider, shortcuts, and Alt+Click multi-select compatibility', async ({
+  test('Multi-pane workspace, live synced editing, independent search, resize divider, shortcuts, and Alt+Click multi-select compatibility', async ({
     outlinerPage: page,
     seedTree,
   }) => {
@@ -575,7 +575,7 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await expect(panes.nth(0)).toContainText('Project A')
     await panes.nth(1).getByTestId('search-clear').click()
 
-    // 4. Live synchronized editing: open Project A in Pane 2 via Shift+Alt+Click on node-bullet in Pane 1 -> edit Shared Task in Pane 2 -> Pane 1 updates live & caret stays in Pane 2
+    // 4. Live synchronized editing: open Project A in Pane 2 via Shift+Alt+Click on node-bullet in Pane 1 to edit Shared Task in Pane 2 to Pane 1 updates live & caret stays in Pane 2
     await panes.nth(1).getByTestId('pane-close-button').click()
     await expect(panes).toHaveCount(0) // back to single-pane mode
     await nodeRow(page, ids.projA).getByTestId('node-bullet').click({ modifiers: ['Shift', 'Alt'] })
@@ -609,14 +609,14 @@ test.describe('Wave 4 — Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts
     await page.keyboard.press('Control+1')
     await expect(panes.nth(0)).toHaveAttribute('data-pane-active', 'true')
 
-    // Focus Project B in Pane 1 and press Ctrl+Shift+2 -> Pane 2 navigates to Project B
+    // Focus Project B in Pane 1 and press Ctrl+Shift+2 to Pane 2 navigates to Project B
     const pane1ProjB = panes.nth(0).locator(`[data-testid="node-row"][data-placement-id="${ids.projB}"] [data-testid="node-content"]`)
     await pane1ProjB.click()
     await page.keyboard.press('Control+Shift+2')
     await expect(panes.nth(1)).toHaveAttribute('data-root-placement-id', ids.projB)
     await expect(panes.nth(1)).toHaveAttribute('data-pane-active', 'true')
 
-    // Close Pane 3 via pane-close-button, then close Pane 1 -> Pane 2 (Project B) becomes sole main view
+    // Close Pane 3 via pane-close-button, then close Pane 1 to Pane 2 (Project B) becomes sole main view
     await panes.nth(2).getByTestId('pane-close-button').click()
     await expect(panes).toHaveCount(2)
     await panes.nth(0).getByTestId('pane-close-button').click()

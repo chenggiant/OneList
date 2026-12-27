@@ -159,7 +159,7 @@ def test_delta_mode_matches_server_workspace_across_all_commands_and_undo_redo(m
             if p["nodeId"] == nids["a"] and p["parentPlacementId"] == pids["c"]
         )
 
-        # 9. movePlacement (move split child under Alpha — materializes under mirror too!)
+        # 9. movePlacement (move split child under Alpha, materializes under mirror too!)
         run({
             "op": "movePlacement",
             "placementId": split_pid,

@@ -32,7 +32,7 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
       bodyDecoration: 'underline',
     })
 
-    // Click #p1 directly -> filters without focusing search input, syncs ?q=, keeps inline board
+    // Click #p1 directly to filters without focusing search input, syncs ?q=, keeps inline board
     const search = page.getByTestId('search-input')
     await p1Tag.click()
     await expect(search).toHaveValue('#p1 ')
@@ -45,18 +45,18 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
     await expect(nodeContent(page, BOOTSTRAP_IDS.placements.cardA)).toHaveText('Card A: Drag to Doing #p1')
     await expect(nodeRow(page, BOOTSTRAP_IDS.placements.searchTarget)).toHaveCount(0)
 
-    // Click @alice while #p1 is active -> appends (AND filter)
+    // Click @alice while #p1 is active to appends (AND filter)
     await aliceTag.click()
     await expect(search).toHaveValue('#p1 @alice ')
     await expect(page.getByTestId('search-summary')).toContainText('1 Match')
     await expect(nodeRow(page, BOOTSTRAP_IDS.placements.completedTask)).toHaveCount(0)
 
-    // Click #p1 again -> toggles #p1 off, leaving @alice
+    // Click #p1 again to toggles #p1 off, leaving @alice
     await p1Tag.click()
     await expect(search).toHaveValue('@alice ')
     await expect(page.getByTestId('search-summary')).toContainText('1 Match')
 
-    // Click @alice again -> clears search completely
+    // Click @alice again to clears search completely
     await aliceTag.click()
     await expect(search).toHaveValue('')
     expect(new URL(page.url()).searchParams.get('q')).toBeNull()
@@ -85,7 +85,7 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
     const search = page.getByTestId('search-input')
     await search.focus()
 
-    // Bare '#' triggers frequency-ordered tag autocomplete (#p1 used 3x -> first)
+    // Bare '#' triggers frequency-ordered tag autocomplete (#p1 used 3x to first)
     await search.fill('#')
     await expect(page.getByTestId('search-suggestion')).toHaveText(['#p1', '#note-tag', '#p2'])
 
@@ -149,7 +149,7 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
       },
     ])
 
-    // 1. Colorize #wf blue via hover trigger -> BOTH instances of #wf sync globally & persist across reload
+    // 1. Colorize #wf blue via hover trigger to BOTH instances of #wf sync globally & persist across reload
     const wfTag1 = nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]')
     const wfTag2 = nodeRow(page, ids.existing).locator('[data-testid="inline-tag"][data-token="#wf"]')
     await wfTag1.hover()
@@ -169,7 +169,7 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
       'blue',
     )
 
-    // 2. Click #idea -> searches #idea; add #wf -> filters to Add WF Tables only
+    // 2. Click #idea to searches #idea; add #wf to filters to Add WF Tables only
     await nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#idea"]').click()
     await expect(page.getByTestId('search-input')).toHaveValue('#idea ')
     await expect(page.getByTestId('search-summary')).toContainText('2 Matches')
@@ -179,14 +179,14 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
     await expect(page.getByTestId('search-summary')).toContainText('1 Match')
     await expect(nodeRow(page, ids.otherIdea)).toHaveCount(0)
 
-    // 3. Star the multi-tag search -> appears in left sidebar Starred section
+    // 3. Star the multi-tag search to appears in left sidebar Starred section
     await page.getByTestId('star-search-button').click()
     await expect(page.getByTestId('star-search-button')).toHaveAttribute('aria-pressed', 'true')
     await page.getByRole('button', { name: 'Open sidebar' }).click()
     await expect(page.getByTestId('sidebar-starred')).toContainText('#idea #wf')
     await page.getByRole('button', { name: 'Close sidebar' }).click()
 
-    // 4. Edit inline inside search results: swap #idea -> #project, then press Escape to exit search
+    // 4. Edit inline inside search results: swap #idea to #project, then press Escape to exit search
     const tablesContent = nodeContent(page, ids.wfTables)
     await tablesContent.click()
     await page.keyboard.press('ControlOrMeta+a')
@@ -197,7 +197,7 @@ test.describe('Workflowy #tag and @mention behaviors', () => {
     await expect(page.getByTestId('search-input')).toHaveValue('')
     await expect(nodeRow(page, ids.otherIdea)).toBeVisible()
 
-    // 5. Search #project -> finds both Launch v2 and Add WF Tables; #wf keeps its blue color pill while #project is yellow-matched
+    // 5. Search #project to finds both Launch v2 and Add WF Tables; #wf keeps its blue color pill while #project is yellow-matched
     await nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#project"]').click()
     await expect(page.getByTestId('search-summary')).toContainText('2 Matches')
     await expect(nodeRow(page, ids.wfTables).locator('[data-testid="inline-tag"][data-token="#wf"]')).toHaveAttribute(

@@ -145,7 +145,7 @@ def test_api_marks_persistence_split_merge_undo_and_opml_roundtrip(monkeypatch, 
         assert rich_node["text"]["marks"] == text_marks
         assert rich_node["note"]["marks"] == note_marks
 
-        # Plain text export preserves literal \n newlines in multi-line code blocks (GAP-04-02)
+        # Plain text export preserves literal \n newlines in multi-line code blocks
         plain = client.get("/api/export/plain").text
         assert "```\ndef greet():\n    return 42\n```" in plain
 

@@ -1,7 +1,7 @@
 import { test, expect } from './fixtures/outliner.fixture'
 import { getVisibleTree, nodeContent, nodeRow, setCaret } from './helpers/caret'
 
-test.describe('The Basics of Workflowy — End-to-End Parity', () => {
+test.describe('The Basics of Workflowy, End-to-End Parity', () => {
   test('multi-line paste creates separate and indented bullets', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([{ key: 'empty', text: '' }])
     const content = nodeContent(page, ids.empty)
@@ -67,19 +67,19 @@ test.describe('The Basics of Workflowy — End-to-End Parity', () => {
       { key: 'project', text: 'Project', children: [{ key: 'col', text: 'Todo', children: [{ key: 'card', text: 'Ship' }] }] },
     ])
 
-    // Bullet menu -> Complete on t1
+    // Bullet menu to Complete on t1
     const t1Row = nodeRow(page, ids.t1)
     await t1Row.getByTestId('mirror-menu-button').click()
     await t1Row.getByTestId('row-menu-complete').click()
     await expect(t1Row).toHaveClass(/done/)
 
-    // Bullet menu -> Turn into Board on Project
+    // Bullet menu to Turn into Board on Project
     const projRow = nodeRow(page, ids.project)
     await projRow.getByTestId('mirror-menu-button').click()
     await projRow.getByTestId('row-menu-layout').click()
     await expect(page.locator('.inline-board')).toBeVisible()
 
-    // Slash menu -> /move moves t1 into Links
+    // Slash menu to /move moves t1 into Links
     await setCaret(page, ids.t1, 'end')
     await page.keyboard.type(' /mov')
     await expect(page.getByTestId('slash-menu')).toBeVisible()
@@ -168,7 +168,7 @@ test.describe('The Basics of Workflowy — End-to-End Parity', () => {
     const linkBtn = page.getByTestId('format-link')
     await expect(boldBtn).toHaveAttribute('aria-pressed', 'false')
 
-    // Click Bold -> live preview stays visible (opacity: 1) while focused and button becomes active
+    // Click Bold to live preview stays visible (opacity: 1) while focused and button becomes active
     await boldBtn.click()
     await expect(boldBtn).toHaveAttribute('aria-pressed', 'true')
     await expect(boldBtn).toHaveClass(/active/)
@@ -178,7 +178,7 @@ test.describe('The Basics of Workflowy — End-to-End Parity', () => {
     expect(opacity).toBe('1')
     await expect(preview.locator('b')).toHaveText('rich')
 
-    // Click Italic -> both active
+    // Click Italic to both active
     await italicBtn.click()
     await expect(italicBtn).toHaveAttribute('aria-pressed', 'true')
     await expect(preview.locator('i')).toHaveText('rich')
@@ -192,7 +192,7 @@ test.describe('The Basics of Workflowy — End-to-End Parity', () => {
     await urlInput.press('Enter')
     await expect(preview.locator('a.external-link')).toHaveAttribute('href', 'https://workflowy.com')
 
-    // Re-select "rich" and open Link -> pre-fills existing URL and Unlink removes link
+    // Re-select "rich" and open Link to pre-fills existing URL and Unlink removes link
     await content.evaluate(el => {
       const htmlEl = el as HTMLElement
       htmlEl.focus()

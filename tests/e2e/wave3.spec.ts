@@ -24,7 +24,7 @@ async function boardColumnTitles(page: Page): Promise<string[]> {
 }
 
 test.describe('Wave 3: Boards Parity', () => {
-  test('GAP-04-05: Board column drag-reorder with vertical drop bar, card retention, reload & undo', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('Board column drag-reorder with vertical drop bar, card retention, reload & undo', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const ids = await seedTree([
       {
         key: 'board',
@@ -68,7 +68,7 @@ test.describe('Wave 3: Boards Parity', () => {
       page.locator(`.board-column[data-board-placement-id="${ids.todo}"] [data-placement-id="${ids.task1}"]`),
     ).toHaveCount(1)
 
-    // Switch back to List -> list order matches reordered columns
+    // Switch back to List to list order matches reordered columns
     await page.getByRole('button', { name: 'List', exact: true }).click()
     await expect(page.locator('.outline')).not.toHaveClass(/board/)
     const listRows = await getVisibleTree(page)
@@ -94,7 +94,7 @@ test.describe('Wave 3: Boards Parity', () => {
     await expect.poll(() => boardColumnTitles(page)).toEqual(['Doing', 'Done', 'Todo'])
   })
 
-  test('GAP-04-06: Board column resizing persists across reload, undoes, and double-click resets', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('Board column resizing persists across reload, undoes, and double-click resets', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     const ids = await seedTree([
       {
         key: 'board',
@@ -148,7 +148,7 @@ test.describe('Wave 3: Boards Parity', () => {
     await expect.poll(async () => Math.abs((await todoCol.boundingBox())!.width - 310)).toBeLessThanOrEqual(6)
   })
 
-  test('GAP-04-07: Board right-side hover bullet zooms & drags cards/columns + horizontal board auto-scroll', async ({ outlinerPage: page, seedTree }) => {
+  test('Board right-side hover bullet zooms & drags cards/columns + horizontal board auto-scroll', async ({ outlinerPage: page, seedTree }) => {
     const ids = await seedTree([
       {
         key: 'board',
@@ -167,7 +167,7 @@ test.describe('Wave 3: Boards Parity', () => {
 
     await openBoardPage(page, ids.board)
 
-    // Hover card -> right-side node-bullet visible & click zooms in
+    // Hover card to right-side node-bullet visible & click zooms in
     const cardRow = nodeRow(page, ids.cardA)
     await cardRow.hover()
     const cardBullet = cardRow.getByTestId('node-bullet')
@@ -179,7 +179,7 @@ test.describe('Wave 3: Boards Parity', () => {
     await page.getByTestId('breadcrumb-item').nth(1).click()
     await expect(page.locator('.outline')).toHaveClass(/board/)
 
-    // Pointer-drag Card A's node-bullet to Col 2 -> moves card without zooming
+    // Pointer-drag Card A's node-bullet to Col 2 to moves card without zooming
     const col2 = page.locator(`.board-column[data-board-placement-id="${ids.col2}"]`)
     await cardRow.hover()
     const bulletBox = (await cardBullet.boundingBox())!
@@ -213,7 +213,7 @@ test.describe('Wave 3: Boards Parity', () => {
     await page.mouse.up()
   })
 
-  test('GAP-04-08: Empty board column "Untitled" placeholder & Home root Board layout toggle', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
+  test('Empty board column "Untitled" placeholder and Home root Board layout toggle', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     await seedTree([
       { key: 'homeA', text: 'Backlog', children: [{ key: 'h1', text: 'Item 1' }] },
       { key: 'homeB', text: 'Active', children: [{ key: 'h2', text: 'Item 2' }] },
@@ -229,7 +229,7 @@ test.describe('Wave 3: Boards Parity', () => {
     await expect(page.locator('.outline')).toHaveClass(/board/)
     await expect(page.locator('.board-column')).toHaveCount(2)
 
-    // Add empty column -> shows CSS "Untitled" placeholder while node-content text stays ""
+    // Add empty column to shows CSS "Untitled" placeholder while node-content text stays ""
     await page.getByTestId('add-column').click()
     await expect(page.locator('.board-column')).toHaveCount(3)
     const newCol = page.locator('.board-column').last()

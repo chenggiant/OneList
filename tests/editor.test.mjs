@@ -233,7 +233,7 @@ test('splitRichText drops split atomic marks while keeping intact atomic marks a
       { kind: 'mention', start: 32, end: 36, value: 'bob' },
     ],
   }
-  // Split inside the date mark (offset 10 -> "Meet 2026-" | "12-25 [[Target]] #tag @bob")
+  // Split inside the date mark (offset 10 to "Meet 2026-" | "12-25 [[Target]] #tag @bob")
   const [leftDate, rightDate] = splitRichText(doc, 10)
   assert.equal(leftDate.marks.some(m => m.kind === 'date'), false)
   assert.equal(rightDate.marks.some(m => m.kind === 'date'), false)

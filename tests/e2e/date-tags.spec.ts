@@ -16,7 +16,7 @@ test.describe('Workflowy Date Tags (YYYY-MM-DD default) & Date Search', () => {
     ])
     const today = todayIso()
 
-    // 1. Type `Meet today` -> suggestion popup shows today's YYYY-MM-DD -> press Tab to accept
+    // 1. Type `Meet today` to suggestion popup shows today's YYYY-MM-DD to press Tab to accept
     await setCaret(page, ids.a, 0)
     await page.keyboard.type('Meet today')
     const suggest = page.getByTestId('date-suggestion-popup')
@@ -29,7 +29,7 @@ test.describe('Workflowy Date Tags (YYYY-MM-DD default) & Date Search', () => {
     await expect(tagA).toHaveText(today)
     await expect(tagA).toHaveAttribute('data-date', today)
 
-    // 2. Type ISO date `Ship 2026-12-25` -> accept via Tab
+    // 2. Type ISO date `Ship 2026-12-25` to accept via Tab
     await setCaret(page, ids.b, 0)
     await page.keyboard.type('Ship 2026-12-25')
     await expect(suggest).toBeVisible()
@@ -75,7 +75,7 @@ test.describe('Workflowy Date Tags (YYYY-MM-DD default) & Date Search', () => {
     const tagA = nodeRow(page, ids.a).getByTestId('date-tag')
     await expect(tagA).toHaveText('2026-12-24')
 
-    // 2. Click existing date tag -> opens Date Picker -> enable Range -> type range & confirm
+    // 2. Click existing date tag to opens Date Picker to enable Range to type range & confirm
     await tagA.click()
     await expect(picker).toBeVisible()
     await page.getByTestId('date-picker-range-toggle').click()

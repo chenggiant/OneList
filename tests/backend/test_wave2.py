@@ -40,9 +40,7 @@ def _children_placements(workspace, parent_placement_id):
     return kids
 
 
-# ---------------------------------------------------------------------------
-# 1. GAP-05-03 — duplicatePlacement
-# ---------------------------------------------------------------------------
+# 1., duplicatePlacement
 
 
 def test_duplicate_placement_deep_clone_position_backlinks_batch_and_undo(monkeypatch, tmp_path):
@@ -236,9 +234,7 @@ def test_duplicate_placement_deep_clone_position_backlinks_batch_and_undo(monkey
         }).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 2. GAP-06-01 & GAP-06-03 — instantiateTemplate
-# ---------------------------------------------------------------------------
+# 2. &, instantiateTemplate
 
 
 def test_instantiate_template_strips_tag_expands_all_variables_preserves_marks_and_undo(monkeypatch, tmp_path):
@@ -269,7 +265,7 @@ def test_instantiate_template_strips_tag_expands_all_variables_preserves_marks_a
 
         # Add bold mark around "Standup" (after emoji 🏕 which is 2 UTF-16 code units!) and tag mark on #Template
         # "🏕 Standup {{ today }} #Template"
-        #  0..2='🏕', 2=' ', 3..10='Standup', 10=' ', 11..22='{{ today }}', 22=' ', 23..32='#Template'
+        # 0..2='🏕', 2=' ', 3..10='Standup', 10=' ', 11..22='{{ today }}', 22=' ', 23..32='#Template'
         assert client.post("/api/commands", json={
             "op": "editText",
             "nodeId": nids["tpl"],
@@ -388,9 +384,7 @@ def test_instantiate_template_strips_tag_expands_all_variables_preserves_marks_a
         }).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 3. GAP-05-08 — sortChildren
-# ---------------------------------------------------------------------------
+# 3., sortChildren
 
 
 def test_sort_children_all_modes_mirrored_parent_batch_and_undo(monkeypatch, tmp_path):
@@ -455,7 +449,7 @@ def test_sort_children_all_modes_mirrored_parent_batch_and_undo(monkeypatch, tmp
         original_order = _children_texts(client.get("/api/workspace").json(), pids["parent"])
         assert original_order == ["Zebra 2026-12-30", "alpha", "Beta 2026-12-10", "Delta"]
 
-        # 1. A -> Z
+        # 1. A to Z
         assert client.post("/api/commands", json={
             "op": "sortChildren", "parentPlacementId": pids["parent"], "sortBy": "az",
         }).is_success
@@ -473,12 +467,12 @@ def test_sort_children_all_modes_mirrored_parent_batch_and_undo(monkeypatch, tmp
         assert _children_texts(ws_undone, pids["parent"]) == original_order
         assert _children_texts(ws_undone, mirror_parent_pid) == original_order
 
-        # Redo restores A -> Z cleanly
+        # Redo restores A to Z cleanly
         assert client.post("/api/history/redo").is_success
         _check_graph(db_path)
         assert _children_texts(client.get("/api/workspace").json(), pids["parent"]) == expected_az
 
-        # 2. Z -> A
+        # 2. Z to A
         assert client.post("/api/commands", json={
             "op": "sortChildren", "parentPlacementId": pids["parent"], "sortBy": "za",
         }).is_success
@@ -536,9 +530,7 @@ def test_sort_children_all_modes_mirrored_parent_batch_and_undo(monkeypatch, tmp
         }).status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# 4. GAP-05-05 — Scoped Export (OPML, Markdown, Plain, HTML) & Markdown / OPML Append Import
-# ---------------------------------------------------------------------------
+# 4., Scoped Export (OPML, Markdown, Plain, HTML) & Markdown / OPML Append Import
 
 
 def test_scoped_export_all_formats_and_direct_db_helpers(monkeypatch, tmp_path):
@@ -785,9 +777,7 @@ def test_import_markdown_clean_append_inline_marks_and_undo(monkeypatch, tmp_pat
         assert len(client.get("/api/workspace").json()["nodes"]) == len(ws["nodes"])
 
 
-# ---------------------------------------------------------------------------
-# 5. GAP-06-12 — Index note_json links in backend/backlinks.py
-# ---------------------------------------------------------------------------
+# 5., Index note_json links in backend/backlinks.py
 
 
 def test_backlinks_index_note_json_title_links_references_undo_rebuild_all_and_opml(monkeypatch, tmp_path):
@@ -823,7 +813,7 @@ def test_backlinks_index_note_json_title_links_references_undo_rebuild_all_and_o
         assert road_links[0]["source_node_id"] == nids["src"]
         assert road_links[0]["display_text"] == "Roadmap"
 
-        # Now ALSO link to Architecture from src's TEXT — both text and note backlinks coexist!
+        # Now ALSO link to Architecture from src's TEXT, both text and note backlinks coexist!
         assert client.post("/api/commands", json={
             "op": "editText",
             "nodeId": nids["src"],

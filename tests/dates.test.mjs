@@ -165,7 +165,7 @@ test('semantic date search matches Workflowy behavior for months, month+day, yea
     edges: [],
   }
 
-  // Months (semantic — matches date tags even when rendered as YYYY-MM-DD, skips plain text T5)
+  // Months (semantic, matches date tags even when rendered as YYYY-MM-DD, skips plain text T5)
   assert.deepEqual([...searchRows(workspace, 'home', 'Dec', { now: NOW }).hits], ['p1', 'p2', 'p4'])
   assert.deepEqual([...searchRows(workspace, 'home', 'December', { now: NOW }).hits], ['p1', 'p2', 'p4'])
   assert.deepEqual([...searchRows(workspace, 'home', 'Jan', { now: NOW }).hits], ['p3', 'p4'])
@@ -221,7 +221,7 @@ test('semantic date search matches Workflowy behavior for months, month+day, yea
   assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 12), true)
   assert.equal(dateRangeHasMonth('2026-12-28', '2027-01-02', 1), true)
 
-  // 3-token & `to` bare date ranges (GAP-05-09)
+  // 3-token & `to` bare date ranges
   const toQuery = parseQuery('Dec 1 to Dec 10', NOW)
   assert.equal(toQuery.tokens.length, 1)
   assert.deepEqual(toQuery.dateFilters, [{ op: 'range', start: '2026-12-01', end: '2026-12-10' }])
@@ -248,7 +248,7 @@ test('semantic date search matches Workflowy behavior for months, month+day, yea
 })
 
 test('custom date formats and weekStart preference (sunday vs monday) sync across formatting, calendar, and search', () => {
-  // Custom date format presets (GAP-06-07)
+  // Custom date format presets
   assert.equal(formatDateWithPattern('2026-12-25'), '2026-12-25')
   assert.equal(formatDateWithPattern('2026-12-25', 'YYYY-MM-DD'), '2026-12-25')
   assert.equal(formatDateWithPattern('2026-12-25', 'MMM D, YYYY'), 'Dec 25, 2026')
@@ -260,7 +260,7 @@ test('custom date formats and weekStart preference (sunday vs monday) sync acros
     'Dec 25, 2026 - Dec 30, 2026',
   )
 
-  // Week start preference (GAP-06-08): Sunday 2026-12-27
+  // Week start preference: Sunday 2026-12-27
   const sundayAnchor = new Date(2026, 11, 27)
   assert.deepEqual(weekdayHeaders('sunday'), ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'])
   assert.deepEqual(weekdayHeaders('monday'), ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'])

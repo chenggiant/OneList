@@ -14,7 +14,7 @@ test.describe('Workflowy Code Blocks & Inline Code', () => {
     const ids = await seedTree(CODE_TREE)
     await setCaret(page, ids.empty, 0)
 
-    // 1. Type triple backticks on empty bullet -> converts to code block
+    // 1. Type triple backticks on empty bullet to converts to code block
     await page.keyboard.type('```')
     const codeRow = nodeRow(page, ids.empty)
     await expect(codeRow).toHaveAttribute('data-node-type', 'code-block')
@@ -31,7 +31,7 @@ test.describe('Workflowy Code Blocks & Inline Code', () => {
     await expect(nodeContent(page, ids.empty)).toHaveText('function greet() {\n  return "hi"\n}')
     await expect(codeRow.getByTestId('code-block-copy')).toBeAttached()
 
-    // 3. Press Enter three times at end -> leaves code block and creates a normal sibling bullet below
+    // 3. Press Enter three times at end to leaves code block and creates a normal sibling bullet below
     await page.keyboard.press('Enter')
     await page.keyboard.press('Enter')
     await page.keyboard.press('Enter')

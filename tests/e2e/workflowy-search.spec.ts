@@ -94,12 +94,12 @@ test.describe('Workflowy Search behaviors', () => {
     await page.locator(`[data-placement-id="${ids.ideas}"] [data-testid="node-bullet"]`).click()
     await expect(page.locator('h1.wf-page-title')).toHaveText('Ideas')
 
-    // Search #wf inside Ideas — only ideaA should appear, not Projects/seo or launch
+    // Search #wf inside Ideas, only ideaA should appear, not Projects/seo or launch
     const searchInput = page.getByTestId('search-input')
     await searchInput.fill('#wf')
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([ids.ideaA])
 
-    // Zoom back to Home while keeping query — matches across full outline
+    // Zoom back to Home while keeping query, matches across full outline
     await page.locator('[data-testid="breadcrumb-item"]').first().click()
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([
       ids.projects,

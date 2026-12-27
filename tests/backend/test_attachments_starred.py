@@ -107,7 +107,7 @@ def test_starred_crud_and_all_backlinks_endpoint(monkeypatch, tmp_path):
         source_node = ids["nodeIds"]["source"]
         target_placement = ids["placementIds"]["target"]
 
-        # Create a reference mark from source -> target
+        # Create a reference mark from source to target
         edit = client.post(
             "/api/commands",
             json={

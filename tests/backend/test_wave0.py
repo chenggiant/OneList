@@ -1,4 +1,4 @@
-"""Wave 0 backend tests covering GAP-03-01, GAP-05-02, GAP-01-12, GAP-05-01, GAP-05-09, and GAP-06-09."""
+"""Wave 0 backend tests for layout modes, timestamp search, settings, search parity, and date expressions."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from backend.graph import LAYOUT_MODES
 from backend.migration import connect_database
 from backend.search import parse_query, search_workspace, tokenize_query
 
-ALL_12_MODES = (
+ALL_LAYOUT_MODES = (
     "list",
     "numbered",
     "todo",
@@ -40,13 +40,11 @@ def open_client(monkeypatch, tmp_path: Path, name: str = "wave0.sqlite3") -> tup
     return TestClient(backend_app.app), db_path
 
 
-# ---------------------------------------------------------------------------
-# Deliverable 1: GAP-03-01 — 12 LayoutModes, undo/redo, OPML, migration
-# ---------------------------------------------------------------------------
+# Deliverable 1: 11 layout modes, undo and redo, OPML, and migration
 
 
 def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeypatch, tmp_path):
-    assert LAYOUT_MODES == frozenset(ALL_12_MODES)
+    assert LAYOUT_MODES == frozenset(ALL_LAYOUT_MODES)
     client, _ = open_client(monkeypatch, tmp_path, "layout12.sqlite3")
     delta_headers = {"X-LoomTree-Response": "delta"}
 
@@ -54,7 +52,7 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
         assert client.post("/api/test/reset").is_success
         seed = client.post(
             "/api/test/seed",
-            json={"nodes": [{"key": f"n{i}", "text": f"Node {mode}"} for i, mode in enumerate(ALL_12_MODES)]},
+            json={"nodes": [{"key": f"n{i}", "text": f"Node {mode}"} for i, mode in enumerate(ALL_LAYOUT_MODES)]},
         ).json()
         nids = seed["nodeIds"]
         pids = seed["placementIds"]
@@ -86,8 +84,8 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
             },
         ).status_code == 400
 
-        # Set each node to its respective mode (cycling through all 12 modes)
-        for i, mode in enumerate(ALL_12_MODES):
+        # Set each node to its respective mode across all 11 layout modes
+        for i, mode in enumerate(ALL_LAYOUT_MODES):
             resp = client.post(
                 "/api/commands",
                 json={"op": "setLayoutMode", "nodeId": nids[f"n{i}"], "layoutMode": mode},
@@ -166,12 +164,12 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
         assert client.get("/api/workspace").json() == ws_batch
         assert client.post("/api/history/undo", headers=delta_headers).is_success
 
-        # Full OPML round-trip across all 12 modes
+        # Full OPML round-trip across all 11 layout modes
         before_opml = client.get("/api/workspace").json()
         opml_resp = client.get("/api/export/opml")
         assert opml_resp.status_code == 200
         opml_text = opml_resp.text
-        for mode in ALL_12_MODES:
+        for mode in ALL_LAYOUT_MODES:
             if mode != "list":
                 assert f'_loomtree_layout_mode="{mode}"' in opml_text
 
@@ -235,7 +233,7 @@ def test_migration_removes_legacy_layout_mode_check_constraint_without_data_loss
     db.commit()
     db.close()
 
-    # Re-open with connect_database(run_migrations=True) — should rebuild nodes cleanly without data loss
+    # Re-open with connect_database(run_migrations=True), should rebuild nodes cleanly without data loss
     migrated = connect_database(db_path, run_migrations=True)
     try:
         row = migrated.execute("SELECT id, layout_mode, created_at FROM nodes WHERE id = 'n1'").fetchone()
@@ -243,17 +241,15 @@ def test_migration_removes_legacy_layout_mode_check_constraint_without_data_loss
         assert row["layout_mode"] == "board"
         assert row["created_at"] == ts
         assert migrated.execute("SELECT id FROM placements WHERE id = 'p1'").fetchone() is not None
-        # All 12 modes are now accepted
-        for mode in ALL_12_MODES:
+        # All 11 layout modes are now accepted
+        for mode in ALL_LAYOUT_MODES:
             migrated.execute("UPDATE nodes SET layout_mode = ? WHERE id = 'n1'", (mode,))
         migrated.commit()
     finally:
         migrated.close()
 
 
-# ---------------------------------------------------------------------------
-# Deliverable 2: GAP-05-02 — createdAt/updatedAt DTOs & timestamp search
-# ---------------------------------------------------------------------------
+# Deliverable 2: createdAt and updatedAt DTOs and timestamp search
 
 
 def test_node_dtos_expose_created_and_updated_timestamps_and_preserve_on_undo(monkeypatch, tmp_path):
@@ -419,9 +415,7 @@ def test_timestamp_search_operators_relative_named_dates_ranges_and_negation(mon
         assert resp.json()["hits"] == [pids["yesterday_node"]]
 
 
-# ---------------------------------------------------------------------------
-# Deliverable 3: GAP-01-12 — Persisted /api/settings key-value store
-# ---------------------------------------------------------------------------
+# Deliverable 3: Persisted /api/settings key-value store
 
 
 def test_settings_api_persistence_validation_and_reset(monkeypatch, tmp_path):
@@ -526,9 +520,7 @@ def test_migration_adds_settings_table_to_existing_db_without_data_loss(tmp_path
         upgraded.close()
 
 
-# ---------------------------------------------------------------------------
-# Deliverable 4: GAP-05-01 & GAP-05-09 — Search parity & tokenization
-# ---------------------------------------------------------------------------
+# Deliverable 4: Search parity and tokenization
 
 
 def test_word_prefix_vs_quoted_substring_and_quoted_operator_tokenization(monkeypatch, tmp_path):
@@ -678,13 +670,11 @@ def test_word_prefix_vs_quoted_substring_and_quoted_operator_tokenization(monkey
         assert client.get("/api/search", params={"q": "今天"}).json()["hits"] == [pids["cjk"]]
 
 
-# ---------------------------------------------------------------------------
-# Deliverable 5: GAP-06-09 — backend/dates.py `next <weekday>` parity
-# ---------------------------------------------------------------------------
+# Deliverable 5: backend/dates.py `next <weekday>` parity
 
 
 def test_dates_next_weekday_matches_frontend_across_all_49_combinations():
-    # Specific regression from GAP-06-09: Saturday 2026-12-26 -> "next sunday" == 2027-01-03 (+8 days, not tomorrow)
+    # Regression: Saturday 2026-12-26 with "next sunday" resolves to 2027-01-03 (+8 days, not tomorrow).
     sat = date(2026, 12, 26)
     assert parse_single_date_expression("next sunday", sat) == ("2027-01-03", "2027-01-03")
     assert parse_single_date_expression("next sun", sat) == ("2027-01-03", "2027-01-03")

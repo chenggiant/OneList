@@ -40,18 +40,18 @@ def _table_matrix(workspace, table_placement_id):
     return matrix
 
 
-def _seed_sample_table(client):
+def _seed_sample_board(client):
     ids = client.post(
         "/api/test/seed",
         json={
             "nodes": [
                 {
                     "key": "tbl",
-                    "text": "Gear Table",
+                    "text": "Gear Board",
                     "children": [
                         {
                             "key": "hdr",
-                            "text": "Header",
+                            "text": "Columns",
                             "children": [
                                 {"key": "h0", "text": "Category"},
                                 {"key": "h1", "text": "Item"},
@@ -88,9 +88,7 @@ def _seed_sample_table(client):
     return ids["placementIds"], ids["nodeIds"]
 
 
-# ---------------------------------------------------------------------------
-# 1. GAP-04-06 / GAP-04-12 — Persisted columnWidth & setColumnWidth command
-# ---------------------------------------------------------------------------
+# 1. /, Persisted columnWidth & setColumnWidth command
 
 
 def test_set_column_width_standalone_batch_delta_undo_redo_and_validation(monkeypatch, tmp_path):
@@ -261,16 +259,14 @@ def test_migration_adds_column_width_to_existing_db_without_data_loss(tmp_path):
         migrated.close()
 
 
-# ---------------------------------------------------------------------------
 # 2. OPML round-trip of columnWidth and layoutMode: 'table'
-# ---------------------------------------------------------------------------
 
 
 def test_column_width_opml_round_trip_and_validation(monkeypatch, tmp_path):
     client, db_path = open_client(monkeypatch, tmp_path, "opml_w3.sqlite3")
     with client:
         assert client.post("/api/test/reset").is_success
-        pids, nids = _seed_sample_table(client)
+        pids, nids = _seed_sample_board(client)
         assert client.post(
             "/api/commands",
             json={"op": "setColumnWidth", "nodeId": nids["h0"], "width": 160},
@@ -338,9 +334,7 @@ def test_column_width_opml_round_trip_and_validation(monkeypatch, tmp_path):
         _check_graph(db_path)
 
 
-# ---------------------------------------------------------------------------
 # 3. Search operator is:board & homeLayoutMode setting
-# ---------------------------------------------------------------------------
 
 
 def test_search_is_board_and_home_layout_setting(monkeypatch, tmp_path):

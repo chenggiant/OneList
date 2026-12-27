@@ -1,4 +1,4 @@
-"""Tests for the local public REST API (/api/v1/*) and optional Bearer auth (GAP-01-16)."""
+"""Tests for the local public REST API (/api/v1/*) and optional Bearer auth."""
 
 from __future__ import annotations
 
@@ -154,7 +154,7 @@ def test_public_api_bearer_auth(monkeypatch, tmp_path):
     with open_client(monkeypatch, tmp_path, api_key="top-secret-token") as client:
         assert client.post("/api/test/reset").is_success
 
-        # Missing or wrong Bearer token -> 401 across all /api/v1/* endpoints
+        # Missing or wrong Bearer token to 401 across all /api/v1/* endpoints
         assert client.get("/api/v1/nodes").status_code == 401
         assert client.post("/api/v1/nodes", json={"text": "Nope"}).status_code == 401
         assert client.get("/api/v1/search?q=test").status_code == 401
