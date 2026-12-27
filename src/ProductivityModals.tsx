@@ -1058,7 +1058,6 @@ export type SlashCommandId =
   | 'quote'
   | 'divider'
   | 'board'
-  | 'table'
   | 'codeBlock'
   | 'date'
   | 'note'
@@ -1079,7 +1078,6 @@ export type SlashCommandItem = {
 export function slashCommandsFor(query: string, node: Node | undefined): SlashCommandItem[] {
   const isDone = Boolean(node?.completedAt)
   const isBoard = node?.layoutMode === 'board'
-  const isTable = node?.layoutMode === 'table'
   const isCode = node?.layoutMode === 'code'
   const all: SlashCommandItem[] = [
     {
@@ -1200,13 +1198,6 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['board', 'kanban', 'layout', 'turn', ...(isBoard ? ['list'] : [])],
       icon: isBoard ? 'list' : 'board',
       testId: 'slash-board',
-    },
-    {
-      id: 'table',
-      label: isTable ? 'Turn into List' : 'Turn into Table',
-      keywords: ['table', 'grid', 'spreadsheet', 'layout', 'turn', ...(isTable ? ['list'] : [])],
-      icon: isTable ? 'list' : 'layers',
-      testId: 'slash-table',
     },
     {
       id: 'codeBlock',

@@ -1,35 +1,55 @@
 feature,area,priority,original,clone,notes
-Infinite hierarchy,tree,must,yes,yes,Separate nodes child edges and nested placements with stable placement IDs
-Collapse and expand,tree,must,yes,yes,Collapsed state belongs to placement
-Zoom and breadcrumbs,navigation,must,yes,yes,Root placement drives zoom and breadcrumbs follow placement parent chain
-Enter split behavior,keyboard,must,yes,yes,splitPlacement command with caret restore and history
-Tab and Shift+Tab,keyboard,must,yes,yes,Indent and outdent placement subtree through movePlacement
-Arrow caret navigation,keyboard,must,yes,yes,Visible placement traversal preserves horizontal caret goal
-Note editing,editor,must,yes,yes,Shift+Enter toggles note editor and edits use history
-Completion state,editor,must,yes,yes,Cmd/Ctrl+Enter toggles completion and visibility filtering
-Inline bold italic underline,rich-text,must,yes,yes,Restricted inline document marks with selection toolbar
-Inline links,rich-text,must,yes,yes,External link mark with URL dialog and restored selection
-Tags and mentions,search,should,yes,yes,Inline clickable #tag and @mention tokens (including emoji tags) in text/notes/cards with click-to-toggle filter, frequency-ordered #/@ autocomplete, and yellow match highlight
-Search tree pruning,search,must,yes,yes,Pure projection keeps hits, complete ancestor paths, inline board matches, URL ?q= sync, and bottom match summary pill
-Search exclusion,search,should,yes,yes,-keyword/-#tag/-@mention exclusions, all-caps OR union, and is:complete/is:completed operators
-Drag reorder,tree,must,yes,yes,Rank update moves placement without renumbering unrelated siblings
-Cross-level move,tree,must,yes,yes,Node closure and placement DAG cycle guard in one transaction
-Mirror placements,mirrors,must,yes,yes,One node with independent placement collapse rank and breadcrumb path plus inline (( MIRROR FROM trigger
-Internal links,links,must,yes,yes,[[target]] reference marks resolve to node IDs
-Backlinks,links,must,yes,yes,Indexed reverse lookup with expandable inline N Backlink sections and ancestor breadcrumb previews inside the tree
-Board view,board,must,yes,yes,Direct children are columns and grandchildren are cards in node layout mode
-OPML import and export,interchange,must,yes,yes,Native _loomtree metadata lossless round trip and foreign OPML defaults
-Plain-text import and export,interchange,should,yes,yes,Indented text only with empty nodes and normalized whitespace
-Application undo redo,history,must,yes,yes,Persisted forward inverse operations and cursor snapshots
-IME composition guard,keyboard,must,yes,yes,Composition and keyCode 229 guard structural shortcuts
-Embedded images and file attachments,media,should,yes,yes,Local upload via bullet menu /upload drag-drop and paste with inline preview resize and full-screen lightbox
-Starred pages and searches,navigation,should,yes,yes,Header and search star toggles persisted in SQLite with collapsible sidebar Starred section and renameable saved searches
-Quick Jump menu,navigation,should,yes,yes,Cmd/Ctrl+K modal searching all placements and named starred searches with highlighted matches and breadcrumbs
-Keyboard shortcuts panel,navigation,should,yes,yes,Cmd/Ctrl+/ right-side Hotkeys drawer with grouped keycap reference
-Multi-node selection,editing,should,yes,yes,Alt+click Shift+click and Shift+Arrow multi-row selection with #C1E1F2 highlight and floating batch action menu
-Collaboration,excluded,skip,no,no,Out of scope for local-first LoomTree
-Auth and OAuth,excluded,skip,no,no,Out of scope for local-first LoomTree
-Billing and payments,excluded,skip,no,no,Out of scope for local-first LoomTree
-Cloud sync conflict resolution,excluded,skip,no,no,Out of scope for local-first LoomTree
-AI writing assistant,excluded,skip,no,no,Out of scope for local-first LoomTree
-Mobile apps,excluded,skip,no,no,Out of scope for local-first LoomTree
+Infinite hierarchy,tree,must,yes,yes,Separate nodes child_edges and placements with stable short-hex placement IDs
+Collapse and expand,tree,must,yes,yes,Placement-local collapse state with Cmd+Up/Down Ctrl+Space double-click toggle and recursive Expand/Collapse all
+Zoom and breadcrumbs,navigation,must,yes,yes,Root placement drives zoom with breadcrumb path Home shortcut Cmd+. / Cmd+comma and sibling page/focus nav
+Visit history Back/Forward,navigation,must,yes,yes,True per-pane navigation history stack with header Back/Forward buttons
+Simplified top bar and More menu,navigation,must,yes,yes,Workflowy-style 5-icon right header (Search Star Completed List/Board More) plus divider and New Pane icon
+Sidebar and desktop persistence,navigation,should,yes,yes,Ctrl+L/Alt+L toggle persisted open state collapsible Starred section hover + inline child creation and mirror diamond styling
+Starred pages and searches,navigation,should,yes,yes,Persisted SQLite starred_items with rank drag-reorder custom rename for both pages and searches and header/search star toggles
+Quick Jump and custom shortcuts,navigation,should,yes,yes,Cmd+K/Ctrl+; modal with starred-first sorting and custom text shortcuts via hover Add Shortcut /shortcut and search button
+Keyboard shortcuts drawer,navigation,should,yes,yes,Cmd+/ drawer opened via More menu or hotkey with grouped OS-accurate keycap reference
+Multi-Pane workspace,navigation,should,yes,yes,Side-by-side live panes with per-pane history/search/breadcrumbs/close drag resizers pane-scoped caret and Ctrl+R / 1-8 shortcuts
+Enter split and type-aware editing,keyboard,must,yes,yes,splitPlacement and Backspace merge aware of node layoutMode with caret restore and undo
+Tab and Shift+Tab,keyboard,must,yes,yes,Indent and outdent single or multi-selected placement subtrees through movePlacement
+Arrow caret navigation,keyboard,must,yes,yes,Visible placement traversal preserves horizontal caret goal across multi-line notes and code blocks
+IME composition guard,keyboard,must,yes,yes,Ignore structural shortcuts while isComposing is true or keyCode 229 with uncontrolled plain text editor
+Multi-node selection and batch ops,editing,should,yes,yes,2-step Cmd+A Alt+Click Shift+Click Shift+Arrow selection with Alt/Cmd+Shift+Arrow move and floating batch menu
+Duplicate Move To and Sort,editing,should,yes,yes,Cmd+Shift+D duplicate Ctrl+Cmd+M Move To with Top/Bottom and Sort children (A-Z Z-A date incomplete created updated)
+Node types (11 modes),node-types,must,yes,yes,list numbered todo h1 h2 h3 paragraph quote divider code board with Opt+Cmd+1-4/6-9/0 shortcuts and / slash commands
+Dynamic numbered lists,node-types,must,yes,yes,Contiguous run numbering computed per parent and broken cleanly by non-numbered siblings
+To-do checkboxes,node-types,must,yes,yes,Explicit todo layoutMode with checkbox distinct from regular bullets and strict is:todo search semantics
+Headings and paragraphs,node-types,must,yes,yes,H1 H2 H3 and paragraph typography with hover bullets and type-aware Enter/Backspace transitions
+Code blocks,node-types,should,yes,yes,Multi-line monospace code mode with multi-select Opt+Cmd+6 combine slash revert line-split newline fidelity and search highlight
+Quote blocks and dividers,node-types,should,yes,yes,Quote mode with > live markdown and double-Enter exit plus Divider mode with --- live markdown and optional title
+Completion state and visibility,editor,must,yes,yes,Cmd+Enter toggle Cmd+O show/hide completed top-bar check toggle and hidden-completion toast
+Rich notes and zoomed headers,editor,must,yes,yes,Shift+Enter NoteEditor and EditablePageHeading with formatting SelectionToolbar links tag autocomplete date tags and tag color triggers
+Text formatting and 10 colors,rich-text,must,yes,yes,Bold italic underline strike (Cmd+Shift+X) inline code and 10-color text/highlight palette with A split menu and Cmd+Shift+H
+Live Markdown triggers,rich-text,should,yes,yes,Block prefixes (# ## ### [] 1. > --- ```) and inline triggers (** * ~~ ` [text](url)) auto-convert while typing
+Structured HTML and Markdown paste,interchange,should,yes,yes,pasteParser converts HTML and Markdown into nested typed formatted bullets in one atomic undoable batch
+External links and auto-title,rich-text,should,yes,yes,Space/paste URL auto-linking SSRF-hardened GET /api/link-title (incl YouTube 1.5MB cap) and LinkPopover edit/unlink
+Custom protocol deep links,links,should,yes,yes,onelist:// and workflowy:// allowlisted auto-linkified and navigated in-app to target placement
+Embedded images and files,media,should,yes,yes,Upload via row menu /upload drag-drop drop-between-bullets and paste with 25MB limit progress indicator lightbox and undo/redo
+Image thumbnail size setting,media,should,yes,yes,Big (480px) vs Small (200px) default width setting in SettingsModal and Settings entry in image options menu
+Inline PDF cover and viewer,media,should,yes,yes,PDF preview card and full-screen scrollable viewer backed by %PDF- magic-byte verified ?inline=1 serving with nosniff
+Bulk attachments ZIP export,media,should,yes,yes,GET /api/attachments/export.zip linked from Import and Export dialog with safe deduplicated filenames
+Kanban Boards,board,must,yes,yes,Zoomed inline and Home root Board mode with column/card drag vertical drop bar auto-scroll hover bullets Untitled placeholder and persisted columnWidth resize
+Search tree pruning and parity,search,must,yes,yes,Pure projection mirroring backend/search.py with ancestor retention inline board filtering URL ?q= sync match pill and Search everywhere escape hatch
+Search operators,search,must,yes,yes,Word-prefix quoted phrase AND OR negation > nesting #/@ is:* has:note/file/image/date/link/video text:/highlight:/color: in:note/backlink created/changed/completed
+Tags mentions and Tag Manager,search,should,yes,yes,Unicode/emoji #tag and @mention non-underlined sigil left color trigger click-to-filter frequency autocomplete and atomic undoable global renameTag modal
+Date tags time and formats,links,should,yes,yes,!! /date picker inline date Enter ranges No date HH:mm time 12h/24h custom Date Format Sunday/Monday weekStart Found Dates and semantic date search
+Internal links and backlinks,links,must,yes,yes,[[ auto-closing LINK TO picker parent memory bracket-free refs Copy internal link smart URL paste and inline/zoomed editable backlinks across text and notes
+Mirrors,mirrors,must,yes,yes,(( MIRROR FROM picker Create/Copy/Paste/Detach/Remove/Delete-all Shift+Drag MirrorLocationsModal zoomed badge sidebar diamond and multi-select Mirror
+Templates,templates,should,yes,yes,#template tag collapsed + New button /template picker and 6 profile/date variables ({{today}} {{now}} user_name/email/mention/initials) with 1-step undo
+Scoped Export and Append Import,interchange,must,yes,yes,OPML Markdown Plain Text and Formatted HTML export (full or scoped) plus OPML/Markdown/Plain clean and append import
+Settings and theming,settings,should,yes,yes,SettingsModal persisted in SQLite with light/dark/system theme sans/serif/mono fonts density date/week/time image size and template profile
+Application delta undo redo,history,must,yes,yes,Incremental row-level forward/inverse deltas in SQLite with typing coalescing cursor restore attachment undo and keepalive flush
+PWA and Web Share Target,platform,should,yes,yes,manifest.webmanifest standalone install mobile meta tags ?share_title/text/url root capture and Quick Add button
+Local public REST API,extensibility,should,yes,yes,/api/v1/nodes CRUD and /api/v1/search with optional Bearer ONELIST_API_KEY auth
+Local MCP server,extensibility,should,yes,yes,Pure-stdlib JSON-RPC 2.0 stdio server (backend/mcp_server.py) exposing 7 tools backed by SQLite
+Table layout,excluded,skip,yes,no,Intentionally removed; outline hierarchy and Kanban Board layout cover structured views
+Collaboration and sharing,excluded,skip,yes,no,Out of scope for single-user local-first LoomTree / OneList
+Accounts OAuth and billing,excluded,skip,yes,no,Out of scope for local-first software
+Cloud multi-device sync,excluded,skip,yes,no,Out of scope for local-first software
+Native OS binaries and widgets,excluded,skip,yes,no,Covered by installable PWA and Web Share Target
+Third-party SaaS connectors and email-in,excluded,skip,yes,no,Covered by local /api/v1 REST API and local MCP server
+AI writing assistant,excluded,skip,yes,no,Out of scope (external AI tools connect via local MCP server)

@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { activePaneIdForElement, contentFor, focusPlacementEdge, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, rowFor, selectionOffset, selectionRect } from './caret'
+import { activePaneIdForElement, contentFor, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, rowFor, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import {
   loadAllBacklinks,
@@ -63,7 +63,6 @@ import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
 import { Board, type BoardMode, type BoardRowView } from './Board'
-import { type TableCallbacks, type TableCellSlot, type TableResizeTarget } from './Table'
 import { beginPointerDrag, resolveDrop, type DragSelection, type ResolvedMove } from './drag'
 import { computeNumberedIndices, deriveWorkspace } from './derived'
 import { EditorSuggestions, SearchControls } from './SearchControls'
@@ -131,7 +130,6 @@ const SLASH_LAYOUT_MODES: Partial<Record<SlashCommandId, LayoutMode>> = {
   paragraph: 'paragraph',
   quote: 'quote',
   divider: 'divider',
-  table: 'table',
 }
 
 function loadLastHighlightColor(): TextColorId {
@@ -363,7 +361,6 @@ type QueueMeta = {
   splitPlacementId?: PlacementId
   refreshMeta?: boolean
   focusFirstCreated?: boolean
-  focusTableColumn?: { tablePlacementId: PlacementId; mode: 'last' | 'index'; colIndex?: number }
 }
 type OptimisticSplit = {
   newPlacementId: PlacementId
@@ -548,17 +545,6 @@ type AppActions = {
   resizeColumn: (columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) => void
   startColumnDrag: (event: ReactPointerEvent<HTMLElement>, placementId: PlacementId, sourceKind?: 'handle' | 'bullet') => void
   startCardBulletDrag: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
-  tableAddRow: (tablePlacementId: PlacementId, afterRowPlacementId?: PlacementId, columnCount?: number) => void
-  tableAddColumn: (tablePlacementId: PlacementId) => void
-  tableMaterializeCell: (tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number) => void
-  tableNavigateCell: (tablePlacementId: PlacementId, target: TableCellSlot, edge: 'start' | 'end') => void
-  tableEnterCell: (tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number, columnCount: number) => void
-  tableMoveRow: (rowPlacementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
-  tableMoveColumn: (tablePlacementId: PlacementId, fromIndex: number, toIndex: number) => void
-  tableResizeColumn: (target: TableResizeTarget, width: number | null) => void
-  tableDuplicateColumn: (tablePlacementId: PlacementId, colIndex: number) => void
-  tableDeleteColumn: (tablePlacementId: PlacementId, colIndex: number) => void
-  tableSelectCells: (placementIds: PlacementId[]) => void
   movePlacement: (placementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) => void
   dropResolvedMove: (placementId: PlacementId, move: ResolvedMove, selection: DragSelection) => void
   hoverExpandCollapsed: (placementId: PlacementId) => void
@@ -1465,30 +1451,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       actionsRef.current!.startCardBulletDrag(event, placementId),
     [],
   )
-  const tableCallbacksStable = useMemo<TableCallbacks>(() => ({
-    onAddRow: (tablePlacementId, afterRowPlacementId, columnCount) =>
-      actionsRef.current!.tableAddRow(tablePlacementId, afterRowPlacementId, columnCount),
-    onAddColumn: tablePlacementId =>
-      actionsRef.current!.tableAddColumn(tablePlacementId),
-    onMaterializeCell: (tablePlacementId, rowPlacementId, colIndex) =>
-      actionsRef.current!.tableMaterializeCell(tablePlacementId, rowPlacementId, colIndex),
-    onNavigateCell: (tablePlacementId, target, edge) =>
-      actionsRef.current!.tableNavigateCell(tablePlacementId, target, edge),
-    onEnterCell: (tablePlacementId, rowPlacementId, colIndex, columnCount) =>
-      actionsRef.current!.tableEnterCell(tablePlacementId, rowPlacementId, colIndex, columnCount),
-    onMoveRow: (rowPlacementId, parentPlacementId, rank, selection) =>
-      actionsRef.current!.tableMoveRow(rowPlacementId, parentPlacementId, rank, selection),
-    onMoveColumn: (tablePlacementId, fromIndex, toIndex) =>
-      actionsRef.current!.tableMoveColumn(tablePlacementId, fromIndex, toIndex),
-    onResizeColumn: (target, width) =>
-      actionsRef.current!.tableResizeColumn(target, width),
-    onDuplicateColumn: (tablePlacementId, colIndex) =>
-      actionsRef.current!.tableDuplicateColumn(tablePlacementId, colIndex),
-    onDeleteColumn: (tablePlacementId, colIndex) =>
-      actionsRef.current!.tableDeleteColumn(tablePlacementId, colIndex),
-    onSelectCells: placementIds =>
-      actionsRef.current!.tableSelectCells(placementIds),
-  }), [])
 
   const effectiveWorkspace = useMemo<Workspace>(
     () => buildEffectiveWorkspace(workspace, pending, optimisticSplits),
@@ -1801,25 +1763,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             && (activeEl.matches('input, textarea') || activeEl.closest('[data-testid="search-input"]'))
             && !activeEl.closest('[data-testid="node-row"]')
           let handledCreatedFocus = false
-          if (job.meta.focusTableColumn && !inNonOutlineInput) {
-            const spec = job.meta.focusTableColumn
-            const firstRow = children(nextWorkspace, spec.tablePlacementId)[0]
-            if (firstRow) {
-              const rowCells = children(nextWorkspace, firstRow.id)
-              const targetCell = spec.mode === 'last'
-                ? rowCells.at(-1)
-                : rowCells[Math.max(0, Math.min(spec.colIndex ?? 0, rowCells.length - 1))]
-              if (targetCell) {
-                const upToOk = job.meta.upTo === undefined || localVersion.current <= job.meta.upTo
-                const focusOk = job.meta.focusVersion === undefined || focusVersionRef.current <= job.meta.focusVersion
-                if (upToOk && focusOk) {
-                  setPendingFocus({ placementId: targetCell.id, start: 0, end: 0, target: 'content' })
-                  handledCreatedFocus = true
-                }
-              }
-            }
-          }
-          if (!handledCreatedFocus && !inNonOutlineInput && job.meta.focusFirstCreated && prevPlacementIds) {
+          if (!inNonOutlineInput && job.meta.focusFirstCreated && prevPlacementIds) {
             const upserted = result.delta?.placements.upsert ?? nextWorkspace.placements
             const created = upserted.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
               ?? nextWorkspace.placements.find(p => !prevPlacementIds.has(p.id) && p.kind !== 'root')
@@ -1944,7 +1888,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       splitPlacementId?: PlacementId
       refreshMeta?: boolean
       focusFirstCreated?: boolean
-      focusTableColumn?: { tablePlacementId: PlacementId; mode: 'last' | 'index'; colIndex?: number }
     } = {},
   ) {
     typing.current.boundary()
@@ -1965,7 +1908,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         splitPlacementId: options.splitPlacementId,
         refreshMeta: options.refreshMeta,
         focusFirstCreated: options.focusFirstCreated,
-        focusTableColumn: options.focusTableColumn,
       },
     })
   }
@@ -2032,7 +1974,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (event.button !== 0 || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey) return
       const target = event.target
       if (!(target instanceof Element)) return
-      if (target.closest('.dot, .drag-handle, .mirror-controls, .expand, .wf-selection-menu, .file-preview, [data-testid="table-root"], .board-column-resizer, button, a, input, textarea')) {
+      if (target.closest('.dot, .drag-handle, .mirror-controls, .expand, .wf-selection-menu, .file-preview, .board-column-resizer, button, a, input, textarea')) {
         startRowId = null
         startRowRect = null
         crossRowActive = false
@@ -7176,188 +7118,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     })
   }
 
-  function activeTableCellCursor(fallbackPlacementId: PlacementId): Cursor {
-    const active = document.activeElement
-    const rowEl = active instanceof Element ? active.closest<HTMLElement>('[data-testid="node-row"]') : null
-    const pid = (rowEl?.dataset.placementId as PlacementId | undefined) ?? fallbackPlacementId
-    const sel = rowEl ? selectionOffset() : { start: 0, end: 0 }
-    return { placementId: pid, start: sel.start, end: sel.end, target: 'content' }
-  }
-
-  function tableAddRow(tablePlacementId: PlacementId, afterRowPlacementId?: PlacementId, columnCount = 1) {
-    const latest = current.current
-    const existingRows = children(latest, tablePlacementId)
-    let rank: string
-    if (afterRowPlacementId) {
-      const idx = existingRows.findIndex(r => r.id === afterRowPlacementId)
-      const afterRow = idx >= 0 ? existingRows[idx] : existingRows.at(-1)
-      const nextRow = idx >= 0 ? existingRows[idx + 1] : undefined
-      rank = rankBetween(afterRow?.rank, nextRow?.rank)
-    } else {
-      rank = rankBetween(existingRows.at(-1)?.rank, undefined)
-    }
-    const cols = Math.max(1, columnCount)
-    const rowNodeId = `n-${shortId()}` as NodeId
-    const rowPlacementId = `p-${shortId()}` as PlacementId
-    const commands: Command[] = [
-      {
-        op: 'createPlacement',
-        parentPlacementId: tablePlacementId,
-        rank,
-        text: { text: '', marks: [] },
-        newNodeId: rowNodeId,
-        newPlacementId: rowPlacementId,
-      },
-    ]
-    let firstCellPlacementId: PlacementId = rowPlacementId
-    let prevCellRank: string | undefined
-    for (let i = 0; i < cols; i++) {
-      const cellNodeId = `n-${shortId()}` as NodeId
-      const cellPlacementId = `p-${shortId()}` as PlacementId
-      if (i === 0) firstCellPlacementId = cellPlacementId
-      const cellRank = rankBetween(prevCellRank, undefined)
-      prevCellRank = cellRank
-      commands.push({
-        op: 'createPlacement',
-        parentPlacementId: rowPlacementId,
-        rank: cellRank,
-        text: { text: '', marks: [] },
-        newNodeId: cellNodeId,
-        newPlacementId: cellPlacementId,
-      })
-    }
-    commit(
-      {
-        op: 'batch',
-        commands,
-        beforeCursor: activeTableCellCursor(afterRowPlacementId ?? tablePlacementId),
-      },
-      { placementId: firstCellPlacementId, start: 0, end: 0, target: 'content' },
-    )
-  }
-
-  function tableAddColumn(tablePlacementId: PlacementId) {
-    commit(
-      {
-        op: 'insertTableColumn',
-        tablePlacementId,
-        ensureHeaderRow: true,
-        beforeCursor: activeTableCellCursor(tablePlacementId),
-      },
-      { placementId: null, start: 0, end: 0, target: 'content' },
-      { focusTableColumn: { tablePlacementId, mode: 'last' } },
-    )
-  }
-
-  function tableMaterializeCell(tablePlacementId: PlacementId, rowPlacementId: PlacementId, colIndex: number) {
-    const latest = current.current
-    const existing = children(latest, rowPlacementId)
-    if (existing[colIndex]) {
-      focusPlacementEdge(existing[colIndex].id, 'start')
-      return
-    }
-    const countToCreate = colIndex - existing.length + 1
-    if (countToCreate <= 0) return
-    const commands: Command[] = []
-    let prevRank = existing.at(-1)?.rank
-    let targetCellId: PlacementId = rowPlacementId
-    for (let i = 0; i < countToCreate; i++) {
-      const cellNodeId = `n-${shortId()}` as NodeId
-      const cellPlacementId = `p-${shortId()}` as PlacementId
-      const rank = rankBetween(prevRank, undefined)
-      prevRank = rank
-      targetCellId = cellPlacementId
-      commands.push({
-        op: 'createPlacement',
-        parentPlacementId: rowPlacementId,
-        rank,
-        text: { text: '', marks: [] },
-        newNodeId: cellNodeId,
-        newPlacementId: cellPlacementId,
-      })
-    }
-    commit(
-      commands.length > 1
-        ? { op: 'batch', commands, beforeCursor: activeTableCellCursor(tablePlacementId) }
-        : commands[0],
-      { placementId: targetCellId, start: 0, end: 0, target: 'content' },
-    )
-  }
-
-  function tableNavigateCell(tablePlacementId: PlacementId, target: TableCellSlot, edge: 'start' | 'end') {
-    if (selectedIdsRef.current.size > 0) clearSelection()
-    if (target.cell) {
-      focusPlacementEdge(target.cell.placement.id, edge)
-      return
-    }
-    tableMaterializeCell(tablePlacementId, target.rowPlacementId, target.colIndex)
-  }
-
-  function tableEnterCell(tablePlacementId: PlacementId, rowPlacementId: PlacementId, _colIndex: number, columnCount: number) {
-    tableAddRow(tablePlacementId, rowPlacementId, columnCount)
-  }
-
-  function tableMoveRow(rowPlacementId: PlacementId, parentPlacementId: PlacementId, rank: string, selection: DragSelection) {
-    movePlacement(rowPlacementId, parentPlacementId, rank, selection)
-  }
-
-  function tableMoveColumn(tablePlacementId: PlacementId, fromIndex: number, toIndex: number) {
-    commit(
-      {
-        op: 'moveTableColumn',
-        tablePlacementId,
-        fromIndex,
-        toIndex,
-        beforeCursor: activeTableCellCursor(tablePlacementId),
-      },
-      { placementId: null, start: 0, end: 0, target: 'content' },
-      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex: toIndex } },
-    )
-  }
-
-  function tableResizeColumn(target: TableResizeTarget, width: number | null) {
-    const version = ++localVersion.current
-    setPendingColumnWidth(target.nodeId, width, version)
-    commit(
-      { op: 'setColumnWidth', nodeId: target.nodeId, placementId: target.placementId, width },
-      { placementId: null, start: 0, end: 0 },
-      { restore: false },
-    )
-  }
-
-  function tableDuplicateColumn(tablePlacementId: PlacementId, colIndex: number) {
-    setMirrorMenuFor(null)
-    commit(
-      {
-        op: 'duplicateTableColumn',
-        tablePlacementId,
-        index: colIndex,
-        beforeCursor: activeTableCellCursor(tablePlacementId),
-      },
-      { placementId: null, start: 0, end: 0, target: 'content' },
-      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex: colIndex + 1 }, refreshMeta: true },
-    )
-  }
-
-  function tableDeleteColumn(tablePlacementId: PlacementId, colIndex: number) {
-    setMirrorMenuFor(null)
-    commit(
-      {
-        op: 'deleteTableColumn',
-        tablePlacementId,
-        index: colIndex,
-        beforeCursor: activeTableCellCursor(tablePlacementId),
-      },
-      { placementId: null, start: 0, end: 0, target: 'content' },
-      { focusTableColumn: { tablePlacementId, mode: 'index', colIndex }, refreshMeta: true },
-    )
-  }
-
-  function tableSelectCells(placementIds: PlacementId[]) {
-    selectionAnchorRef.current = placementIds[0] ?? null
-    setSelectedIds(new Set(placementIds))
-  }
-
   function startDrag(event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') {
     const handle = event.currentTarget
     const source = kind === 'card'
@@ -8480,17 +8240,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     resizeColumn,
     startColumnDrag,
     startCardBulletDrag,
-    tableAddRow,
-    tableAddColumn,
-    tableMaterializeCell,
-    tableNavigateCell,
-    tableEnterCell,
-    tableMoveRow,
-    tableMoveColumn,
-    tableResizeColumn,
-    tableDuplicateColumn,
-    tableDeleteColumn,
-    tableSelectCells,
     movePlacement,
     dropResolvedMove,
     hoverExpandCollapsed,
@@ -8860,12 +8609,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? paneRootNode.layoutMode
       : (settings.homeLayoutMode ?? 'list')
     const paneIsBoard = Boolean(paneRootPlacement && paneLayoutMode === 'board')
-    const paneIsTable = Boolean(paneRootPlacement && paneLayoutMode === 'table')
-    const paneBoardMode: BoardMode = paneLayoutMode === 'board'
-      ? 'board'
-      : paneLayoutMode === 'table'
-        ? 'table'
-        : 'list'
+    const paneBoardMode: BoardMode = paneLayoutMode === 'board' ? 'board' : 'list'
     const paneBoardView: BoardRowView = isActivePane
       ? boardView
       : {
@@ -8978,18 +8722,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       commit({ op: 'setLayoutMode', nodeId: paneRootNode.id, layoutMode: next }, { placementId: paneRoot, start: 0, end: 0 })
     }
 
-    const togglePaneTable = () => {
-      if (!paneRootNode) {
-        const next: 'list' | 'table' = paneLayoutMode === 'table' ? 'list' : 'table'
-        void handleUpdateSettings({ homeLayoutMode: next })
-        return
-      }
-      const next: LayoutMode = paneRootNode.layoutMode === 'table' ? 'list' : 'table'
-      const version = ++localVersion.current
-      setPendingLayoutMode(paneRootNode.id, next, version)
-      commit({ op: 'setLayoutMode', nodeId: paneRootNode.id, layoutMode: next }, { placementId: paneRoot, start: 0, end: 0 })
-    }
-
     const mainContent = (
       <>
         <header className="toolbar">
@@ -9014,7 +8746,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               disabled={pane.historyIndex <= 0}
               onClick={() => navigateBackInPane(pane.id)}
             >
-              <Icon name="left" size={16} />
+              <Icon name="left" size={15} />
             </button>
             <button
               type="button"
@@ -9025,7 +8757,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               disabled={pane.historyIndex >= pane.historyStack.length - 1}
               onClick={() => navigateForwardInPane(pane.id)}
             >
-              <Icon name="right" size={16} />
+              <Icon name="right" size={15} />
             </button>
             <nav className="crumbs" data-testid="breadcrumbs" aria-label="Breadcrumbs">
               <a
@@ -9083,6 +8815,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               isZoomed={paneRoot !== workspace.rootPlacementId}
               onSearchEverywhere={() => goInPane(pane.id, workspace.rootPlacementId, { clearQuery: false })}
               isStarredSearch={Boolean(paneSearchStar)}
+              renderCompletedToggle={false}
               onToggleStarSearch={() => void togglePaneStarSearch()}
               hasSearchShortcut={Boolean(paneSearchShortcut)}
               onAddSearchShortcut={q => {
@@ -9108,7 +8841,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               title={panePageStar ? 'Unstar page' : 'Star page'}
               onClick={() => void togglePaneStarPage()}
             >
-              <Icon name="star" size={17} filled={Boolean(panePageStar)} />
+              <Icon name="star" size={16} filled={Boolean(panePageStar)} />
+            </button>
+            <button
+              type="button"
+              className={'wf-icon-btn completion-pill' + (paneShowCompleted ? ' active' : '')}
+              data-testid="completed-visibility-toggle"
+              data-state={paneShowCompleted ? 'shown' : 'hidden'}
+              aria-pressed={paneShowCompleted}
+              aria-label={paneShowCompleted ? 'Hide completed' : 'Show completed'}
+              title={paneShowCompleted ? 'Hide completed' : 'Show completed'}
+              onClick={() => setShowCompletedForPane(pane.id, !paneShowCompleted)}
+            >
+              <Icon name="check" size={16} />
             </button>
             <button
               type="button"
@@ -9118,30 +8863,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               title={paneIsBoard ? 'Switch to List' : 'Switch to Board'}
               onClick={togglePaneBoard}
             >
-              <Icon name={paneIsBoard ? 'list' : 'board'} size={17} />
+              <Icon name={paneIsBoard ? 'board' : 'list'} size={16} />
             </button>
-            <button
-              type="button"
-              className={'wf-icon-btn' + (paneIsTable ? ' active' : '')}
-              data-testid="layout-toggle-table"
-              aria-label={paneIsTable ? 'List' : 'Table'}
-              title={paneIsTable ? 'Switch to List' : 'Switch to Table'}
-              onClick={togglePaneTable}
-            >
-              <Icon name={paneIsTable ? 'list' : 'layers'} size={17} />
-            </button>
-            {(!isMultiPane || paneIndex === totalPanes - 1) && (
-              <button
-                type="button"
-                className="wf-icon-btn wf-pane-split-btn"
-                data-testid="pane-split-button"
-                aria-label="Open new pane"
-                title={IS_MAC ? 'Open new pane (Ctrl+R)' : 'Open new pane (Alt+R)'}
-                onClick={() => splitNewPane(pane.id)}
-              >
-                <Icon name="board" size={16} />
-              </button>
-            )}
             {isMultiPane && (
               <button
                 type="button"
@@ -9151,27 +8874,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 title="Close pane"
                 onClick={() => closePane(pane.id)}
               >
-                <Icon name="close" size={16} />
+                <Icon name="close" size={15} />
               </button>
             )}
             {(!isMultiPane || paneIndex === totalPanes - 1) && (
               <>
-                <button
-                  type="button"
-                  className={'wf-icon-btn' + (shortcutsOpen ? ' active' : '')}
-                  data-testid="shortcuts-button"
-                  aria-pressed={shortcutsOpen}
-                  aria-label="Keyboard shortcuts"
-                  title="Keyboard shortcuts"
-                  onClick={() => setShortcutsOpen(previous => !previous)}
-                >
-                  <Icon name="keyboard" size={17} />
-                </button>
                 <Interchange
+                  hideTrigger
                   open={interchangeOpen}
                   onOpenChange={open => {
                     setInterchangeOpen(open)
-                    if (!open) setExportScope(null)
+                    if (!open) {
+                      const hadScope = Boolean(exportScope)
+                      setExportScope(null)
+                      if (!hadScope) requestAnimationFrame(() => moreMenuBtnRef.current?.focus())
+                    }
                   }}
                   exportScope={effectiveExportScope}
                   currentRootId={paneRoot}
@@ -9190,7 +8907,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                     title="More options"
                     onClick={() => setMoreMenuOpen(previous => !previous)}
                   >
-                    <Icon name="moreVertical" size={17} />
+                    <Icon name="moreVertical" size={16} />
                   </button>
                   {moreMenuOpen && (
                     <div
@@ -9210,7 +8927,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                           setSettingsOpen(true)
                         }}
                       >
-                        <Icon name="sliders" size={14} />
+                        <Icon name="settings" size={14} />
                         <span>Settings</span>
                       </button>
                       <button
@@ -9233,7 +8950,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                         data-testid="more-menu-tag-manager"
                         onClick={openTagManager}
                       >
-                        <Icon name="sliders" size={14} />
+                        <Icon name="tag" size={14} />
                         <span>Manage tags</span>
                       </button>
                       <button
@@ -9328,6 +9045,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                     </div>
                   )}
                 </div>
+                <span className="wf-header-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="wf-icon-btn wf-pane-split-btn"
+                  data-testid="pane-split-button"
+                  aria-label="Open new pane"
+                  title={IS_MAC ? 'Open new pane (Ctrl+R)' : 'Open new pane (Alt+R)'}
+                  onClick={() => splitNewPane(pane.id)}
+                >
+                  <Icon name="newPane" size={16} />
+                </button>
               </>
             )}
           </div>
@@ -9346,7 +9074,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             </button>
           </div>
         )}
-        <article className={paneIsBoard ? 'wf-page wf-page-board' : paneIsTable ? 'wf-page wf-page-table' : 'wf-page'}>
+        <article className={paneIsBoard ? 'wf-page wf-page-board' : 'wf-page'}>
           {paneRootNode ? (
             <EditablePageHeading
               placementId={paneRoot}
@@ -9410,7 +9138,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           ) : (
             <h1 className="sr-only">Home</h1>
           )}
-          <div className={paneIsBoard ? 'outline board' : paneIsTable ? 'outline table' : 'outline'}>
+          <div className={paneIsBoard ? 'outline board' : 'outline'}>
             {paneRootPlacement && <Board
               derived={derived}
               boardPlacement={paneRootPlacement}
@@ -9424,7 +9152,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               onResizeColumn={resizeColumnStable}
               onColumnDragStart={columnDragStartStable}
               onCardBulletDragStart={cardBulletDragStartStable}
-              tableCallbacks={tableCallbacksStable}
             />}
           </div>
           {paneFiltered && paneFiltered.rows.length === 0 && (
@@ -9434,12 +9161,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               <button type="button" onClick={() => updatePaneQuery(pane.id, '')}>Clear search</button>
             </div>
           )}
-          {!paneFiltered && !paneIsBoard && !paneIsTable && paneRootNode && paneDisplayRows.length === 0 && (
+          {!paneFiltered && !paneIsBoard && paneRootNode && paneDisplayRows.length === 0 && (
             <div className="wf-empty-state" data-testid="empty-page-state">
               <p className="wf-empty-state-text">This page has no items yet.</p>
             </div>
           )}
-          {!paneIsBoard && !paneIsTable && !paneFiltered && (
+          {!paneIsBoard && !paneFiltered && (
             <button
               type="button"
               className="wf-add-child"
@@ -9999,7 +9726,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         onClose={() => setTagManagerOpen(false)}
       />
     )}
-    {shortcutsOpen && <ShortcutsDrawer onClose={() => setShortcutsOpen(false)} />}
+    {shortcutsOpen && (
+      <ShortcutsDrawer
+        onClose={() => {
+          setShortcutsOpen(false)
+          requestAnimationFrame(() => {
+            if (!document.activeElement || document.activeElement === document.body) {
+              moreMenuBtnRef.current?.focus()
+            }
+          })
+        }}
+      />
+    )}
     {settingsOpen && (
       <SettingsModal
         settings={settings}

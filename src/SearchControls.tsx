@@ -44,7 +44,6 @@ const SEARCH_OPERATORS = [
   'is:divider',
   'is:code-block',
   'is:board',
-  'is:table',
   'is:bullet',
   'is:mirror',
   'is:backlinks',
@@ -108,7 +107,6 @@ const TYPE_PRESETS: FilterPreset[] = [
   { label: 'Divider', token: 'is:divider', icon: 'sliders', matches: ['is:divider'] },
   { label: 'Code block', token: 'is:code-block', icon: 'code', matches: ['is:code-block', 'is:codeblock', 'is:code'] },
   { label: 'Board', token: 'is:board', icon: 'board', matches: ['is:board'] },
-  { label: 'Table', token: 'is:table', icon: 'layers', matches: ['is:table'] },
   { label: 'Bullet', token: 'is:bullet', icon: 'bullet', matches: ['is:bullet', 'is:bullets', 'is:list'] },
   { label: 'Mirrored', token: 'is:mirror', icon: 'mirror', matches: ['is:mirror', 'is:mirrored'] },
   { label: 'Backlinks', token: 'is:backlinks', icon: 'link', matches: ['is:backlinks', 'is:backlink'] },
@@ -274,6 +272,7 @@ type SearchControlsProps = {
   onToggleStarSearch?: () => void
   hasSearchShortcut?: boolean
   onAddSearchShortcut?: (query: string) => void
+  renderCompletedToggle?: boolean
 }
 
 export function SearchControls({
@@ -289,6 +288,7 @@ export function SearchControls({
   onToggleStarSearch,
   hasSearchShortcut,
   onAddSearchShortcut,
+  renderCompletedToggle = true,
 }: SearchControlsProps) {
   const container = useRef<HTMLDivElement>(null)
   const filterMenuRef = useRef<HTMLDivElement>(null)
@@ -615,18 +615,20 @@ export function SearchControls({
           ))}
         </div>
       )}
-      <button
-        type="button"
-        className={'wf-icon-btn completion-pill' + (showCompleted ? ' active' : '')}
-        data-testid="completed-visibility-toggle"
-        data-state={showCompleted ? 'shown' : 'hidden'}
-        aria-pressed={showCompleted}
-        aria-label={showCompleted ? 'Hide completed' : 'Show completed'}
-        title={showCompleted ? 'Hide completed' : 'Show completed'}
-        onClick={() => onShowCompletedChange(!showCompleted)}
-      >
-        <Icon name="check" size={17} />
-      </button>
+      {renderCompletedToggle && (
+        <button
+          type="button"
+          className={'wf-icon-btn completion-pill' + (showCompleted ? ' active' : '')}
+          data-testid="completed-visibility-toggle"
+          data-state={showCompleted ? 'shown' : 'hidden'}
+          aria-pressed={showCompleted}
+          aria-label={showCompleted ? 'Hide completed' : 'Show completed'}
+          title={showCompleted ? 'Hide completed' : 'Show completed'}
+          onClick={() => onShowCompletedChange(!showCompleted)}
+        >
+          <Icon name="check" size={17} />
+        </button>
+      )}
       {filterMenuOpen && (
         <div
           ref={filterMenuRef}

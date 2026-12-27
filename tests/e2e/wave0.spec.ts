@@ -171,7 +171,8 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
     await expect(page.getByTestId('quick-jump')).toHaveCount(0)
 
     // Shortcuts drawer lists updated shortcuts
-    await page.getByTestId('shortcuts-button').click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-shortcuts').click()
     const drawer = page.getByTestId('shortcuts-drawer')
     await expect(drawer).toBeVisible()
     await expect(drawer).toContainText('Ctrl+Space')
@@ -218,11 +219,13 @@ test.describe('Wave 0 UI, Shortcuts, History, Settings & Linking', () => {
   test('GAP-01-12: More menu opens SettingsModal and theme/font/density persist across reload', async ({ outlinerPage: page, seedTree, reloadAndWait }) => {
     await seedTree([{ key: 'a', text: 'Settings item' }])
 
-    // Direct interchange-toggle remains accessible
-    await page.getByTestId('interchange-toggle').click()
+    // Import & Export remains accessible from the More menu and returns focus
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     await expect(page.getByTestId('interchange-dialog')).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(page.getByTestId('interchange-dialog')).toHaveCount(0)
+    await expect(page.getByTestId('more-menu-button')).toBeFocused()
 
     // Open More menu -> Settings
     await page.getByTestId('more-menu-button').click()

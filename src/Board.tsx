@@ -6,15 +6,17 @@ import type { WorkspaceDerived } from './derived'
 import { computeNumberedIndices, samePlacement, sameRow } from './derived'
 import type { Query } from './search'
 import type { NodeRowChrome } from './editor/NodeRow'
-import {
-  clampColumnWidth,
-  DEFAULT_BOARD_COLUMN_WIDTH,
-  Table,
-  type TableCallbacks,
-} from './Table'
+const DEFAULT_BOARD_COLUMN_WIDTH = 310
+const MIN_BOARD_COLUMN_WIDTH = 180
+const MAX_BOARD_COLUMN_WIDTH = 800
+
+function clampColumnWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_BOARD_COLUMN_WIDTH
+  return Math.max(MIN_BOARD_COLUMN_WIDTH, Math.min(MAX_BOARD_COLUMN_WIDTH, Math.round(width)))
+}
 
 export type RenderRow = (row: Row, chrome?: NodeRowChrome) => ReactNode
-export type BoardMode = 'board' | 'list' | 'table'
+export type BoardMode = 'board' | 'list'
 
 export type BoardRowView = {
   openNotes: ReadonlySet<PlacementId>
@@ -41,7 +43,6 @@ export type BoardProps = {
   onResizeColumn?: (columnPlacementId: PlacementId, width: number | null, columnNodeId: NodeId) => void
   onColumnDragStart?: (event: ReactPointerEvent<HTMLElement>, placementId: PlacementId, sourceKind?: 'handle' | 'bullet') => void
   onCardBulletDragStart?: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
-  tableCallbacks?: TableCallbacks
 }
 
 function rowsFor(
@@ -80,7 +81,6 @@ function renderNestedRows(
   onResizeColumn?: BoardProps['onResizeColumn'],
   onColumnDragStart?: BoardProps['onColumnDragStart'],
   onCardBulletDragStart?: BoardProps['onCardBulletDragStart'],
-  tableCallbacks?: TableCallbacks,
 ): ReactNode[] {
   const siblings = rowsFor(derived, parentId, depth, showCompleted, includedIds)
   const numberedIndices = computeNumberedIndices(siblings)
@@ -108,24 +108,6 @@ function renderNestedRows(
           onResizeColumn={onResizeColumn}
           onColumnDragStart={onColumnDragStart}
           onCardBulletDragStart={onCardBulletDragStart}
-          tableCallbacks={tableCallbacks}
-        />,
-      ]
-    }
-    if (row.node.layoutMode === 'table') {
-      return [
-        rowElement,
-        <Table
-          key={`${row.placement.id}-table`}
-          derived={derived}
-          tablePlacement={row.placement}
-          baseDepth={depth + 1}
-          showCompleted={showCompleted}
-          includedIds={includedIds}
-          inline
-          renderRow={renderRow}
-          view={view}
-          callbacks={tableCallbacks}
         />,
       ]
     }
@@ -145,7 +127,6 @@ function renderNestedRows(
         onResizeColumn,
         onColumnDragStart,
         onCardBulletDragStart,
-        tableCallbacks,
       ),
     ]
   })
@@ -165,7 +146,6 @@ type CardProps = {
   onResizeColumn?: BoardProps['onResizeColumn']
   onColumnDragStart?: BoardProps['onColumnDragStart']
   onCardBulletDragStart?: BoardProps['onCardBulletDragStart']
-  tableCallbacks?: TableCallbacks
 }
 
 function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
@@ -181,13 +161,10 @@ function cardPropsEqual(prev: CardProps, next: CardProps): boolean {
     || prev.onAddChild !== next.onAddChild
     || prev.onResizeColumn !== next.onResizeColumn
     || prev.onColumnDragStart !== next.onColumnDragStart
-    || prev.onCardBulletDragStart !== next.onCardBulletDragStart
-    || prev.tableCallbacks !== next.tableCallbacks) return false
+    || prev.onCardBulletDragStart !== next.onCardBulletDragStart) return false
   if (prev.row.placement.collapsed && !prev.includedIds) return true
   const nested = prev.row.node.layoutMode === 'board'
     || next.row.node.layoutMode === 'board'
-    || prev.row.node.layoutMode === 'table'
-    || next.row.node.layoutMode === 'table'
     || (prev.derived.childCounts.get(prev.row.placement.id) ?? 0) > 0
     || (next.derived.childCounts.get(next.row.placement.id) ?? 0) > 0
   return !nested || prev.derived === next.derived
@@ -207,7 +184,6 @@ const BoardCard = memo(function BoardCard({
   onResizeColumn,
   onColumnDragStart,
   onCardBulletDragStart,
-  tableCallbacks,
 }: CardProps) {
   const { placement, node } = row
   const boardMode = mode === 'board'
@@ -247,19 +223,6 @@ const BoardCard = memo(function BoardCard({
             onResizeColumn={onResizeColumn}
             onColumnDragStart={onColumnDragStart}
             onCardBulletDragStart={onCardBulletDragStart}
-            tableCallbacks={tableCallbacks}
-          />
-        ) : node.layoutMode === 'table' ? (
-          <Table
-            derived={derived}
-            tablePlacement={placement}
-            baseDepth={depth + 1}
-            showCompleted={showCompleted}
-            includedIds={includedIds}
-            inline
-            renderRow={renderRow}
-            view={view}
-            callbacks={tableCallbacks}
           />
         ) : (
           <div className={boardMode ? 'board-card-children' : 'projection-children'}>
@@ -277,7 +240,6 @@ const BoardCard = memo(function BoardCard({
               onResizeColumn,
               onColumnDragStart,
               onCardBulletDragStart,
-              tableCallbacks,
             )}
           </div>
         )
@@ -301,7 +263,6 @@ type ColumnProps = {
   onResizeColumn?: BoardProps['onResizeColumn']
   onColumnDragStart?: BoardProps['onColumnDragStart']
   onCardBulletDragStart?: BoardProps['onCardBulletDragStart']
-  tableCallbacks?: TableCallbacks
 }
 
 function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
@@ -317,8 +278,7 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
     || prev.onAddChild !== next.onAddChild
     || prev.onResizeColumn !== next.onResizeColumn
     || prev.onColumnDragStart !== next.onColumnDragStart
-    || prev.onCardBulletDragStart !== next.onCardBulletDragStart
-    || prev.tableCallbacks !== next.tableCallbacks) return false
+    || prev.onCardBulletDragStart !== next.onCardBulletDragStart) return false
   if (prev.cards.length !== next.cards.length) return false
   for (let index = 0; index < prev.cards.length; index++) {
     if (!sameRow(prev.cards[index], next.cards[index])) return false
@@ -328,12 +288,9 @@ function columnPropsEqual(prev: ColumnProps, next: ColumnProps): boolean {
   const nested = (prev.mode === 'list' && (
     prev.column.node.layoutMode === 'board'
     || next.column.node.layoutMode === 'board'
-    || prev.column.node.layoutMode === 'table'
-    || next.column.node.layoutMode === 'table'
   ))
     || prev.cards.some(card => (!card.placement.collapsed || Boolean(prev.includedIds)) && (
       card.node.layoutMode === 'board'
-      || card.node.layoutMode === 'table'
       || (prev.derived.childCounts.get(card.placement.id) ?? 0) > 0
       || (next.derived.childCounts.get(card.placement.id) ?? 0) > 0
     ))
@@ -355,7 +312,6 @@ const BoardColumn = memo(function BoardColumn({
   onResizeColumn,
   onColumnDragStart,
   onCardBulletDragStart,
-  tableCallbacks,
 }: ColumnProps) {
   const { placement, node } = column
   const boardMode = mode === 'board'
@@ -363,7 +319,7 @@ const BoardColumn = memo(function BoardColumn({
   const cardNumberedIndices = computeNumberedIndices(cards)
 
   const persistedWidth = typeof node.columnWidth === 'number' && Number.isFinite(node.columnWidth) && node.columnWidth > 0
-    ? clampColumnWidth(node.columnWidth, 'board')
+    ? clampColumnWidth(node.columnWidth)
     : null
   const [liveWidth, setLiveWidth] = useState<number | null>(null)
   const [resizing, setResizing] = useState(false)
@@ -392,7 +348,7 @@ const BoardColumn = memo(function BoardColumn({
     const onMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId) return
       moveEvent.preventDefault()
-      latestWidth = clampColumnWidth(startWidth + (moveEvent.clientX - startX), 'board')
+      latestWidth = clampColumnWidth(startWidth + (moveEvent.clientX - startX))
       setLiveWidth(latestWidth)
     }
 
@@ -467,21 +423,8 @@ const BoardColumn = memo(function BoardColumn({
                 onResizeColumn={onResizeColumn}
                 onColumnDragStart={onColumnDragStart}
                 onCardBulletDragStart={onCardBulletDragStart}
-                tableCallbacks={tableCallbacks}
               />
-            : !boardMode && node.layoutMode === 'table'
-              ? <Table
-                  derived={derived}
-                  tablePlacement={placement}
-                  baseDepth={baseDepth + 1}
-                  showCompleted={showCompleted}
-                  includedIds={includedIds}
-                  inline
-                  renderRow={renderRow}
-                  view={view}
-                  callbacks={tableCallbacks}
-                />
-              : cards.map(card => (
+            : cards.map(card => (
                   <BoardCard
                     key={card.placement.id}
                     row={card}
@@ -497,7 +440,6 @@ const BoardColumn = memo(function BoardColumn({
                     onResizeColumn={onResizeColumn}
                     onColumnDragStart={onColumnDragStart}
                     onCardBulletDragStart={onCardBulletDragStart}
-                    tableCallbacks={tableCallbacks}
                   />
                 ))}
           {boardMode && !includedIds && (
@@ -549,7 +491,6 @@ function boardPropsEqual(prev: BoardProps, next: BoardProps): boolean {
     && prev.onResizeColumn === next.onResizeColumn
     && prev.onColumnDragStart === next.onColumnDragStart
     && prev.onCardBulletDragStart === next.onCardBulletDragStart
-    && prev.tableCallbacks === next.tableCallbacks
 }
 
 export const Board = memo(function Board({
@@ -566,23 +507,7 @@ export const Board = memo(function Board({
   onResizeColumn,
   onColumnDragStart,
   onCardBulletDragStart,
-  tableCallbacks,
 }: BoardProps) {
-  if (mode === 'table') {
-    return (
-      <Table
-        derived={derived}
-        tablePlacement={boardPlacement}
-        baseDepth={baseDepth}
-        showCompleted={showCompleted}
-        includedIds={includedIds}
-        inline={inline}
-        renderRow={renderRow}
-        view={view}
-        callbacks={tableCallbacks}
-      />
-    )
-  }
   const boardMode = mode === 'board'
   const columns = rowsFor(derived, boardPlacement.id, baseDepth, showCompleted, includedIds)
   const columnNumberedIndices = computeNumberedIndices(columns)
@@ -609,7 +534,6 @@ export const Board = memo(function Board({
           onResizeColumn={onResizeColumn}
           onColumnDragStart={onColumnDragStart}
           onCardBulletDragStart={onCardBulletDragStart}
-          tableCallbacks={tableCallbacks}
         />
       ))}
       {boardMode && !includedIds && (

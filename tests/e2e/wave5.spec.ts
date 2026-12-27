@@ -51,7 +51,8 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.secB)
 
     // 3. Documented in ShortcutsDrawer
-    await page.getByTestId('shortcuts-button').click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-shortcuts').click()
     const drawer = page.getByTestId('shortcuts-drawer')
     await expect(drawer).toBeVisible()
     await expect(drawer).toContainText('Previous / next sibling page')
@@ -270,7 +271,8 @@ test.describe('Wave 5 — Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () =
     await expect(nodeRow(page, ids.a).getByTestId('attachment-item')).toHaveCount(1)
 
     // 2. Interchange dialog exposes Bulk ZIP download link & backend returns valid ZIP
-    await page.getByTestId('interchange-toggle').click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     const zipLink = page.getByTestId('export-attachments-zip')
     await expect(zipLink).toBeVisible()
     await expect(zipLink).toHaveAttribute('href', '/api/attachments/export.zip')

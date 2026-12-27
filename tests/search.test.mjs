@@ -707,7 +707,6 @@ test('is:todo matches layoutMode=todo (not incomplete bullets) and all node-type
     typedNode('divider', 'Section divider', 'divider'),
     typedNode('code', 'const x = 1', 'code'),
     typedNode('board', 'Kanban board', 'board'),
-    typedNode('table', 'Grid table', 'table'),
   ]
   const placements = [
     makePlacement('home', null, null, 'a'),
@@ -724,7 +723,6 @@ test('is:todo matches layoutMode=todo (not incomplete bullets) and all node-type
     makePlacement('p-divider', 'home', 'divider', 'j'),
     makePlacement('p-code', 'home', 'code', 'k'),
     makePlacement('p-board', 'home', 'board', 'l'),
-    makePlacement('p-table', 'home', 'table', 'm'),
   ]
   const workspace = makeWorkspace(nodes, placements)
   const hits = (q, opts) => [...searchRows(workspace, 'home', q, opts).hits]
@@ -754,7 +752,6 @@ test('is:todo matches layoutMode=todo (not incomplete bullets) and all node-type
   assert.deepEqual(hits('is:code'), ['p-code'])
   assert.deepEqual(hits('is:code-block'), ['p-code'])
   assert.deepEqual(hits('is:board'), ['p-board'])
-  assert.deepEqual(hits('is:table'), ['p-table'])
   assert.deepEqual(hits('is:bullet'), ['p-bullet'])
   assert.deepEqual(hits('is:list'), ['p-bullet'])
 

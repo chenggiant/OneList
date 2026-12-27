@@ -31,8 +31,6 @@ export type NodeRowChrome = {
   className?: string
   indent?: number
   boardRole?: 'column' | 'card'
-  tableRole?: 'header-cell' | 'cell'
-  tableColIndex?: number
   dragKind?: string
   dragId?: string
   handleKind?: 'row' | 'card' | 'column'
@@ -42,8 +40,6 @@ export type NodeRowChrome = {
   numberedIndex?: number
   onDragHandlePointerDown?: (event: ReactPointerEvent<HTMLButtonElement>) => void
   onBulletPointerDown?: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
-  onDuplicateTableColumn?: () => void
-  onDeleteTableColumn?: () => void
 }
 
 export type RowSuggestions = {
@@ -171,8 +167,6 @@ function sameChrome(a: NodeRowChrome | undefined, b: NodeRowChrome | undefined):
   return left.className === right.className
     && left.indent === right.indent
     && left.boardRole === right.boardRole
-    && left.tableRole === right.tableRole
-    && left.tableColIndex === right.tableColIndex
     && left.dragKind === right.dragKind
     && left.dragId === right.dragId
     && left.handleKind === right.handleKind
@@ -181,8 +175,6 @@ function sameChrome(a: NodeRowChrome | undefined, b: NodeRowChrome | undefined):
     && left.numberedIndex === right.numberedIndex
     && left.onDragHandlePointerDown === right.onDragHandlePointerDown
     && left.onBulletPointerDown === right.onBulletPointerDown
-    && left.onDuplicateTableColumn === right.onDuplicateTableColumn
-    && left.onDeleteTableColumn === right.onDeleteTableColumn
     && sameStyle(left.style, right.style)
 }
 
@@ -472,8 +464,7 @@ export const NodeRow = memo(function NodeRow({
   const noteVisible = Boolean(node.note.text) || noteOpen
   const indent = chrome.indent ?? row.depth
   const isBoardItem = Boolean(chrome.boardRole) || Boolean(chrome.className?.includes('board-'))
-  const isTableCell = Boolean(chrome.tableRole)
-  const isCompactLayoutItem = isBoardItem || isTableCell
+  const isCompactLayoutItem = isBoardItem
   const isTemplate = !isCodeBlock && hasTemplateTag(node.text.text)
   const templateLabel = isTemplate ? cleanTemplateTitle(node.text.text) : ''
   const isFolded = placement.collapsed && hasChildren
@@ -481,14 +472,6 @@ export const NodeRow = memo(function NodeRow({
   function selectLayoutMode(mode: LayoutMode) {
     if (mode === 'board') {
       onToggleLayout(row)
-      return
-    }
-    if (mode === 'table') {
-      if (onSetLayoutMode) {
-        onSetLayoutMode(row, layoutMode === 'table' ? 'list' : 'table')
-      } else {
-        onToggleMirrorMenu(placement.id)
-      }
       return
     }
     if (mode === 'code') {
@@ -1151,16 +1134,6 @@ export const NodeRow = memo(function NodeRow({
           </button>
           <button
             type="button"
-            className={'wf-rm-seg-btn' + (layoutMode === 'table' ? ' active' : '')}
-            data-testid="row-menu-table"
-            aria-pressed={layoutMode === 'table'}
-            title={layoutMode === 'table' ? 'Turn into List' : 'Turn into Table'}
-            onClick={() => selectLayoutMode('table')}
-          >
-            <span>Table</span>
-          </button>
-          <button
-            type="button"
             className={'wf-rm-seg-btn' + (isCodeBlock ? ' active' : '')}
             data-testid="row-menu-code-block"
             aria-pressed={isCodeBlock}
@@ -1171,43 +1144,6 @@ export const NodeRow = memo(function NodeRow({
           </button>
         </div>
         <hr className="wf-menu-divider" />
-        {(chrome.onDuplicateTableColumn || chrome.onDeleteTableColumn) && (
-          <>
-            <div className="wf-rm-list" data-testid="table-column-menu">
-              {chrome.onDuplicateTableColumn && (
-                <button
-                  type="button"
-                  className="wf-rm-item"
-                  data-testid="row-menu-duplicate-column"
-                  aria-label="Duplicate column"
-                  onClick={() => {
-                    onToggleMirrorMenu(placement.id)
-                    chrome.onDuplicateTableColumn?.()
-                  }}
-                >
-                  <Icon name="copy" size={14} />
-                  <span>Duplicate column</span>
-                </button>
-              )}
-              {chrome.onDeleteTableColumn && (
-                <button
-                  type="button"
-                  className="wf-rm-item danger"
-                  data-testid="row-menu-delete-column"
-                  aria-label="Delete column"
-                  onClick={() => {
-                    onToggleMirrorMenu(placement.id)
-                    chrome.onDeleteTableColumn?.()
-                  }}
-                >
-                  <Icon name="trash" size={14} />
-                  <span>Delete column</span>
-                </button>
-              )}
-            </div>
-            <hr className="wf-menu-divider" />
-          </>
-        )}
         <div className="wf-rm-list">
           {isCompactLayoutItem && (
             <button

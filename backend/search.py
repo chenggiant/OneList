@@ -391,8 +391,6 @@ def _property_for(lower: str) -> str | None:
         return "isDivider"
     if lower == "is:board":
         return "isBoard"
-    if lower == "is:table":
-        return "isTable"
     if lower in {"is:code-block", "is:codeblock", "is:code"}:
         return "isCodeBlock"
     if lower in {"is:bullet", "is:bullets", "is:list"}:
@@ -1101,8 +1099,6 @@ def _has_property(node: dict[str, Any], doc: dict[str, Any], prop: str, ctx: dic
         return layout_mode == "divider"
     if prop == "isBoard":
         return layout_mode == "board"
-    if prop == "isTable":
-        return layout_mode == "table"
     if prop == "isCodeBlock":
         return layout_mode == "code"
     if prop == "isBullet":

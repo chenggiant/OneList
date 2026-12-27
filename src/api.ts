@@ -109,34 +109,6 @@ export function setColumnWidth(
   return runCommand({ op: 'setColumnWidth', ...input }, cursor)
 }
 
-export function insertTableColumn(
-  input: { tablePlacementId: PlacementId; index?: number; headerText?: string; ensureHeaderRow?: boolean; beforeCursor?: Cursor },
-  cursor: Cursor,
-): Promise<CommandResult> {
-  return runCommand({ op: 'insertTableColumn', ...input }, cursor)
-}
-
-export function moveTableColumn(
-  input: { tablePlacementId: PlacementId; fromIndex: number; toIndex: number; beforeCursor?: Cursor },
-  cursor: Cursor,
-): Promise<CommandResult> {
-  return runCommand({ op: 'moveTableColumn', ...input }, cursor)
-}
-
-export function duplicateTableColumn(
-  input: { tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor },
-  cursor: Cursor,
-): Promise<CommandResult> {
-  return runCommand({ op: 'duplicateTableColumn', ...input }, cursor)
-}
-
-export function deleteTableColumn(
-  input: { tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor },
-  cursor: Cursor,
-): Promise<CommandResult> {
-  return runCommand({ op: 'deleteTableColumn', ...input }, cursor)
-}
-
 export async function history(kind: 'undo' | 'redo'): Promise<CommandResult> {
   const response = await fetch('/api/history/' + kind, {
     method: 'POST',

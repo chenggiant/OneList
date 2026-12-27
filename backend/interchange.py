@@ -1395,7 +1395,7 @@ def export_formatted_html(
             return "ol"
         if mode == "todo":
             return "todo"
-        if mode in {"list", "board", "table"}:
+        if mode in {"list", "board"}:
             return "ul"
         return None
 

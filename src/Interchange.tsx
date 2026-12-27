@@ -536,6 +536,7 @@ export function Interchange({
   hasItems,
   openExternal,
   onCloseExternal,
+  hideTrigger = false,
 }: {
   onImported: (workspace: Workspace) => void
   open?: boolean
@@ -545,6 +546,7 @@ export function Interchange({
   hasItems?: boolean
   openExternal?: boolean
   onCloseExternal?: () => void
+  hideTrigger?: boolean
 }) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const internalOpen = controlledOpen ?? uncontrolledOpen
@@ -558,16 +560,18 @@ export function Interchange({
 
   return (
     <>
-      <button
-        type="button"
-        className="wf-icon-btn"
-        data-testid="interchange-toggle"
-        aria-label="Import / Export"
-        title="Import / Export"
-        onClick={() => setInternalOpen(true)}
-      >
-        <Icon name="download" size={17} />
-      </button>
+      {!hideTrigger && (
+        <button
+          type="button"
+          className="wf-icon-btn"
+          data-testid="interchange-toggle"
+          aria-label="Import / Export"
+          title="Import / Export"
+          onClick={() => setInternalOpen(true)}
+        >
+          <Icon name="download" size={17} />
+        </button>
+      )}
       {isOpen && (
         <InterchangeDialog
           close={handleClose}

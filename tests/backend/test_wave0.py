@@ -27,7 +27,6 @@ ALL_12_MODES = (
     "divider",
     "code",
     "board",
-    "table",
 )
 
 
@@ -147,7 +146,7 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
             json={
                 "op": "batch",
                 "commands": [
-                    {"op": "setLayoutMode", "nodeId": nids["n0"], "layoutMode": "table"},
+                    {"op": "setLayoutMode", "nodeId": nids["n0"], "layoutMode": "board"},
                     {"op": "setLayoutMode", "nodeId": nids["n1"], "layoutMode": "quote"},
                     {"op": "setLayoutMode", "nodeId": nids["n2"], "layoutMode": "divider"},
                 ],
@@ -157,7 +156,7 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
         assert batch_resp.status_code == 200
         ws_batch = client.get("/api/workspace").json()
         modes_by_id = {n["id"]: n["layoutMode"] for n in ws_batch["nodes"]}
-        assert modes_by_id[nids["n0"]] == "table"
+        assert modes_by_id[nids["n0"]] == "board"
         assert modes_by_id[nids["n1"]] == "quote"
         assert modes_by_id[nids["n2"]] == "divider"
 
@@ -191,7 +190,6 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
           <outline text="Line" _layout="hr"/>
           <outline text="Num" layoutMode="numbered"/>
           <outline text="Heading" layoutMode="h2"/>
-          <outline text="Grid" layoutMode="table"/>
         </body></opml>"""
         foreign_resp = client.post("/api/import/opml", json={"opml": foreign_opml})
         assert foreign_resp.status_code == 200, foreign_resp.text
@@ -202,7 +200,6 @@ def test_layout_modes_all_12_commands_delta_undo_redo_and_opml_roundtrip(monkeyp
             "Line": "divider",
             "Num": "numbered",
             "Heading": "h2",
-            "Grid": "table",
         }
 
 

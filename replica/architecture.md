@@ -1,123 +1,200 @@
-# LoomTree architecture
+# LoomTree / OneList Architecture
 
-## Contract
+Single source of truth for the technical architecture, invariants, data models, HTTP/command/MCP contracts, DOM testability rules, and regression test gates. For user-facing behavior specs, see [recon.md](./recon.md); for the database DDL, see [schema.sql](./schema.sql); for the feature matrix, see [features.csv](./features.csv).
 
-LoomTree is a personal local-first outliner. It runs as a single local process with a SQLite file. There is no account system, tenant or organization model, billing, mail service, Redis, queue, Supabase, Firebase or external database process.
+## Contract & Stack
 
-| layer | choice |
-|---|---|
-| Backend | Python 3.12+, FastAPI on a lightweight ASGI server |
-| Persistence | Native `sqlite3`, one file, WAL mode, parameterized SQL and explicit transactions |
-| Frontend | Vite, TypeScript and React 19 |
-| Styling | CSS Custom Properties with light and dark token sets |
-| Tests | pytest for tree, DAG, ranking, OPML and transaction undo. Playwright E2E for keyboard, focus and Selection |
+LoomTree (published as **OneList**) is a personal, single-user, local-first outliner. It runs as a single local process backed by one SQLite file and a DB-adjacent `uploads/` directory. There is no account system, tenant/organization model, billing, mail service, Redis, queue, or external database process.
 
-## Non-negotiable invariants
+| Layer | Choice |
+| --- | --- |
+| Backend | Python 3.12+, FastAPI on Uvicorn ASGI |
+| Persistence | Native `sqlite3`, single file, WAL mode, parameterized SQL, explicit transactions (14 tables in [schema.sql](./schema.sql)) |
+| Frontend | Vite, TypeScript, React 19, installable PWA (`public/manifest.webmanifest` + Web Share Target) |
+| Styling | CSS Custom Properties with `light`/`dark`/`system` themes, `sans`/`serif`/`mono` fonts, `default`/`compact`/`comfortable` density tokens |
+| Automation | Optional local public REST API (`/api/v1/*`) + pure-stdlib stdio MCP server (`backend/mcp_server.py`) |
+| Tests | `pytest` (`tests/backend/`), Node test runner (`tests/*.test.mjs`), Playwright E2E (`tests/e2e/`, 1 worker, 0 retries, isolated `APP_ENV=test`) |
 
-### 1. Nodes, child edges, and placements are separate
+## Non-Negotiable Invariants
 
-`nodes` stores content entities. `child_edges` stores the logical child order for each node. `placements` stores each visible occurrence in a specific parent occurrence. A mirror creates another placement that points to the same node. Every occurrence materializes the same child edges, so content and child changes stay synchronized while `is_collapsed`, focus, zoom, and breadcrumbs remain local to the placement.
+### 1. Nodes, Child Edges, and Placements Are Separate
 
-The root placement is a protected singleton with a null parent. Every other placement has a parent placement. `placements.rank` orders materialized occurrences. `child_edges.rank` orders the logical children. Inserting between siblings creates a new fractional key. No integer renumbering pass is allowed.
+- `nodes` stores content entities (`text_json`, `note_json`, `completed_at`, `layout_mode`, optional `column_width`, `created_at`, `updated_at`).
+- `child_edges` stores logical parent→child relationships and ordering (`rank`).
+- `placements` stores each materialized occurrence inside a specific parent occurrence (`kind IN ('root', 'edge', 'mirror')`, placement-local `is_collapsed`, `rank`).
+- The root placement is a protected singleton (`parent_placement_id IS NULL`, `node_id IS NULL`, `child_edge_id IS NULL`).
+- Inserting between siblings generates a fractional ASCII LexoRank key (`rank_between`) with no full-table integer renumbering pass.
+- Before `movePlacement`, `createMirror`, or `detachMirror`, the backend validates the node-level descendant closure. Cycles roll back and return HTTP `400`.
+- `detachMirror` deep-copies the node and its logical child subtree. `deletePlacement` with `mode='location'` removes one occurrence; `mode='allMirrors'` removes every occurrence of that node.
+- `backlinks` indexes parsed `reference` marks and `[[Title]]` links across **both** `text_json` and `note_json` (note offsets shifted by `utf16_length(text) + 1` to avoid primary-key collisions).
+- New client-generated IDs use short 12-char hex suffixes.
 
-Before `Move`, `CreateMirror`, or `DetachMirror`, the transaction checks the node-level descendant closure. A violation rolls back and returns HTTP 400. Detach deep-copies the node and its logical child subtree. Deleting one mirror removes one occurrence. The mirror panel's delete-all command removes every occurrence for the node.
+### 2. Keyboard, Caret, and IME State Machine
 
-`backlinks` indexes parsed `[[node_id]]` references for reverse lookup.
+- Every keyboard command maps `(ViewMode, NodeState, CaretPos, KeyCombo) → (CommandOp, NextFocusedPlacementId, NextCaretOffset)`.
+- All focus and selection restoration routes through the single Focus and Selection Manager (`src/caret.ts`), never relying on React renders to preserve the caret.
+- In Multi-Pane mode, `src/caret.ts` scopes DOM queries by pane element/ID (`activePaneIdForElement`, `contentFor`, `noteFor`, `restoreCaret`, `restoreNoteCaret`) so duplicate placements across panes never steal focus from each other.
+- Structural shortcuts ignore events while `event.isComposing === true` or `event.keyCode === 229`.
+- `div[data-testid="node-content"][contenteditable="true"][role="textbox"]` remains uncontrolled plain text; decorations, tags, links, dates, notes, attachments, and previews stay outside it.
 
-### 2. Keyboard and caret state machine
+### 3. View and Data Separation
 
-Every keyboard command is normalized from `(ViewMode, NodeState, CaretPos, KeyCombo)` to `(CommandOp, NextFocusedPlacementId, NextCaretOffset)`. The command result is committed before the Focus and Selection Manager restores the DOM selection.
+- **Zoom** is a `rootPlacementId` stored in URL hash (`#/<placementId>`) and per-pane state. Breadcrumbs are derived from the placement parent chain and never mutate data.
+- **Multi-Pane** maintains an array of panes, each with its own `rootId`, `historyStack`/`historyIndex`, `query`, `showCompleted`, breadcrumbs, and close button, while sharing the live workspace graph.
+- **Search** is a pure read-only projection over placements (`src/search.ts` mirrored 1:1 with `backend/search.py`). It keeps matches and complete ancestor paths, prunes unrelated branches, filters cards inside inline Boards, highlights matched ranges, and permits in-place editing.
+- **Board** is a projection when a node has `layout_mode = 'board'` (or at Home when `settings.homeLayoutMode = 'board'`). Direct children render as columns and grandchildren as cards. Drag/resize operations call standard placement and node commands.
 
-When `event.isComposing === true`, the editor must not run Enter split, Backspace merge or `#`, `@`, `[[`, `((` and `/` trigger interception.
+### 4. Incremental Delta Undo/Redo
 
-All focus changes pass through one Focus and Selection Manager. React renders data, then the manager restores the exact placement and offset from the command result.
+- Browser `contenteditable` undo is never the source of truth.
+- `operations` stores compact **row-level forward/inverse deltas** (not full-database snapshots), plus `before_cursor_json` and `after_cursor_json`.
+- API requests sending `X-LoomTree-Response: delta` receive incremental `delta` payloads applied via `applyWorkspaceDelta` (`src/workspace.ts`) so edits scale to large outlines (50k+ nodes).
+- Contiguous typing edits coalesce via `operation_typing` (`typing_group`, `field`, `node_id`, `placement_key`).
+- Attachments participate in undo/redo (`POST /api/nodes/{node_id}/attachments`, `PATCH /api/attachments/{id}`, `DELETE /api/attachments/{id}`): blobs are preserved on delete until history prune/reset so undo restores both DB row and download URL.
+- Queued optimistic commands flush in a single `fetch('/api/commands', { keepalive: true })` batch on `beforeunload`/`pagehide` to prevent data loss on rapid reload.
 
-### 3. View and data separation
+## Domain Data Models
 
-Zoom is a `rootPlacementId` in URL or state. Breadcrumbs are derived from the placement parent chain and never mutate data.
+### `LayoutMode` (11 Supported Modes)
 
-Search is a pure projection. It keeps matching nodes and complete ancestor paths, collapses unrelated branches, highlights matches and still permits in-place edits.
+`list` (default), `numbered`, `todo`, `h1`, `h2`, `h3`, `paragraph`, `quote`, `divider`, `code`, `board`.
 
-Board is a projection of the current node when `layout_mode = 'board'`. Direct children render as columns and grandchildren render as cards. Board drag calls the same placement CRUD commands as list drag.
+> **Intentionally excluded**: `table` layout mode and table-column commands were removed to keep the outline and Board projections focused and simple.
 
-### 4. Transaction undo and redo
+### Rich Text Document & Inline Marks
 
-Browser contenteditable undo is never used as the source of truth. Each atomic command records `forward_ops`, `inverse_ops`, `before_cursor` and `after_cursor`. Text input is debounced into one command batch. Undo and redo run in explicit SQLite transactions and restore data plus cursor placement and offset.
+Every node stores `text` and `note` as `{ text: string, marks: Mark[] }` with UTF-16 code-unit offsets `[start, end)`.
 
-## Data and API boundaries
+| Mark `kind` | Payload / Semantics |
+| --- | --- |
+| `bold`, `italic`, `underline`, `strike`, `code` | Toggleable inline formatting marks (split/merge/normalize across UTF-16 ranges) |
+| `color`, `highlight` | `color` ∈ 10 Workflowy colors: `red`, `orange`, `yellow`, `green`, `teal`, `sky`, `blue`, `purple`, `pink`, `gray` (search aliases: `grey→gray`, `cyan→teal`) |
+| `link` | `href` allowlisted to `http://`, `https://`, `mailto:`, `onelist://`, `workflowy://`; `javascript:`, `data:`, `vbscript:`, `file:` and ASCII control chars strictly rejected |
+| `reference` | Internal link to `targetNodeId` (`[[` picker or internal URL paste), rendered bracket-free |
+| `date` | `date` (`YYYY-MM-DD`), optional `endDate`, optional `time` / `endTime` (`HH:MM`, 00:00–23:59) |
 
-| area | API shape | transaction rule |
-|---|---|---|
-| Tree commands | `GET /api/workspace`, `POST /api/commands` | Validate node closure, edge rank, and placement parent in one transaction |
-| Notes and completion | `POST /api/commands` | Record an inverse operation |
-| Search | `GET /api/search?q=` | Read-only projection over placements |
-| Zoom | Frontend URL state with `rootPlacementId` | No data mutation |
-| Mirrors | `POST /api/commands` | Create, detach, or delete placements with DAG checks |
-| Links | `POST /api/commands`, `GET /api/nodes/{id}/backlinks` | Parse and replace links atomically |
-| Board | Same command endpoint | Layout is a node field, card movement changes a child edge |
-| Import and export | `POST /api/import/{format}`, `GET /api/export/{format}` | Entire import is one explicit transaction |
-| Attachments | `POST /api/nodes/{id}/attachments`, `GET /api/attachments/{id}/content`, `PATCH /api/attachments/{id}`, `DELETE /api/attachments/{id}` | DB-adjacent isolated `uploads/` dir + transactional SQLite metadata |
-| Starred items | `GET /api/starred`, `POST /api/starred`, `PATCH /api/starred/{id}`, `DELETE /api/starred/{id}` | Persist starred placements and named searches locally in SQLite |
-| History | `POST /api/history/undo`, `POST /api/history/redo` | Apply inverse or forward ops and restore cursor |
+`#tag` and `@mention` tokens (including Unicode and emoji tags) are parsed live from plain text in both `text` and `note` (ignoring URLs, emails, and inline code spans).
 
-No route accepts an owner, tenant or auth token because LoomTree is single-user local software.
+### Persisted Settings (`GET/PUT /api/settings`)
 
-## Milestones and hard gates
+Default response (when unset in `settings` table):
 
-### M0. Bottom layer
+```json
+{ "theme": "light", "font": "sans", "density": "default" }
+```
 
-Deliver SQLite bootstrap, schema migrations, WAL transaction wrapper, rank utilities, node and placement CRUD, and a minimal FastAPI shell.
+Optional validated keys (sending `null` clears back to default/omitted):
 
-Hard gate
+| Key | Allowed Values | Notes |
+| --- | --- | --- |
+| `theme` | `'light' \| 'dark' \| 'system'` | Applied to `html[data-theme]` |
+| `font` | `'sans' \| 'serif' \| 'mono'` | Applied to `html[data-font]` |
+| `density` | `'default' \| 'compact' \| 'comfortable'` | Applied to `html[data-density]` |
+| `dateFormat` | string (presets: `YYYY-MM-DD`, `MMM D, YYYY`, `ddd, MMM D, YYYY`, `MM/DD/YYYY`, `DD/MM/YYYY`) | Default display `'YYYY-MM-DD'`; live-reformats all date tags |
+| `weekStart` | `'sunday' \| 'monday'` | Synced across Date Picker, expressions, and client/server search (default `'sunday'`) |
+| `timeFormat` | `'12h' \| '24h'` | Applies when a `date` mark has `time` (`HH:MM`) |
+| `imageThumbSize` / `imageThumbnailSize` | `'big' \| 'small'` | Image upload default width `480px` (`big`) / `200px` (`small`) |
+| `sidebarOpen` | `'true' \| 'false'` | Persisted desktop sidebar open state |
+| `homeLayoutMode` | `'list' \| 'board'` | Root Home layout projection |
+| `userName`, `userEmail`, `userInitials` | string | Profile variables used by `instantiateTemplate` |
 
-- `pytest` covers database bootstrap, insert ordering, parameterized queries and rollback on a failed transaction.
-- Playwright opens the local app, creates three nodes and asserts the DOM order and one stable `data-placement-id` per row.
+## Complete HTTP API Surface (`backend/app.py`)
 
-### M1. Skeleton and keyboard state machine
+### Workspace, Search, Tags, Links & Dates
 
-Deliver the list canvas, breadcrumb Zoom, Enter split, Backspace merge, Tab and Shift+Tab, Arrow navigation, IME guard and Focus and Selection Manager.
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /api/health` | Liveness check |
+| `GET /api/workspace` | Full v2 workspace snapshot (`version`, `rootPlacementId`, `nodes`, `placements`, `edges`) |
+| `GET /api/search` | Server-side search (`?q=`, `showCompleted`, optional `weekStart`) matching client projection |
+| `GET /api/dates/found` | Live index of dated nodes (`?from=`, `?to=`, `?rootPlacementId=`) across `text_json` & `note_json` |
+| `GET /api/backlinks` | All incoming backlinks map for the workspace |
+| `GET /api/nodes/{node_id}/backlinks` | Incoming backlinks for a single node |
+| `GET /api/tags` | Tag index `{ tags: [{ tag, count, color }] }` sorted by count desc, tag asc |
+| `GET /api/tag-colors` | Persisted `#tag`/`@mention` color map |
+| `PUT /api/tag-colors` | Set or clear color for a tag |
+| `GET /api/link-title` | SSRF-hardened URL title resolver (1.5 MB streaming head cap, YouTube oEmbed + HTML `og:title`/`twitter:title`/`<title>`) |
 
-Hard gate
+### Commands & History
 
-- `pytest` runs the keyboard command matrix and verifies all valid transitions return the expected placement and offset.
-- Playwright presses real Enter, Tab, Shift+Tab, ArrowUp, ArrowDown and composition events. It asserts `document.activeElement`, `window.getSelection().anchorOffset` and the next placement ID.
+- `POST /api/commands` — executes one command (or atomic `batch` up to `MAX_BATCH_COMMANDS`) in one SQLite transaction with undo/redo capture and optional delta response (`X-LoomTree-Response: delta`).
+  - **19 supported ops**: `editText`, `editNote`, `toggleCompleted`, `setLayoutMode`, `setColumnWidth` (`40..2400` int or `null`), `setCollapsed`, `rebuildBacklinks`, `splitPlacement`, `createPlacement`, `createMirror`, `detachMirror`, `movePlacement`, `deletePlacement`, `mergePlacement`, `duplicatePlacement`, `instantiateTemplate`, `sortChildren` (`az`|`za`|`date`|`incomplete`|`created`|`updated`), `renameTag`, `batch`.
+- `POST /api/history/undo` — applies latest inverse delta and restores `before_cursor`.
+- `POST /api/history/redo` — applies next forward delta and restores `after_cursor`.
 
-### M2. Undo, Note, completion and inline style
+### Interchange (Import & Export)
 
-Deliver Note editing, completion visibility, bold, italic, underline, external links and command-level Undo/Redo.
+| Method & Path | Purpose |
+| --- | --- |
+| `POST /api/import/plain` | Indented plain-text import (`clean` or `append`) |
+| `POST /api/import/opml` | Native `_loomtree_*` OPML (including `_loomtree_column_width` & `_loomtree_layout_mode`) + foreign OPML aliases (`clean` or `append`) |
+| `POST /api/import/markdown` | Structured Markdown import (`clean` or `append`) |
+| `POST /api/export` | Full or scoped (`placementId` / `placementIds`) export in `opml`, `markdown`, `plain`, or `html` → `{ format, content, filename }` |
+| `GET /api/export/plain` | Legacy full plain-text download |
+| `GET /api/export/opml` | Legacy full OPML download |
 
-Hard gate
+### Attachments (Local `uploads/`, 25 MB Limit)
 
-- `pytest` round-trips note lines and inline AST, toggles completion, and applies forward then inverse operations.
-- Playwright uses Shift+Enter, Cmd/Ctrl+Enter, selection formatting and Cmd/Ctrl+Z. It asserts note text, marks, completion class, active element and selection offset after undo.
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /api/attachments` | List all attachments |
+| `GET /api/attachments/export.zip` | Bulk ZIP archive download (`application/zip`, safe deduplicated filenames; valid empty ZIP when empty) |
+| `POST /api/nodes/{node_id}/attachments` | Upload file (history-tracked; enforces 25 MB max) |
+| `GET /api/attachments/{attachment_id}/content` | Serve stored file (supports `?inline=1` for `%PDF-` magic-byte verified inline PDFs) |
+| `GET /api/attachments/{attachment_id}/file` | Alias of `/content` (same `?inline=1` magic-byte verification + `X-Content-Type-Options: nosniff`; spoofed PDFs forced to `attachment`) |
+| `PATCH /api/attachments/{attachment_id}` | Update `displayWidth` / metadata (history-tracked) |
+| `DELETE /api/attachments/{attachment_id}` | Remove DB row (history-tracked; preserves blob until prune/reset for undo) |
 
-### M3. Search and tree pruning
+### Starred Items, Custom Shortcuts & Settings
 
-Deliver `#tag`, `@mention`, `is:complete` / `is:completed`, `-keyword` / `-#tag` / `-@mention` exclusions, all-caps `OR` union parsing, direct click-to-filter/toggle on inline tags (in text, notes, and board cards), frequency-ordered `#`/`@` autocomplete, URL `?q=` sync, bottom match summary pill, ancestor retention, inline match highlights, and in-place editing in filtered mode.
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /api/starred` | List starred pages & searches ordered by `rank ASC, created_at ASC, id ASC` |
+| `POST /api/starred` | Star a page or search |
+| `PATCH /api/starred/reorder` | Atomic rank reorder `{ ids: string[] }` |
+| `PATCH /api/starred/{star_id}` | Rename custom label |
+| `DELETE /api/starred/{star_id}` | Unstar item |
+| `GET /api/shortcuts` | List custom JumpTo text shortcuts |
+| `POST /api/shortcuts` | Create shortcut (`code` trimmed lowercase; `409` on duplicate) |
+| `PATCH /api/shortcuts/{shortcut_id}` | Update shortcut |
+| `DELETE /api/shortcuts/{shortcut_id}` | Delete shortcut |
+| `GET /api/settings` | Read merged settings |
+| `PUT /api/settings` | Validate and persist settings patch |
 
-Hard gate
+### Local Public REST API (`/api/v1/*`) & Local MCP Server
 
-- `pytest` tests parser precedence, exclusion, ancestor retention and hidden completed nodes.
-- Playwright enters `#p1`, `is:completed` and `-p2`, then asserts visible placement IDs, ancestor chain and highlighted ranges. It edits a visible match and verifies the source node changed.
+- **Public REST API** (`backend/app.py`):
+  - `GET /api/v1/nodes` (list root or `?parentId=`)
+  - `POST /api/v1/nodes` (create node, `201`)
+  - `GET /api/v1/nodes/{placement_id}`
+  - `PATCH /api/v1/nodes/{placement_id}`
+  - `DELETE /api/v1/nodes/{placement_id}`
+  - `GET /api/v1/search?q=`
+  - **Optional Auth**: When `ONELIST_API_KEY` is non-empty, `/api/v1/*` requires `Authorization: Bearer <ONELIST_API_KEY>` (else `401`). When unset, local access is allowed. `/api/test/*` is never exposed under `/api/v1`.
+- **Local MCP Server** (`backend/mcp_server.py`):
+  - Pure-stdlib JSON-RPC 2.0 over stdio (`onelist-mcp`) plus importable `handle_jsonrpc_message(msg, db_path=...)`.
+  - Exposes 7 tools: `list_nodes`, `get_node`, `search_nodes`, `create_node`, `update_node`, `complete_node`, `delete_node`.
 
-### M4. Drag, Mirror and Backlinks
+### Test-Only Routes (`APP_ENV=test` Only)
 
-Deliver drag reorder, cross-level move, LexoRank insertion, mirror creation, independent placement collapse, DAG checks and backlink indexing.
+- `GET /api/outline`, `POST /api/test/reset`, `POST /api/test/seed`.
 
-Hard gate
+## DOM & Testability Contract
 
-- `pytest` proves rank insertion does not renumber siblings, rejects self and descendant cycles with a 400, creates two placements for one node and rebuilds backlinks.
-- Playwright drags a card and a list node, creates a mirror, collapses one placement, types `[[target]]` and asserts the reverse backlink list.
+Core M1 contracts (enforced by [AGENTS.md](../AGENTS.md)):
+- Canvas: `main[data-testid="outliner-root"]` with `data-root-placement-id` (in Multi-Pane mode, active pane exposes `outliner-root` and every pane container exposes `data-testid="workspace-pane"` + `data-pane-id` + `data-pane-active`).
+- Breadcrumbs: `nav[data-testid="breadcrumbs"]` and `a[data-testid="breadcrumb-item"][data-placement-id]`.
+- Visible rows: `data-testid="node-row"`, `data-placement-id`, `data-node-id`, `data-depth`, `data-collapsed`, plus `data-node-type` for typed modes.
+- Controls: `node-toggle`, `node-bullet`, `div[data-testid="node-content"][contenteditable="true"][role="textbox"]`.
+- Simplified Workflowy top bar (`.wf-header-right`): Search (`search-input`), `star-page-button`, `completed-visibility-toggle`, single `layout-toggle-board` (List↔Board), `more-menu-button` (`⋮` housing `more-menu-settings`, `more-menu-interchange`, `more-menu-tag-manager`, `more-menu-shortcuts`, expand/collapse all, sort, completed toggle), hairline divider, `pane-split-button` (`newPane` icon), plus `pane-close-button` when multi-pane.
 
-### M5. Board and OPML interchange
+## Regression Test Suite & Gates
 
-Deliver Board projection, column and card drag, OPML and plain-text import/export, including notes, inline marks, completion and collapsed placement state.
+All changes must keep these gates green (never modify `tests/e2e/m1-*.spec.ts`, `tests/e2e/helpers/`, `tests/e2e/fixtures/`, or `data/loomtree.sqlite3`):
 
-Hard gate
-
-- `pytest` imports and exports a fixture with the sandbox's 15 semantic nodes and compares a normalized round trip. It verifies board children are placements and that a failed import leaves the database unchanged.
-- Playwright switches Board on, asserts columns and cards, drags a card between columns, exports OPML and plain text, imports both into a clean database and checks DOM structure and completion state.
-
-## Naming and brand sweep
-
-No implementation identifier, visible label, style token, configuration value or asset may include the original product brand, logo or palette variables. The product name is LoomTree and the visual tokens are project-owned.
+| Gate | Command | Current Coverage |
+| --- | --- | --- |
+| Typecheck & Build | `npm run build` (`tsc --noEmit && vite build`) | 0 errors |
+| Node Unit Tests | `npm test` (`node --test tests/*.test.mjs`) | **65 tests** (`dates`, `editor`, `rank`, `search`, `workspace`) |
+| Backend Pytest | `npm run test:backend` (`.venv/bin/pytest -q`) | **124 tests** (`m1`, `graph`, `documents`, `search`, `interchange`, `routes`, `integration`, `attachments_starred`, `link_title`, `delta_history_perf`, `production_hardening`, `backend_regressions`, `bootstrap`, `public_api`, `wave0`–`wave5`) |
+| Full Playwright E2E | `npm run test:e2e` (`node scripts/test-e2e.mjs`, 1 worker, 0 retries, `APP_ENV=test`) | **143 tests** (`m1-*`, `m2-*`, `m3-*`, `m4-*`, `m5-*`, `backend-pending-mirrored-edges`, `bootstrap-sandbox`, `code-blocks`, `cursor-navigation`, `date-tags`, `frontend-fixes`, `gaps-4-7-8`, `internal-links`, `link-detection`, `tags-mentions`, `text-formatting-alignment`, `workflowy-basics`, `workflowy-search`, `wave0`–`wave5`) |

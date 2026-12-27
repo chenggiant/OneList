@@ -8,7 +8,8 @@ test.describe('M5 interchange dialog', () => {
     await seedTree([{ key: 'root', text: 'UI Root', children: [{ key: 'child', text: 'UI Child' }] }])
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => undefined)
 
-    await page.getByRole('button', { name: 'Import / Export' }).click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     const dialog = page.getByRole('dialog', { name: 'Import and export' })
     await expect(dialog).toBeVisible()
 
@@ -87,7 +88,8 @@ test.describe('M5 interchange dialog', () => {
     await page.reload()
     await page.getByTestId('outliner-root').waitFor({ state: 'visible' })
 
-    await page.getByRole('button', { name: 'Import / Export' }).click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     const dialog = page.getByRole('dialog', { name: 'Import and export' })
     await page.getByLabel('Import file').setInputFiles({
       name: 'workspace.opml',
@@ -111,7 +113,8 @@ test.describe('M5 interchange dialog', () => {
     await request.post(`${API}/api/test/reset`)
     await page.goto('/')
     await page.getByTestId('outliner-root').waitFor({ state: 'visible' })
-    await page.getByRole('button', { name: 'Import / Export' }).click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     const plainDialog = page.getByRole('dialog', { name: 'Import and export' })
     await page.getByLabel('Import format').selectOption('plain')
     await page.getByLabel('Import content').fill('Pasted root\n  Pasted child\n    Pasted grandchild')

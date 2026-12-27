@@ -186,7 +186,6 @@ def test_search_is_todo_fix_and_all_node_type_operators(monkeypatch, tmp_path):
             {"key": "divider", "text": "Section break"},
             {"key": "code", "text": "const x = 1"},
             {"key": "board", "text": "Kanban board"},
-            {"key": "table", "text": "Data table"},
         ]}).json()
         pids = ids["placementIds"]
         nids = ids["nodeIds"]
@@ -204,7 +203,6 @@ def test_search_is_todo_fix_and_all_node_type_operators(monkeypatch, tmp_path):
             "divider": "divider",
             "code": "code",
             "board": "board",
-            "table": "table",
         }
         for key, mode in modes.items():
             assert client.post("/api/commands", json={
@@ -250,7 +248,6 @@ def test_search_is_todo_fix_and_all_node_type_operators(monkeypatch, tmp_path):
         assert hits("is:code") == [pids["code"]]
         assert hits("is:code-block") == [pids["code"]]
         assert hits("is:board") == [pids["board"]]
-        assert hits("is:table") == [pids["table"]]
         assert hits("is:bullet") == [pids["bullet"]]
         assert hits("is:list") == [pids["bullet"]]
 

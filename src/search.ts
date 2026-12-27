@@ -33,7 +33,6 @@ export type PropertyOperator =
   | 'isQuote'
   | 'isDivider'
   | 'isBoard'
-  | 'isTable'
   | 'isCodeBlock'
   | 'isBullet'
 export type FormatStyleValue = 'bold' | 'italic' | 'underline' | 'strike' | 'code'
@@ -365,7 +364,6 @@ function propertyFor(lower: string): PropertyOperator | null {
   if (lower === 'is:quote' || lower === 'is:blockquote') return 'isQuote'
   if (lower === 'is:divider') return 'isDivider'
   if (lower === 'is:board') return 'isBoard'
-  if (lower === 'is:table') return 'isTable'
   if (lower === 'is:code-block' || lower === 'is:codeblock' || lower === 'is:code') return 'isCodeBlock'
   if (lower === 'is:bullet' || lower === 'is:bullets' || lower === 'is:list') return 'isBullet'
   return null
@@ -1217,8 +1215,6 @@ function hasProperty(node: Node, doc: NodeDoc, prop: PropertyOperator, ctx: Matc
       return node.layoutMode === 'divider'
     case 'isBoard':
       return node.layoutMode === 'board'
-    case 'isTable':
-      return node.layoutMode === 'table'
     case 'isCodeBlock':
       return node.layoutMode === 'code'
     case 'isBullet':

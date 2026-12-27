@@ -275,7 +275,8 @@ test.describe('frontend review fixes', () => {
       if (requestEvent.method() === 'POST' && requestEvent.url().includes('/api/history/')) historyCalls.push(requestEvent.url())
     })
 
-    await page.getByTestId('interchange-toggle').click()
+    await page.getByTestId('more-menu-button').click()
+    await page.getByTestId('more-menu-interchange').click()
     const dialog = page.getByTestId('interchange-dialog')
     await expect(dialog).toBeVisible()
     const area = dialog.getByTestId('interchange-content')
@@ -392,8 +393,9 @@ test.describe('frontend review fixes', () => {
 
   test('interchange dialog takes focus and Escape returns focus to its trigger', async ({ outlinerPage: page, seedTree }) => {
     await seedTree([{ key: 'source', text: 'Source' }])
-    const toggle = page.getByTestId('interchange-toggle')
+    const toggle = page.getByTestId('more-menu-button')
     await toggle.click()
+    await page.getByTestId('more-menu-interchange').click()
     const dialog = page.getByTestId('interchange-dialog')
     await expect(dialog).toBeVisible()
     await expect.poll(async () => dialog.evaluate(element => element.contains(document.activeElement))).toBe(true)
