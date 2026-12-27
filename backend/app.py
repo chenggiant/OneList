@@ -1274,6 +1274,20 @@ def seed_bootstrap_if_empty() -> bool:
                     "INSERT OR IGNORE INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?)",
                     (tag, color, timestamp),
                 )
+            for sc in meta.get("shortcuts", []):
+                db.execute(
+                    "INSERT OR IGNORE INTO shortcuts(id, code, target_type, placement_id, query, label, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        sc["id"],
+                        sc["code"],
+                        sc["targetType"],
+                        sc.get("placementId"),
+                        sc.get("query"),
+                        sc.get("label", ""),
+                        sc.get("createdAt") or timestamp,
+                    ),
+                )
         db.execute("DELETE FROM operation_typing")
         db.execute("DELETE FROM operations")
         db.execute("UPDATE history_state SET applied_sequence = 0 WHERE singleton = 1")

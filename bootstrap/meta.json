@@ -1,19 +1,59 @@
 {
   "starredItems": [
     {
-      "id": "ef314357692641c9aac940cf740bded3",
+      "id": "s00000000001",
+      "kind": "page",
+      "placementId": "p00000000002",
+      "query": "",
+      "label": "Project Board",
+      "rank": 0,
+      "createdAt": "2026-12-27T00:00:00+00:00"
+    },
+    {
+      "id": "s00000000002",
+      "kind": "search",
+      "placementId": "home",
+      "query": "is:todo -is:complete",
+      "label": "Open To-dos",
+      "rank": 1,
+      "createdAt": "2026-12-27T00:00:00+00:00"
+    },
+    {
+      "id": "s00000000003",
       "kind": "search",
       "placementId": "home",
       "query": "#today",
-      "label": "",
-      "createdAt": "2026-12-23T14:14:50.354460+00:00"
+      "label": "Today",
+      "rank": 2,
+      "createdAt": "2026-12-27T00:00:00+00:00"
     }
   ],
   "tagColors": {
-    "#p2": "orange",
     "#work": "blue",
-    "@bob": "green",
-    "@now": "red",
-    "@tag": "yellow"
-  }
+    "#p1": "red",
+    "#p2": "orange",
+    "#today": "purple",
+    "@alice": "teal",
+    "@bob": "green"
+  },
+  "shortcuts": [
+    {
+      "id": "sc0000000001",
+      "code": "board",
+      "targetType": "placement",
+      "placementId": "p00000000002",
+      "query": null,
+      "label": "Project Board",
+      "createdAt": "2026-12-27T00:00:00+00:00"
+    },
+    {
+      "id": "sc0000000002",
+      "code": "todos",
+      "targetType": "search",
+      "placementId": "home",
+      "query": "is:todo -is:complete",
+      "label": "Open To-dos",
+      "createdAt": "2026-12-27T00:00:00+00:00"
+    }
+  ]
 }
