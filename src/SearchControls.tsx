@@ -254,6 +254,13 @@ function operatorTokenAtCaret(raw: string, caret: number) {
   return { start, end, items }
 }
 
+const COLOR_STYLE_FILTER_PRESETS: Array<{ label: string; token: string }> = [
+  { label: 'Highlighted', token: 'highlight:any' },
+  { label: 'Colored text', token: 'text:any' },
+  { label: 'Bold', token: 'text:bold' },
+  { label: 'Italic', token: 'text:italic' },
+]
+
 type SearchControlsProps = {
   value: string
   onChange: (value: string) => void
@@ -261,6 +268,8 @@ type SearchControlsProps = {
   query: Query
   showCompleted: boolean
   onShowCompletedChange: (value: boolean) => void
+  isZoomed?: boolean
+  onSearchEverywhere?: () => void
   isStarredSearch?: boolean
   onToggleStarSearch?: () => void
   hasSearchShortcut?: boolean
@@ -274,6 +283,8 @@ export function SearchControls({
   query,
   showCompleted,
   onShowCompletedChange,
+  isZoomed,
+  onSearchEverywhere,
   isStarredSearch,
   onToggleStarSearch,
   hasSearchShortcut,
@@ -563,6 +574,17 @@ export function SearchControls({
           </button>
         )}
       </div>
+      {isZoomed && hasValue && onSearchEverywhere && (
+        <button
+          type="button"
+          className="wf-search-everywhere-btn"
+          data-testid="search-everywhere-button"
+          title="Search everywhere from Home"
+          onClick={onSearchEverywhere}
+        >
+          Search everywhere
+        </button>
+      )}
       {filterTokens.length > 0 && (
         <div className="search-filters" data-testid="search-filters" aria-label="Active search filters">
           {filterTokens.map(({ token, index }) => (
@@ -698,6 +720,53 @@ export function SearchControls({
                 </button>
               )
             })}
+          </div>
+          <div className="search-filter-divider" />
+          <div className="sf-section-label">Colors</div>
+          <div className="sf-activity-grid" role="group" aria-label="Color and styling filters">
+            {COLOR_STYLE_FILTER_PRESETS.map((preset) => {
+              const isActive = activeTokenSet.has(preset.token)
+              return (
+                <button
+                  key={preset.token}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={isActive}
+                  className={'search-filter-chip' + (isActive ? ' active' : '')}
+                  data-testid="search-filter-option"
+                  data-filter-token={preset.token}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    update(toggleQueryToken(value, preset.token))
+                    input.current?.focus()
+                  }}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+          <div className="sf-ops-bar">
+            {(['color:', 'highlight:', 'text:', 'in:backlink:'] as const).map((prefix) => (
+              <button
+                key={prefix}
+                type="button"
+                className="search-filter-op-btn"
+                data-testid="search-color-prefix"
+                data-filter-prefix={prefix}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const trimmed = value.trim()
+                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                  setFilterMenuOpen(false)
+                  pendingCaret.current = next.length
+                  update(next)
+                  input.current?.focus()
+                }}
+              >
+                {prefix}
+              </button>
+            ))}
           </div>
           <div className="search-filter-divider" />
           <div className="sf-section-label">Dates</div>

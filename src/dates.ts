@@ -4,8 +4,10 @@
  */
 
 export type WeekStart = 'sunday' | 'monday'
+export type TimeFormat = '12h' | '24h'
 
 export const DEFAULT_DATE_FORMAT = 'YYYY-MM-DD'
+export const DEFAULT_TIME_FORMAT: TimeFormat = '24h'
 
 export const DATE_FORMAT_PRESETS: ReadonlyArray<{ value: string; label: string; example: string }> = [
   { value: 'YYYY-MM-DD', label: 'YYYY-MM-DD', example: '2026-12-25' },
@@ -191,10 +193,39 @@ export function formatDateWithPattern(iso: string, format: string = DEFAULT_DATE
   })
 }
 
-export function formatDateRange(date: string, endDate?: string, dateFormat: string = DEFAULT_DATE_FORMAT): string {
-  const startLabel = formatDateWithPattern(date, dateFormat)
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
+
+export function isValidTime(raw: string | undefined | null): raw is string {
+  return typeof raw === 'string' && TIME_RE.test(raw)
+}
+
+export function formatTime(time: string, timeFormat: TimeFormat = DEFAULT_TIME_FORMAT): string {
+  const match = TIME_RE.exec(time)
+  if (!match) return time
+  const hours = Number(match[1])
+  const minutes = match[2]
+  if (timeFormat === '12h') {
+    const suffix = hours >= 12 ? 'PM' : 'AM'
+    const hour12 = hours % 12 === 0 ? 12 : hours % 12
+    return `${hour12}:${minutes} ${suffix}`
+  }
+  return `${match[1]}:${minutes}`
+}
+
+export function formatDateRange(
+  date: string,
+  endDate?: string,
+  dateFormat: string = DEFAULT_DATE_FORMAT,
+  time?: string,
+  endTime?: string,
+  timeFormat: TimeFormat = DEFAULT_TIME_FORMAT,
+): string {
+  const startBase = formatDateWithPattern(date, dateFormat)
+  const startLabel = isValidTime(time) ? `${startBase} ${formatTime(time, timeFormat)}` : startBase
   if (endDate && endDate !== date) {
-    return `${startLabel} - ${formatDateWithPattern(endDate, dateFormat)}`
+    const endBase = formatDateWithPattern(endDate, dateFormat)
+    const endLabel = isValidTime(endTime) ? `${endBase} ${formatTime(endTime, timeFormat)}` : endBase
+    return `${startLabel} - ${endLabel}`
   }
   return startLabel
 }

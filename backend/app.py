@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hmac
+import io
 import json
 import logging
 import mimetypes
@@ -12,6 +14,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import zipfile
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +22,7 @@ from typing import Any, AsyncIterator, Iterator
 from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from backend.backlinks import rebuild_backlinks, rebuild_backlinks_many
@@ -52,6 +55,9 @@ from backend.graph import (
     move_table_column,
     new_id,
     now,
+    rank_between,
+    rename_tag,
+    resolve_rank,
     seed_tree,
     set_collapsed,
     sort_children,
@@ -73,7 +79,7 @@ from backend.history import (
     restore_snapshot,
 )
 from backend.migration import connect_database
-from backend.search import search_workspace
+from backend.search import extract_tokens, search_workspace
 
 APP_VERSION = "0.0.2"
 ROOT = Path(__file__).resolve().parent.parent
@@ -801,6 +807,14 @@ def _apply_sub_command_in_capture(db: sqlite3.Connection, command: dict[str, Any
             raise HTTPException(400, "Missing index")
         fallback_pid = delete_table_column(db, table_pid, command["index"])
         return {"placementId": fallback_pid, "start": 0, "end": 0}
+    if op == "renameTag":
+        from_tag = _require_str(command, "fromTag")
+        to_tag = _require_str(command, "toTag")
+        changed_nodes = set()
+        rename_tag(db, from_tag, to_tag, changed_nodes=changed_nodes)
+        if changed_nodes:
+            rebuild_backlinks_many(db, changed_nodes)
+        return None
     raise HTTPException(400, "Unknown command")
 
 
@@ -1020,6 +1034,7 @@ def execute_command(
         "moveTableColumn",
         "duplicateTableColumn",
         "deleteTableColumn",
+        "renameTag",
         "batch",
     }:
         with capture_delta(db) as recorder:
@@ -1213,6 +1228,13 @@ def execute_command(
                 if raw_before_cursor is None:
                     before_cursor = {"placementId": placement_id or table_pid, "start": 0, "end": 0}
                 placement_id = delete_table_column(db, table_pid, command["index"])
+            elif op == "renameTag":
+                from_tag = _require_str(command, "fromTag")
+                to_tag = _require_str(command, "toTag")
+                changed_nodes = set()
+                rename_tag(db, from_tag, to_tag, changed_nodes=changed_nodes)
+                if changed_nodes:
+                    rebuild_backlinks_many(db, changed_nodes)
             elif op == "batch":
                 sub_commands = command.get("commands")
                 if not isinstance(sub_commands, list):
@@ -1834,11 +1856,113 @@ def all_backlinks() -> list[dict[str, Any]]:
         ]
 
 
+def _collect_unreferenced_storage(
+    db: sqlite3.Connection, candidates: set[str]
+) -> list[str]:
+    orphans: list[str] = []
+    for storage_name in candidates:
+        still_live = db.execute(
+            "SELECT 1 FROM attachments WHERE storage_name = ? LIMIT 1",
+            (storage_name,),
+        ).fetchone()
+        if still_live:
+            continue
+        still_in_history = db.execute(
+            "SELECT 1 FROM operations WHERE instr(forward_ops_json, ?) > 0 "
+            "OR instr(inverse_ops_json, ?) > 0 LIMIT 1",
+            (storage_name, storage_name),
+        ).fetchone()
+        if not still_in_history:
+            orphans.append(storage_name)
+    return orphans
+
+
+def _record_meta_operation(
+    db: sqlite3.Connection,
+    command_name: str,
+    forward_delta: dict[str, Any],
+    inverse_delta: dict[str, Any],
+    *,
+    orphan_uploads: list[str] | None = None,
+) -> None:
+    applied = db.execute(
+        "SELECT applied_sequence FROM history_state WHERE singleton = 1"
+    ).fetchone()["applied_sequence"]
+    redo_rows = db.execute(
+        "SELECT forward_ops_json, inverse_ops_json FROM operations WHERE sequence > ?",
+        (applied,),
+    ).fetchall()
+    redo_candidates: set[str] = set()
+    for row in redo_rows:
+        for raw_json in (row["forward_ops_json"], row["inverse_ops_json"]):
+            if '"attachments"' in raw_json:
+                try:
+                    redo_candidates.update(extract_delta_storage_names(json.loads(raw_json)))
+                except (TypeError, ValueError):
+                    pass
+    db.execute("DELETE FROM operation_typing WHERE sequence > ?", (applied,))
+    db.execute("DELETE FROM operations WHERE sequence > ?", (applied,))
+    empty_cursor = json.dumps({"placementId": None, "start": 0, "end": 0})
+    db.execute(
+        "INSERT INTO operations(id, command_name, forward_ops_json, inverse_ops_json, "
+        "before_cursor_json, after_cursor_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_id(),
+            command_name,
+            json.dumps(forward_delta),
+            json.dumps(inverse_delta),
+            empty_cursor,
+            empty_cursor,
+            now(),
+        ),
+    )
+    sequence = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    db.execute("UPDATE history_state SET applied_sequence = ? WHERE singleton = 1", (sequence,))
+    pruned = _prune_history(db)
+    if redo_candidates:
+        pruned.extend(_collect_unreferenced_storage(db, redo_candidates))
+    if pruned and orphan_uploads is not None:
+        orphan_uploads.extend(pruned)
+
+
 @app.get("/api/attachments")
 def list_attachments() -> list[dict[str, Any]]:
     with read_connection() as db:
         rows = db.execute("SELECT * FROM attachments ORDER BY created_at, id").fetchall()
         return [_attachment_dto(row) for row in rows]
+
+
+@app.get("/api/attachments/export.zip")
+def export_attachments_zip() -> Response:
+    with read_connection() as db:
+        rows = db.execute(
+            "SELECT id, filename, storage_name FROM attachments ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+    buf = io.BytesIO()
+    used_names: set[str] = set()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for row in rows:
+            file_path = _resolve_upload_path(row["storage_name"])
+            if file_path is None or not file_path.is_file():
+                continue
+            safe_name = _safe_filename(row["filename"])
+            stem = Path(safe_name).stem or "attachment"
+            suffix = Path(safe_name).suffix
+            candidate = safe_name
+            counter = 2
+            while candidate.lower() in used_names:
+                candidate = f"{stem} ({counter}){suffix}"
+                counter += 1
+            used_names.add(candidate.lower())
+            zf.writestr(candidate, file_path.read_bytes())
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="onelist-attachments.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/api/nodes/{node_id}/attachments")
@@ -1899,6 +2023,7 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
     # Write payload to a temporary file outside the SQLite write transaction.
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
+    orphans: list[str] = []
     try:
         fd, tmp_name = tempfile.mkstemp(prefix=".upload_", dir=UPLOADS_DIR)
         tmp_path = Path(tmp_name)
@@ -1914,16 +2039,26 @@ async def upload_attachment(node_id: str, request: Request) -> dict[str, Any]:
                 settings = _load_settings(db)
                 img_size = settings.get("imageThumbnailSize") or settings.get("imageThumbSize")
                 default_width = 200 if img_size == "small" else 480
-            db.execute(
-                "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (attachment_id, node_id, filename, mime_type, len(raw_bytes), storage_name, default_width, timestamp),
+            with capture_delta(db) as recorder:
+                db.execute(
+                    "INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (attachment_id, node_id, filename, mime_type, len(raw_bytes), storage_name, default_width, timestamp),
+                )
+            _record_meta_operation(
+                db,
+                "uploadAttachment",
+                recorder.forward,
+                recorder.inverse,
+                orphan_uploads=orphans,
             )
             row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
             dto = _attachment_dto(row)
 
         os.replace(tmp_path, target_path)
         tmp_path = None
+        if orphans:
+            _unlink_orphan_uploads(orphans)
         return dto
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -1996,37 +2131,45 @@ def update_attachment(attachment_id: str, body: dict[str, Any]) -> dict[str, Any
         if not isinstance(width, (int, float)) or isinstance(width, bool):
             raise HTTPException(400, "Invalid displayWidth")
         width = max(120, min(1200, int(round(width))))
+    orphans: list[str] = []
     with transaction() as db:
         row = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Attachment not found")
-        db.execute("UPDATE attachments SET display_width = ? WHERE id = ?", (width, attachment_id))
+        with capture_delta(db) as recorder:
+            db.execute("UPDATE attachments SET display_width = ? WHERE id = ?", (width, attachment_id))
+        _record_meta_operation(
+            db,
+            "resizeAttachment",
+            recorder.forward,
+            recorder.inverse,
+            orphan_uploads=orphans,
+        )
         updated = db.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
-        return _attachment_dto(updated)
+        dto = _attachment_dto(updated)
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return dto
 
 
 @app.delete("/api/attachments/{attachment_id}")
 def delete_attachment(attachment_id: str) -> dict[str, bool]:
-    storage_name: str | None = None
-    should_unlink = False
+    orphans: list[str] = []
     with transaction() as db:
         row = db.execute("SELECT storage_name FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Attachment not found")
-        storage_name = row["storage_name"]
-        db.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
-        still_used = db.execute(
-            "SELECT 1 FROM attachments WHERE storage_name = ? LIMIT 1",
-            (storage_name,),
-        ).fetchone()
-        should_unlink = not still_used
-    if storage_name and should_unlink:
-        file_path = _resolve_upload_path(storage_name)
-        if file_path and file_path.is_file():
-            try:
-                file_path.unlink()
-            except OSError:
-                pass
+        with capture_delta(db) as recorder:
+            db.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+        _record_meta_operation(
+            db,
+            "deleteAttachment",
+            recorder.forward,
+            recorder.inverse,
+            orphan_uploads=orphans,
+        )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
     return {"ok": True}
 
 
@@ -2319,6 +2462,35 @@ def update_settings(body: dict[str, Any]) -> dict[str, Any]:
         return _load_settings(db)
 
 
+@app.get("/api/tags")
+def list_tags() -> dict[str, list[dict[str, Any]]]:
+    with read_connection() as db:
+        color_rows = db.execute("SELECT tag, color FROM tag_colors").fetchall()
+        colors = {row["tag"]: row["color"] for row in color_rows}
+        counts: dict[str, int] = {}
+        node_rows = db.execute("SELECT text_json, note_json FROM nodes").fetchall()
+        for row in node_rows:
+            seen_in_node: set[str] = set()
+            for col in ("text_json", "note_json"):
+                try:
+                    doc = json.loads(row[col])
+                except (TypeError, ValueError):
+                    continue
+                text = doc.get("text", "") if isinstance(doc, dict) else ""
+                if not text:
+                    continue
+                for tok in extract_tokens(text)["tokens"]:
+                    seen_in_node.add(tok["raw"].lower())
+            for tag_key in seen_in_node:
+                counts[tag_key] = counts.get(tag_key, 0) + 1
+        items = [
+            {"tag": tag_key, "count": count, "color": colors.get(tag_key)}
+            for tag_key, count in counts.items()
+        ]
+        items.sort(key=lambda item: (-item["count"], item["tag"]))
+        return {"tags": items}
+
+
 @app.get("/api/tag-colors")
 def list_tag_colors() -> dict[str, str]:
     with read_connection() as db:
@@ -2384,6 +2556,371 @@ def redo(request: Request) -> dict[str, Any]:
         if wants_delta:
             return {"delta": client_delta(empty_delta()), "cursor": cursor}
         return {"snapshot": snapshot(db), "cursor": cursor}
+
+
+def _require_public_api_auth(request: Request) -> None:
+    expected = os.environ.get("ONELIST_API_KEY", "").strip()
+    if not expected:
+        return
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(401, "Unauthorized")
+    token = auth_header[len("Bearer "):].strip()
+    if not token or not hmac.compare_digest(token, expected):
+        raise HTTPException(401, "Unauthorized")
+
+
+def _resolve_public_parent_id(db: sqlite3.Connection, raw_parent_id: str | None) -> str:
+    if not raw_parent_id or not raw_parent_id.strip():
+        return ROOT_ID
+    candidate = raw_parent_id.strip()
+    if db.execute("SELECT 1 FROM placements WHERE id = ?", (candidate,)).fetchone():
+        return candidate
+    shortcut = db.execute(
+        "SELECT placement_id FROM shortcuts WHERE lower(code) = lower(?) AND target_type = 'placement'",
+        (candidate,),
+    ).fetchone()
+    if shortcut and shortcut["placement_id"]:
+        if db.execute("SELECT 1 FROM placements WHERE id = ?", (shortcut["placement_id"],)).fetchone():
+            return shortcut["placement_id"]
+    raise HTTPException(404, f"Unknown parent placement: {candidate}")
+
+
+def _next_child_rank(db: sqlite3.Connection, parent_placement_id: str, position: str = "bottom") -> str:
+    rows = db.execute(
+        "SELECT rank FROM placements WHERE parent_placement_id = ? ORDER BY rank COLLATE BINARY ASC, id ASC",
+        (parent_placement_id,),
+    ).fetchall()
+    ranks = [row["rank"] for row in rows]
+    if not ranks:
+        return "a"
+    if position == "top":
+        candidate = rank_between(None, ranks[0])
+        return candidate if candidate is not None else resolve_rank(ranks, "0")
+    candidate = rank_between(ranks[-1], None)
+    return candidate if candidate is not None else resolve_rank(ranks, ranks[-1] + "a")
+
+
+def _public_node_dto(
+    db: sqlite3.Connection,
+    placement_row: sqlite3.Row,
+    node_row: sqlite3.Row,
+    *,
+    child_count: int | None = None,
+) -> dict[str, Any]:
+    try:
+        text_doc = json.loads(node_row["text_json"])
+    except (TypeError, ValueError):
+        text_doc = {"text": "", "marks": []}
+    try:
+        note_doc = json.loads(node_row["note_json"])
+    except (TypeError, ValueError):
+        note_doc = {"text": "", "marks": []}
+    if child_count is None:
+        child_count = db.execute(
+            "SELECT COUNT(*) FROM placements WHERE parent_placement_id = ?",
+            (placement_row["id"],),
+        ).fetchone()[0]
+    return {
+        "placementId": placement_row["id"],
+        "nodeId": node_row["id"],
+        "parentPlacementId": placement_row["parent_placement_id"],
+        "text": text_doc.get("text", "") if isinstance(text_doc, dict) else "",
+        "note": note_doc.get("text", "") if isinstance(note_doc, dict) else "",
+        "completed": node_row["completed_at"] is not None,
+        "completedAt": node_row["completed_at"],
+        "layoutMode": node_row["layout_mode"],
+        "collapsed": bool(placement_row["is_collapsed"]),
+        "rank": placement_row["rank"],
+        "childCount": child_count,
+        "createdAt": node_row["created_at"],
+        "updatedAt": node_row["updated_at"],
+    }
+
+
+def _list_public_children(db: sqlite3.Connection, parent_placement_id: str) -> list[dict[str, Any]]:
+    rows = db.execute(
+        "SELECT p.id AS p_id, p.parent_placement_id, p.node_id, p.rank, p.is_collapsed, "
+        "n.id AS n_id, n.text_json, n.note_json, n.completed_at, n.layout_mode, n.created_at, n.updated_at, "
+        "(SELECT COUNT(*) FROM placements c WHERE c.parent_placement_id = p.id) AS child_count "
+        "FROM placements p JOIN nodes n ON n.id = p.node_id "
+        "WHERE p.parent_placement_id = ? "
+        "ORDER BY p.rank COLLATE BINARY ASC, p.id ASC",
+        (parent_placement_id,),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            text_doc = json.loads(row["text_json"])
+        except (TypeError, ValueError):
+            text_doc = {"text": "", "marks": []}
+        try:
+            note_doc = json.loads(row["note_json"])
+        except (TypeError, ValueError):
+            note_doc = {"text": "", "marks": []}
+        items.append({
+            "placementId": row["p_id"],
+            "nodeId": row["n_id"],
+            "parentPlacementId": row["parent_placement_id"],
+            "text": text_doc.get("text", "") if isinstance(text_doc, dict) else "",
+            "note": note_doc.get("text", "") if isinstance(note_doc, dict) else "",
+            "completed": row["completed_at"] is not None,
+            "completedAt": row["completed_at"],
+            "layoutMode": row["layout_mode"],
+            "collapsed": bool(row["is_collapsed"]),
+            "rank": row["rank"],
+            "childCount": row["child_count"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        })
+    return items
+
+
+@app.get("/api/v1/nodes")
+def public_list_nodes(
+    request: Request,
+    parentId: str | None = None,
+    parent_id: str | None = None,
+) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    raw_parent = parentId if parentId is not None else parent_id
+    with read_connection() as db:
+        resolved_parent = _resolve_public_parent_id(db, raw_parent)
+        return {
+            "parentId": resolved_parent,
+            "nodes": _list_public_children(db, resolved_parent),
+        }
+
+
+@app.post("/api/v1/nodes", status_code=201)
+def public_create_node(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid request body")
+    raw_parent = body.get("parentId") if "parentId" in body else body.get("parent_id")
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(400, "text must be a string")
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        raise HTTPException(400, "note must be a string")
+    layout_mode = body.get("layoutMode") if "layoutMode" in body else body.get("layout_mode", "list")
+    if layout_mode is None:
+        layout_mode = "list"
+    if not isinstance(layout_mode, str) or layout_mode not in LAYOUT_MODES:
+        raise HTTPException(400, "Invalid layoutMode")
+    completed = body.get("completed", False)
+    if not isinstance(completed, bool):
+        raise HTTPException(400, "completed must be a boolean")
+    position = body.get("position", "bottom")
+    if position not in {"top", "bottom"}:
+        raise HTTPException(400, "position must be 'top' or 'bottom'")
+
+    orphans: list[str] = []
+    with transaction() as db:
+        resolved_parent = _resolve_public_parent_id(db, raw_parent)
+        rank = _next_child_rank(db, resolved_parent, position)
+        node_id = new_id()
+        placement_id = new_id()
+        sub_commands: list[dict[str, Any]] = [
+            {
+                "op": "createPlacement",
+                "parentPlacementId": resolved_parent,
+                "rank": rank,
+                "text": {"text": text, "marks": []},
+                "layoutMode": layout_mode,
+                "newNodeId": node_id,
+                "newPlacementId": placement_id,
+            }
+        ]
+        if note:
+            sub_commands.append({
+                "op": "editNote",
+                "nodeId": node_id,
+                "placementId": placement_id,
+                "note": {"text": note, "marks": []},
+            })
+        if completed:
+            sub_commands.append({
+                "op": "toggleCompleted",
+                "nodeId": node_id,
+                "placementId": placement_id,
+            })
+        cmd: dict[str, Any] = (
+            sub_commands[0]
+            if len(sub_commands) == 1
+            else {"op": "batch", "commands": sub_commands}
+        )
+        execute_command(db, cmd, return_delta=True, orphan_uploads=orphans)
+        p_row = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
+        n_row = db.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        dto = _public_node_dto(db, p_row, n_row, child_count=0)
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return dto
+
+
+@app.get("/api/v1/nodes/{placement_id}")
+def public_get_node(placement_id: str, request: Request) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    with read_connection() as db:
+        p_row = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
+        if not p_row:
+            raise HTTPException(404, "Node not found")
+        children = _list_public_children(db, placement_id)
+        if p_row["kind"] == "root" or not p_row["node_id"]:
+            return {
+                "placementId": p_row["id"],
+                "nodeId": None,
+                "parentPlacementId": None,
+                "text": "Home",
+                "note": "",
+                "completed": False,
+                "completedAt": None,
+                "layoutMode": "list",
+                "collapsed": False,
+                "rank": p_row["rank"],
+                "childCount": len(children),
+                "children": children,
+            }
+        n_row = db.execute("SELECT * FROM nodes WHERE id = ?", (p_row["node_id"],)).fetchone()
+        if not n_row:
+            raise HTTPException(404, "Node not found")
+        dto = _public_node_dto(db, p_row, n_row, child_count=len(children))
+        dto["children"] = children
+        return dto
+
+
+@app.patch("/api/v1/nodes/{placement_id}")
+def public_update_node(placement_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid request body")
+    orphans: list[str] = []
+    with transaction() as db:
+        p_row = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
+        if not p_row:
+            raise HTTPException(404, "Node not found")
+        if p_row["kind"] == "root" or not p_row["node_id"]:
+            raise HTTPException(400, "Cannot modify root placement")
+        node_id = p_row["node_id"]
+        n_row = db.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if not n_row:
+            raise HTTPException(404, "Node not found")
+
+        sub_commands: list[dict[str, Any]] = []
+        if "text" in body:
+            if not isinstance(body["text"], str):
+                raise HTTPException(400, "text must be a string")
+            sub_commands.append({
+                "op": "editText",
+                "nodeId": node_id,
+                "placementId": placement_id,
+                "text": {"text": body["text"], "marks": []},
+            })
+        if "note" in body:
+            if not isinstance(body["note"], str):
+                raise HTTPException(400, "note must be a string")
+            sub_commands.append({
+                "op": "editNote",
+                "nodeId": node_id,
+                "placementId": placement_id,
+                "note": {"text": body["note"], "marks": []},
+            })
+        if "layoutMode" in body or "layout_mode" in body:
+            lm = body.get("layoutMode") if "layoutMode" in body else body.get("layout_mode")
+            if not isinstance(lm, str) or lm not in LAYOUT_MODES:
+                raise HTTPException(400, "Invalid layoutMode")
+            sub_commands.append({
+                "op": "setLayoutMode",
+                "nodeId": node_id,
+                "placementId": placement_id,
+                "layoutMode": lm,
+            })
+        if "completed" in body:
+            if not isinstance(body["completed"], bool):
+                raise HTTPException(400, "completed must be a boolean")
+            currently_completed = n_row["completed_at"] is not None
+            if body["completed"] != currently_completed:
+                sub_commands.append({
+                    "op": "toggleCompleted",
+                    "nodeId": node_id,
+                    "placementId": placement_id,
+                })
+
+        if sub_commands:
+            cmd: dict[str, Any] = (
+                sub_commands[0]
+                if len(sub_commands) == 1
+                else {"op": "batch", "commands": sub_commands}
+            )
+            execute_command(db, cmd, return_delta=True, orphan_uploads=orphans)
+
+        p_after = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
+        n_after = db.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        dto = _public_node_dto(db, p_after, n_after)
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return dto
+
+
+@app.delete("/api/v1/nodes/{placement_id}")
+def public_delete_node(placement_id: str, request: Request) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    orphans: list[str] = []
+    with transaction() as db:
+        p_row = db.execute("SELECT * FROM placements WHERE id = ?", (placement_id,)).fetchone()
+        if not p_row:
+            raise HTTPException(404, "Node not found")
+        if p_row["kind"] == "root":
+            raise HTTPException(400, "Cannot delete root placement")
+        execute_command(
+            db,
+            {"op": "deletePlacement", "placementId": placement_id, "mode": "location"},
+            return_delta=True,
+            orphan_uploads=orphans,
+        )
+    if orphans:
+        _unlink_orphan_uploads(orphans)
+    return {"ok": True, "placementId": placement_id}
+
+
+@app.get("/api/v1/search")
+def public_search(
+    request: Request,
+    q: str = "",
+    rootPlacementId: str | None = None,
+    rootId: str | None = None,
+    showCompleted: bool = True,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    _require_public_api_auth(request)
+    if limit is not None and limit < 0:
+        raise HTTPException(400, "Invalid limit")
+    root_pid = rootPlacementId or rootId
+    with read_connection() as db:
+        raw = search_workspace(
+            db,
+            q,
+            show_completed=showCompleted,
+            root_placement_id=root_pid,
+            limit=limit,
+        )
+        matched_ids = raw.get("hits") or []
+        results: list[dict[str, Any]] = []
+        for pid in matched_ids:
+            p_row = db.execute("SELECT * FROM placements WHERE id = ?", (pid,)).fetchone()
+            if not p_row or not p_row["node_id"]:
+                continue
+            n_row = db.execute("SELECT * FROM nodes WHERE id = ?", (p_row["node_id"],)).fetchone()
+            if not n_row:
+                continue
+            results.append(_public_node_dto(db, p_row, n_row))
+        return {
+            "query": q,
+            "total": len(results),
+            "results": results,
+        }
 
 
 if TESTING:

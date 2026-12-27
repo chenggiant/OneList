@@ -7,7 +7,7 @@ import re
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from backend.dates import is_valid_iso_date
+from backend.dates import is_valid_iso_date, is_valid_time_hm
 
 MARK_KINDS = frozenset({
     "bold",
@@ -52,7 +52,9 @@ MARK_FIELDS = {
     "reference": {"kind", "start", "end", "target"},
     "date": {"kind", "start", "end", "date"},
 }
-SAFE_LINK_SCHEMES = frozenset({"http", "https", "mailto"})
+SAFE_LINK_SCHEMES = frozenset({"http", "https", "mailto", "onelist", "workflowy"})
+DATE_REQUIRED_FIELDS = frozenset({"kind", "start", "end", "date"})
+DATE_ALLOWED_FIELDS = frozenset({"kind", "start", "end", "date", "endDate", "time", "endTime"})
 TITLE_LINK = re.compile(r"\[\[([^\[\]\r\n]+)\]\]")
 
 
@@ -129,10 +131,13 @@ def validate_href(href: Any) -> str:
         raise DocumentError("link href is not a valid URL") from error
     scheme = parsed.scheme.lower()
     if scheme not in SAFE_LINK_SCHEMES:
-        raise DocumentError("link href must use http, https, or mailto")
+        raise DocumentError("link href must use http, https, mailto, onelist, or workflowy")
     if scheme in {"http", "https"}:
         if not parsed.netloc or not parsed.hostname:
             raise DocumentError("link href must include a host")
+    elif scheme in {"onelist", "workflowy"}:
+        if not parsed.netloc and not parsed.path.strip() and not parsed.fragment.strip():
+            raise DocumentError(f"{scheme} link href must include a target")
     elif not parsed.path.strip():
         raise DocumentError("mailto link href must include an address")
     return href
@@ -146,7 +151,7 @@ def _validate_mark(mark: Any, text: str, utf16_len: int, index: int) -> dict[str
         raise DocumentError(f"mark {index} has an unsupported kind")
     keys = set(mark.keys())
     if kind == "date":
-        if not (keys == {"kind", "start", "end", "date"} or keys == {"kind", "start", "end", "date", "endDate"}):
+        if not (DATE_REQUIRED_FIELDS <= keys <= DATE_ALLOWED_FIELDS):
             raise DocumentError(f"mark {index} has invalid fields")
     elif keys != MARK_FIELDS[kind]:
         raise DocumentError(f"mark {index} has invalid fields")
@@ -184,6 +189,16 @@ def _validate_mark(mark: Any, text: str, utf16_len: int, index: int) -> dict[str
             if not isinstance(end_val, str) or not is_valid_iso_date(end_val) or end_val < date_val:
                 raise DocumentError(f"mark {index} endDate must be a valid YYYY-MM-DD string >= date")
             result["endDate"] = end_val
+        if "time" in mark:
+            time_val = mark["time"]
+            if not is_valid_time_hm(time_val):
+                raise DocumentError(f"mark {index} time must be a valid HH:MM string")
+            result["time"] = time_val
+        if "endTime" in mark:
+            end_time_val = mark["endTime"]
+            if not is_valid_time_hm(end_time_val):
+                raise DocumentError(f"mark {index} endTime must be a valid HH:MM string")
+            result["endTime"] = end_time_val
     else:
         target = mark["target"]
         if not isinstance(target, str) or not target.strip():

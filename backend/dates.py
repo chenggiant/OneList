@@ -7,6 +7,13 @@ import re
 from datetime import date, timedelta
 
 ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+TIME_HM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_TIME_12H_RE = re.compile(r"^(\d{1,2})(?::([0-5]\d))?\s*(am|pm)$", re.IGNORECASE)
+_TIME_24H_RE = re.compile(r"^(\d{1,2}):([0-5]\d)$")
+_TRAILING_TIME_RE = re.compile(
+    r"^(.*?)\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})$",
+    re.IGNORECASE,
+)
 
 # JavaScript getDay(): Sunday=0 .. Saturday=6
 WEEKDAYS: dict[str, int] = {
@@ -130,6 +137,38 @@ def is_valid_iso_date(value: str) -> bool:
     return parse_iso_date(value) is not None
 
 
+def is_valid_time_hm(value: object) -> bool:
+    return isinstance(value, str) and bool(TIME_HM_RE.match(value))
+
+
+def parse_time_expression(raw: str) -> str | None:
+    """Parse 'HH:MM' (24h) or 'h(:mm)? am/pm' (12h) into canonical 'HH:MM'."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    m12 = _TIME_12H_RE.match(s)
+    if m12:
+        hour = int(m12.group(1))
+        minute = int(m12.group(2)) if m12.group(2) is not None else 0
+        meridiem = m12.group(3).lower()
+        if hour < 1 or hour > 12:
+            return None
+        if meridiem == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+        return f"{hour:02d}:{minute:02d}"
+    m24 = _TIME_24H_RE.match(s)
+    if m24:
+        hour = int(m24.group(1))
+        minute = int(m24.group(2))
+        if 0 <= hour <= 23:
+            return f"{hour:02d}:{minute:02d}"
+    return None
+
+
 def _make_iso(year: int, month: int, day: int) -> str | None:
     try:
         return date(year, month, day).isoformat()
@@ -179,12 +218,11 @@ def _year_bounds(base: date, offset_years: int) -> tuple[str, str]:
     return f"{year:04d}-01-01", f"{year:04d}-12-31"
 
 
-def parse_single_date_expression(
+def _parse_single_date_core(
     raw: str,
-    today: date | None = None,
+    today: date,
     week_start: str = "sunday",
 ) -> tuple[str, str] | None:
-    today = today or date.today()
     lower = " ".join(raw.strip().lower().split())
     if not lower:
         return None
@@ -258,6 +296,38 @@ def parse_single_date_expression(
     if numeric:
         return numeric, numeric
     return None
+
+
+def parse_date_time_expression(
+    raw: str,
+    today: date | None = None,
+    week_start: str = "sunday",
+) -> tuple[str, str, str | None] | None:
+    """Parse a date expression with optional trailing HH:MM or h:mm am/pm time."""
+    today = today or date.today()
+    direct = _parse_single_date_core(raw, today, week_start)
+    if direct is not None:
+        return direct[0], direct[1], None
+    match = _TRAILING_TIME_RE.match(raw.strip())
+    if match:
+        prefix, time_part = match.group(1).strip(), match.group(2).strip()
+        parsed_time = parse_time_expression(time_part)
+        if parsed_time and prefix:
+            base = _parse_single_date_core(prefix, today, week_start)
+            if base is not None:
+                return base[0], base[1], parsed_time
+    return None
+
+
+def parse_single_date_expression(
+    raw: str,
+    today: date | None = None,
+    week_start: str = "sunday",
+) -> tuple[str, str] | None:
+    parsed = parse_date_time_expression(raw, today, week_start)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
 
 
 def parse_weekday_name(raw: str) -> int | None:

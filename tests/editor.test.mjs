@@ -15,6 +15,7 @@ import {
   insertReference,
   mergeRichText,
   normalizeMarks,
+  parseDeepLinkPlacementId,
   parseExternalUrl,
   parseInternalLinkTarget,
   reconcileExternalLinks,
@@ -724,4 +725,40 @@ test('custom dateFormat works across insertDateMark, reformatDocDates, and apply
   const replaced = replaceDateMark(reformatted, reformatted.marks[0], '2026-12-31', undefined, 'ddd, MMM D, YYYY')
   assert.equal(replaced.doc.text, 'Launch Thu, Dec 31, 2026 ')
   assert.deepEqual(replaced.doc.marks, [{ kind: 'date', start: 7, end: 24, date: '2026-12-31' }])
+})
+
+test('Wave 5 date time-of-day marks and custom protocol deep links (onelist://, workflowy://)', () => {
+  // Date marks with time & reformatting between 24h and 12h
+  const withTime = insertDateMark(
+    { text: 'Call ', marks: [] },
+    5,
+    5,
+    '2026-12-25',
+    undefined,
+    'YYYY-MM-DD',
+    '14:30',
+    undefined,
+    '24h',
+  )
+  assert.equal(withTime.doc.text, 'Call 2026-12-25 14:30 ')
+  assert.deepEqual(withTime.doc.marks, [{ kind: 'date', start: 5, end: 21, date: '2026-12-25', time: '14:30' }])
+
+  const reformatted12h = reformatDocDates(withTime.doc, 'YYYY-MM-DD', '12h')
+  assert.equal(reformatted12h.text, 'Call 2026-12-25 2:30 PM ')
+  assert.deepEqual(reformatted12h.marks, [{ kind: 'date', start: 5, end: 23, date: '2026-12-25', time: '14:30' }])
+
+  // Deep link protocol allowlist & parser
+  assert.equal(safeHref('onelist://node/abc-123'), 'onelist://node/abc-123')
+  assert.equal(safeHref('workflowy://#/xyz-789'), 'workflowy://#/xyz-789')
+  assert.equal(safeHref('javascript:alert(1)'), null)
+  assert.equal(safeHref('data:text/html,hi'), null)
+  assert.equal(safeHref('vbscript:msgbox(1)'), null)
+
+  assert.equal(parseDeepLinkPlacementId('onelist://node/abc-123'), 'abc-123')
+  assert.equal(parseDeepLinkPlacementId('workflowy://#/xyz-789'), 'xyz-789')
+  assert.equal(parseDeepLinkPlacementId('https://example.com/#/abc'), null)
+
+  const autoLinked = reconcileExternalLinks({ text: 'Open onelist://node/p-42 now', marks: [] })
+  assert.equal(autoLinked.added.length, 1)
+  assert.deepEqual(autoLinked.doc.marks, [{ kind: 'link', start: 5, end: 24, href: 'onelist://node/p-42' }])
 })

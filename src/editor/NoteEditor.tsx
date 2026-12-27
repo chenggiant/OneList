@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from 'react'
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
+import { dateQuery, type TimeFormat } from '../dates'
 import { extractTokens, type Query } from '../search'
-import { linkQuery, type LinkQueryState } from './PlainTextEditor'
+import { linkQuery, type DateQueryState, type LinkQueryState } from './PlainTextEditor'
 import { buildPreviewNodes, previewToReact } from './RichPreview'
 import { normalizeMarks, type FormatKind } from './richText'
 
@@ -13,6 +14,7 @@ type Props = {
   nodes?: ReadonlyMap<NodeId, Node>
   placementByNode?: ReadonlyMap<NodeId, PlacementId>
   dateFormat?: string
+  timeFormat?: TimeFormat
   searchQuery?: Query
   tagColors?: ReadonlyMap<string, string>
   onChange: (value: string, after: { start: number; end: number }) => void
@@ -22,7 +24,12 @@ type Props = {
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
   onNavigateLink?: (nodeId: NodeId) => void
+  onNavigateDeepLink?: (placementId: PlacementId) => void
   onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
+  onDateQuery?: (state: DateQueryState | null) => void
+  onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
   onFormat?: (kind: FormatKind, range: { start: number; end: number }) => void
   onColorLast?: (range: { start: number; end: number }) => void
   onRequestLink?: (range: { start: number; end: number }) => void
@@ -157,6 +164,7 @@ export function NoteEditor({
   nodes,
   placementByNode,
   dateFormat,
+  timeFormat,
   searchQuery,
   tagColors,
   onChange,
@@ -166,7 +174,12 @@ export function NoteEditor({
   onToggleTag,
   onOpenTagColor,
   onNavigateLink,
+  onNavigateDeepLink,
   onOpenLinkPopover,
+  onDateQuery,
+  onEditDate,
+  onSearchDate,
+  onRemoveDate,
   onFormat,
   onColorLast,
   onRequestLink,
@@ -182,6 +195,10 @@ export function NoteEditor({
   const displayDoc = useMemo(() => buildNoteDisplayDoc(text, doc), [text, doc])
   const existingReferenceRanges = useMemo(
     () => displayDoc.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference'),
+    [displayDoc.marks],
+  )
+  const existingDateRanges = useMemo(
+    () => displayDoc.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date'),
     [displayDoc.marks],
   )
   const hasBracketedReference = useMemo(
@@ -207,12 +224,14 @@ export function NoteEditor({
       false,
       tagColors,
       onOpenTagColor,
-      undefined,
-      undefined,
-      undefined,
+      onEditDate,
+      onSearchDate,
+      onRemoveDate,
       onOpenLinkPopover,
       dateFormat,
       'note',
+      timeFormat,
+      onNavigateDeepLink,
     )
     return vnodes.length ? previewToReact(vnodes, 'note-rich') : null
   }, [
@@ -221,13 +240,18 @@ export function NoteEditor({
     hasSearchText,
     nodes,
     onNavigateLink,
+    onNavigateDeepLink,
     searchQuery,
     onToggleTag,
     placementByNode,
     tagColors,
     onOpenTagColor,
+    onEditDate,
+    onSearchDate,
+    onRemoveDate,
     onOpenLinkPopover,
     dateFormat,
+    timeFormat,
   ])
 
   useLayoutEffect(() => {
@@ -256,6 +280,20 @@ export function NoteEditor({
           placementId,
           nodeId,
           ...parsed,
+          rect,
+        })
+      }
+    }
+    if (onDateQuery && nodeId) {
+      const dq = dateQuery(value, caret, existingDateRanges)
+      if (!dq) {
+        onDateQuery(null)
+      } else {
+        const rect = textareaCaretRect(element, caret)
+        onDateQuery({
+          placementId,
+          nodeId,
+          ...dq,
           rect,
         })
       }

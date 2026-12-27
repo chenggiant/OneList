@@ -9,8 +9,10 @@ import {
   type Query,
   type TextTerm,
 } from '../search'
-import { referenceTitle, safeHref } from './richText'
-import { formatDateRange } from '../dates'
+import { parseDeepLinkPlacementId, referenceTitle, safeHref } from './richText'
+import { formatDateRange, type TimeFormat } from '../dates'
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
 type VElement = {
   tag: 'b' | 'i' | 'u' | 's' | 'code' | 'a' | 'span' | 'mark' | 'time'
@@ -270,16 +272,26 @@ function dateElement(
   if (staticOnly) {
     return {
       tag: 'time',
-      props: { className: 'date-tag', 'data-date': mark.date, 'data-end-date': mark.endDate },
+      props: {
+        className: 'date-tag',
+        'data-date': mark.date,
+        'data-end-date': mark.endDate,
+        'data-time': mark.time,
+        'data-end-time': mark.endTime,
+      },
       children: [raw],
     }
   }
+  const removeHint = IS_MAC ? '⌘Click to remove' : 'Ctrl+Click to remove'
+  const searchHint = IS_MAC ? '⌥Click to search' : 'Alt+Click to search'
   const props: Record<string, unknown> = {
     className: 'date-tag' + (matched ? ' date-match' : ''),
     'data-testid': 'date-tag',
     'data-date': mark.date,
     'data-end-date': mark.endDate,
-    title: 'Click to edit · ⌥Click to search · ⌘Click to remove',
+    'data-time': mark.time,
+    'data-end-time': mark.endTime,
+    title: `Click to edit · ${searchHint} · ${removeHint}`,
     onMouseDown: (event: MouseEvent<HTMLElement>) => {
       event.preventDefault()
       event.stopPropagation()
@@ -343,6 +355,8 @@ export function buildPreviewNodes(
   onOpenLinkPopover?: (mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void,
   dateFormat?: string,
   highlightField: 'text' | 'note' = 'text',
+  timeFormat?: TimeFormat,
+  onNavigateDeepLink?: (placementId: PlacementId) => void,
 ) {
   const boundaries = new Set<number>([0, doc.text.length])
   for (const mark of doc.marks) {
@@ -398,8 +412,8 @@ export function buildPreviewNodes(
 
     if (dateMark) {
       if (start !== dateMark.start) continue
-      const raw = dateFormat
-        ? formatDateRange(dateMark.date, dateMark.endDate, dateFormat)
+      const raw = dateFormat || timeFormat
+        ? formatDateRange(dateMark.date, dateMark.endDate, dateFormat, dateMark.time, dateMark.endTime, timeFormat)
         : doc.text.slice(dateMark.start, dateMark.end)
       const matched = highlightTerms
         ? dateMarkMatchesQuery(dateMark, {
@@ -464,18 +478,35 @@ export function buildPreviewNodes(
             appendChild(anchorChildren, subContent)
           }
         }
+        const deepLinkTarget = parseDeepLinkPlacementId(href)
+        const anchorProps: Record<string, unknown> = {
+          className: 'external-link' + (deepLinkTarget ? ' deep-link' : ''),
+          'data-testid': 'external-link',
+          href,
+          title: href,
+        }
+        if (deepLinkTarget && onNavigateDeepLink) {
+          anchorProps['data-deep-link-placement-id'] = deepLinkTarget
+          anchorProps.onMouseDown = (event: MouseEvent<HTMLAnchorElement>) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+            event.preventDefault()
+            event.stopPropagation()
+          }
+          anchorProps.onClick = (event: MouseEvent<HTMLAnchorElement>) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            event.stopPropagation()
+            onNavigateDeepLink(deepLinkTarget)
+          }
+        } else {
+          anchorProps.target = '_blank'
+          anchorProps.rel = 'noopener noreferrer'
+        }
         const anchorNode: VElement = staticOnly
           ? { tag: 'span', props: { className: 'external-link' }, children: anchorChildren }
           : {
               tag: 'a',
-              props: {
-                className: 'external-link',
-                'data-testid': 'external-link',
-                href,
-                title: href,
-                target: '_blank',
-                rel: 'noopener noreferrer',
-              },
+              props: anchorProps,
               children: anchorChildren,
             }
         if (!staticOnly && onOpenLinkPopover) {
@@ -542,8 +573,10 @@ type Props = {
   tagColors?: ReadonlyMap<string, string>
   searchQuery?: Query
   dateFormat?: string
+  timeFormat?: TimeFormat
   highlightField?: 'text' | 'note'
   onNavigate?: (nodeId: NodeId) => void
+  onNavigateDeepLink?: (placementId: PlacementId) => void
   onToggleTag?: (token: string) => void
   onOpenTagColor?: (tag: string, rect: { left: number; bottom: number }) => void
   onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
@@ -559,8 +592,10 @@ export function RichPreview({
   tagColors,
   searchQuery,
   dateFormat,
+  timeFormat,
   highlightField = 'text',
   onNavigate,
+  onNavigateDeepLink,
   onToggleTag,
   onOpenTagColor,
   onEditDate,
@@ -574,7 +609,7 @@ export function RichPreview({
   if (!doc.marks.length && !hasSearchText) return null
   return (
     <div className="rich-preview" data-testid="rich-preview" aria-label="Formatted preview">
-      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate, onOpenLinkPopover, dateFormat, highlightField), 'rich')}
+      {toReact(buildPreviewNodes(doc, nodes, onNavigate, searchQuery, onToggleTag, placementByNode, false, tagColors, onOpenTagColor, onEditDate, onSearchDate, onRemoveDate, onOpenLinkPopover, dateFormat, highlightField, timeFormat, onNavigateDeepLink), 'rich')}
     </div>
   )
 }

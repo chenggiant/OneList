@@ -1,5 +1,5 @@
 import type { Mark, Node, NodeId, Placement, PlacementId, RichText, TextColorId } from '../domain'
-import { formatDateRange, isValidIsoDate, normalizeDateRange } from '../dates.ts'
+import { formatDateRange, isValidIsoDate, isValidTime, normalizeDateRange, type TimeFormat } from '../dates.ts'
 
 export type FormatKind = 'bold' | 'italic' | 'underline' | 'strike' | 'code'
 export type TextRange = { start: number; end: number }
@@ -73,9 +73,55 @@ export function safeHref(raw: string): string | null {
   }
   try {
     const url = new URL(candidate)
-    if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'mailto:') return null
+    if (
+      url.protocol !== 'http:'
+      && url.protocol !== 'https:'
+      && url.protocol !== 'mailto:'
+      && url.protocol !== 'onelist:'
+      && url.protocol !== 'workflowy:'
+    ) return null
     if (url.protocol === 'mailto:' && !url.pathname.trim()) return null
     return candidate
+  } catch {
+    return null
+  }
+}
+
+export function parseDeepLinkPlacementId(raw: string): PlacementId | null {
+  const value = raw.trim()
+  if (!value) return null
+  if (!/^(?:onelist|workflowy):\/\//i.test(value)) return null
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'onelist:' && url.protocol !== 'workflowy:') return null
+    // Formats: onelist://node/<id>, onelist://#/<id>, workflowy://#/<id>, workflowy://node/<id>
+    if (url.hash) {
+      const hashMatch = /^#\/([^/?#\s]+)$/.exec(url.hash)
+      if (hashMatch) {
+        try {
+          return decodeURIComponent(hashMatch[1]) as PlacementId
+        } catch {
+          return hashMatch[1] as PlacementId
+        }
+      }
+    }
+    const host = url.hostname.toLowerCase()
+    const pathParts = url.pathname.split('/').filter(Boolean)
+    if (host === 'node' && pathParts.length >= 1) {
+      try {
+        return decodeURIComponent(pathParts[0]) as PlacementId
+      } catch {
+        return pathParts[0] as PlacementId
+      }
+    }
+    if (pathParts.length >= 2 && pathParts[0].toLowerCase() === 'node') {
+      try {
+        return decodeURIComponent(pathParts[1]) as PlacementId
+      } catch {
+        return pathParts[1] as PlacementId
+      }
+    }
+    return null
   } catch {
     return null
   }
@@ -181,16 +227,22 @@ export function normalizeMarks(marks: Mark[], length: number): Mark[] {
       const endDate = mark.endDate && isValidIsoDate(mark.endDate) && mark.endDate >= mark.date && mark.endDate !== mark.date
         ? mark.endDate
         : undefined
-      const key = `date:${start}:${end}:${mark.date}:${endDate ?? ''}`
+      const time = isValidTime(mark.time) ? mark.time : undefined
+      const endTime = endDate && isValidTime(mark.endTime) ? mark.endTime : undefined
+      const key = `date:${start}:${end}:${mark.date}:${endDate ?? ''}:${time ?? ''}:${endTime ?? ''}`
       if (seen.has(key)) continue
       seen.add(key)
-      result.push(endDate ? { kind: 'date', start, end, date: mark.date, endDate } : { kind: 'date', start, end, date: mark.date })
+      const normalizedMark: Extract<Mark, { kind: 'date' }> = { kind: 'date', start, end, date: mark.date }
+      if (endDate) normalizedMark.endDate = endDate
+      if (time) normalizedMark.time = time
+      if (endTime) normalizedMark.endTime = endTime
+      result.push(normalizedMark)
     }
   }
   return result.sort((a, b) => a.start - b.start || a.end - b.end || a.kind.localeCompare(b.kind))
 }
 
-export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange, dateFormat?: string): RichText {
+export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange, dateFormat?: string, timeFormat?: TimeFormat): RichText {
   const { start: changeStart, oldEnd: changeEnd, newEnd } = diffText(doc.text, newText, anchor)
   const delta = newText.length - doc.text.length
   const insertion = changeStart === changeEnd
@@ -221,8 +273,13 @@ export function applyTextEdit(doc: RichText, newText: string, anchor?: TextRange
     if (mark.kind === 'date') {
       const oldRaw = doc.text.slice(mark.start, mark.end)
       const newRaw = newText.slice(start, end)
-      const expected = formatDateRange(mark.date, mark.endDate, dateFormat)
-      if (newRaw !== oldRaw && newRaw !== expected && newRaw !== formatDateRange(mark.date, mark.endDate)) return null
+      const expected = formatDateRange(mark.date, mark.endDate, dateFormat, mark.time, mark.endTime, timeFormat)
+      if (
+        newRaw !== oldRaw
+        && newRaw !== expected
+        && newRaw !== formatDateRange(mark.date, mark.endDate, undefined, mark.time, mark.endTime, '24h')
+        && newRaw !== formatDateRange(mark.date, mark.endDate, undefined, mark.time, mark.endTime, '12h')
+      ) return null
     }
     return { ...mark, start, end }
   }).filter((mark): mark is Mark => mark !== null)
@@ -749,7 +806,7 @@ export function applyInternalLink(doc: RichText, start: number, end: number, tar
 
 export function parseExternalUrl(raw: string): string | null {
   const trimmed = raw.trim()
-  if (!trimmed || !/^https?:\/\//i.test(trimmed) || /\s/.test(trimmed)) return null
+  if (!trimmed || !/^(?:https?|onelist|workflowy):\/\//i.test(trimmed) || /\s/.test(trimmed)) return null
   return safeHref(trimmed)
 }
 
@@ -843,7 +900,7 @@ export function replaceLinkLabel(
   }
 }
 
-const EXTERNAL_URL_SCAN = /https?:\/\/[^\s]+/gi
+const EXTERNAL_URL_SCAN = /(?:https?|onelist|workflowy):\/\/[^\s]+/gi
 
 export function reconcileExternalLinks(
   doc: RichText,
@@ -910,9 +967,14 @@ export function insertDateMark(
   rawDate: string,
   rawEndDate?: string,
   dateFormat?: string,
+  rawTime?: string,
+  rawEndTime?: string,
+  timeFormat?: TimeFormat,
 ): { doc: RichText; caret: number; label: string } {
   const normalized = normalizeDateRange(rawDate, rawEndDate)
-  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat)
+  const time = isValidTime(rawTime) ? rawTime : undefined
+  const endTime = normalized.endDate && isValidTime(rawEndTime) ? rawEndTime : undefined
+  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat, time, endTime, timeFormat)
   const from = Math.max(0, Math.min(start, doc.text.length))
   const to = Math.max(from, Math.min(end, doc.text.length))
   const before = doc.text.slice(0, from)
@@ -925,16 +987,21 @@ export function insertDateMark(
   const markEnd = markStart + label.length
   const replacement = lead + label + trail
   const newText = before + replacement + after
-  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat)
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat, timeFormat)
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'date') return true
     return mark.end <= markStart || mark.start >= markEnd
   })
-  marks.push(
-    normalized.endDate
-      ? { kind: 'date', start: markStart, end: markEnd, date: normalized.date, endDate: normalized.endDate }
-      : { kind: 'date', start: markStart, end: markEnd, date: normalized.date },
-  )
+  const newMark: Extract<Mark, { kind: 'date' }> = {
+    kind: 'date',
+    start: markStart,
+    end: markEnd,
+    date: normalized.date,
+  }
+  if (normalized.endDate) newMark.endDate = normalized.endDate
+  if (time) newMark.time = time
+  if (endTime) newMark.endTime = endTime
+  marks.push(newMark)
   return {
     doc: { text: newText, marks: normalizeMarks(marks, newText.length) },
     caret: from + replacement.length,
@@ -948,22 +1015,32 @@ export function replaceDateMark(
   rawDate: string,
   rawEndDate?: string,
   dateFormat?: string,
+  rawTime?: string,
+  rawEndTime?: string,
+  timeFormat?: TimeFormat,
 ): { doc: RichText; caret: number; label: string } {
   const normalized = normalizeDateRange(rawDate, rawEndDate)
-  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat)
+  const time = isValidTime(rawTime) ? rawTime : undefined
+  const endTime = normalized.endDate && isValidTime(rawEndTime) ? rawEndTime : undefined
+  const label = formatDateRange(normalized.date, normalized.endDate, dateFormat, time, endTime, timeFormat)
   const from = Math.max(0, Math.min(target.start, doc.text.length))
   const to = Math.max(from, Math.min(target.end, doc.text.length))
   const newText = doc.text.slice(0, from) + label + doc.text.slice(to)
-  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat)
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat, timeFormat)
   const marks = adjusted.marks.filter(mark => {
     if (mark.kind !== 'date') return true
     return mark.end <= from || mark.start >= from + label.length
   })
-  marks.push(
-    normalized.endDate
-      ? { kind: 'date', start: from, end: from + label.length, date: normalized.date, endDate: normalized.endDate }
-      : { kind: 'date', start: from, end: from + label.length, date: normalized.date },
-  )
+  const newMark: Extract<Mark, { kind: 'date' }> = {
+    kind: 'date',
+    start: from,
+    end: from + label.length,
+    date: normalized.date,
+  }
+  if (normalized.endDate) newMark.endDate = normalized.endDate
+  if (time) newMark.time = time
+  if (endTime) newMark.endTime = endTime
+  marks.push(newMark)
   return {
     doc: { text: newText, marks: normalizeMarks(marks, newText.length) },
     caret: from + label.length,
@@ -971,7 +1048,7 @@ export function replaceDateMark(
   }
 }
 
-export function reformatDocDates(doc: RichText, dateFormat?: string): RichText {
+export function reformatDocDates(doc: RichText, dateFormat?: string, timeFormat?: TimeFormat): RichText {
   const dateMarks = doc.marks
     .filter((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
     .sort((a, b) => b.start - a.start)
@@ -979,11 +1056,11 @@ export function reformatDocDates(doc: RichText, dateFormat?: string): RichText {
   let current = doc
   let changed = false
   for (const mark of dateMarks) {
-    const nextLabel = formatDateRange(mark.date, mark.endDate, dateFormat)
+    const nextLabel = formatDateRange(mark.date, mark.endDate, dateFormat, mark.time, mark.endTime, timeFormat)
     const raw = current.text.slice(mark.start, mark.end)
     if (raw === nextLabel) continue
     changed = true
-    current = replaceDateMark(current, mark, mark.date, mark.endDate, dateFormat).doc
+    current = replaceDateMark(current, mark, mark.date, mark.endDate, dateFormat, mark.time, mark.endTime, timeFormat).doc
   }
   return changed ? current : doc
 }

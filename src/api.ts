@@ -14,6 +14,7 @@ import {
   type ShortcutItem,
   type ShortcutTargetType,
   type StarredItem,
+  type TagIndexEntry,
   type Workspace,
 } from './domain'
 
@@ -318,6 +319,17 @@ export async function loadTagColors(): Promise<Record<string, string>> {
   if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load tag colors'))
   const data: unknown = await response.json()
   return data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, string>) : {}
+}
+
+export async function fetchTags(): Promise<TagIndexEntry[]> {
+  const response = await fetch('/api/tags', { headers: { Accept: 'application/json' } })
+  if (!response.ok) throw Error(await readErrorMessage(response, 'Unable to load tags'))
+  const data: unknown = await response.json()
+  if (Array.isArray(data)) return data as TagIndexEntry[]
+  if (data && typeof data === 'object' && 'tags' in data && Array.isArray((data as { tags: unknown }).tags)) {
+    return (data as { tags: TagIndexEntry[] }).tags
+  }
+  return []
 }
 
 export async function saveTagColor(tag: string, color: string | null): Promise<Record<string, string>> {

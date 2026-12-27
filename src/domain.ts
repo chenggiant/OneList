@@ -19,7 +19,7 @@ export type Mark =
   | { kind: 'link'; start: number; end: number; href: string }
   | { kind: 'tag' | 'mention'; start: number; end: number; value: string }
   | { kind: 'reference'; start: number; end: number; target: NodeId }
-  | { kind: 'date'; start: number; end: number; date: string; endDate?: string }
+  | { kind: 'date'; start: number; end: number; date: string; endDate?: string; time?: string; endTime?: string }
 
 export type RichText = { text: string; marks: Mark[] }
 export type LayoutMode =
@@ -96,6 +96,7 @@ export type Command =
   | { op: 'moveTableColumn'; tablePlacementId: PlacementId; fromIndex: number; toIndex: number; beforeCursor?: Cursor }
   | { op: 'duplicateTableColumn'; tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor }
   | { op: 'deleteTableColumn'; tablePlacementId: PlacementId; index: number; beforeCursor?: Cursor }
+  | { op: 'renameTag'; fromTag: string; toTag: string; beforeCursor?: Cursor }
   | { op: 'batch'; commands: Command[]; beforeCursor?: Cursor }
 export type Attachment = {
   id: string
@@ -139,8 +140,15 @@ export type FoundDateItem = {
   title: string
   date: string
   endDate?: string | null
+  time?: string | null
+  endTime?: string | null
   source: 'title' | 'note'
   completed: boolean
+}
+export type TagIndexEntry = {
+  tag: string
+  count: number
+  color: string | null
 }
 export type WorkspaceDelta = {
   nodes: { upsert: Node[]; delete: NodeId[] }

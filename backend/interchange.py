@@ -41,6 +41,7 @@ from xml.etree import ElementTree
 
 from fastapi import HTTPException
 
+from backend.dates import is_valid_time_hm
 from backend.documents import (
     DocumentError,
     MARK_KINDS as DOC_MARK_KINDS,
@@ -205,6 +206,16 @@ def _validate_marks(raw: Any, text: str, label: str) -> list[dict[str, Any]]:
                 if not isinstance(end_val, str) or not end_val:
                     raise HTTPException(422, f"Invalid {label} endDate")
                 entry["endDate"] = end_val
+            if "time" in item:
+                time_val = item.get("time")
+                if not is_valid_time_hm(time_val):
+                    raise HTTPException(422, f"Invalid {label} time")
+                entry["time"] = time_val
+            if "endTime" in item:
+                end_time_val = item.get("endTime")
+                if not is_valid_time_hm(end_time_val):
+                    raise HTTPException(422, f"Invalid {label} endTime")
+                entry["endTime"] = end_time_val
             marks.append(entry)
         else:
             target = item.get("target")

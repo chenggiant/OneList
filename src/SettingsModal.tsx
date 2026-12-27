@@ -32,6 +32,7 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
   const font = settings.font ?? 'sans'
   const density = settings.density ?? 'default'
   const dateFormat = settings.dateFormat ?? DEFAULT_DATE_FORMAT
+  const timeFormat = settings.timeFormat ?? '24h'
   const weekStart = settings.weekStart ?? 'sunday'
   const imageThumbSize = settings.imageThumbnailSize ?? settings.imageThumbSize ?? 'big'
 
@@ -151,6 +152,20 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
                     {preset.label} ({preset.example})
                   </option>
                 ))}
+              </select>
+            </label>
+            <label className="wf-settings-field" htmlFor="setting-time-format">
+              <span className="wf-settings-field-label">Time format</span>
+              <select
+                id="setting-time-format"
+                className="wf-settings-input wf-settings-select"
+                data-testid="setting-time-format"
+                aria-label="Time format"
+                value={timeFormat}
+                onChange={(event) => onUpdate({ timeFormat: event.target.value as '12h' | '24h' })}
+              >
+                <option value="24h">24-hour (14:30)</option>
+                <option value="12h">12-hour (2:30 PM)</option>
               </select>
             </label>
             <label className="wf-settings-field" htmlFor="setting-week-start">

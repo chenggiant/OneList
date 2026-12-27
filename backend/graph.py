@@ -22,6 +22,7 @@ from backend.documents import (
     parse_rich_text,
     serialize_rich_text,
     utf16_length,
+    utf16_offsets,
 )
 
 ROOT_ID = "home"
@@ -2176,6 +2177,146 @@ def delete_placement(
 
 def delete_occurrence(db: sqlite3.Connection, placement_id: str) -> None:
     delete_placement(db, placement_id, "location")
+
+
+def _replace_tag_in_document(
+    document: dict[str, Any],
+    from_norm: str,
+    to_clean: str,
+    to_kind: str,
+    to_value: str,
+) -> tuple[dict[str, Any], bool]:
+    from backend.search import extract_tokens
+
+    parsed = parse_rich_text(document)
+    text = parsed["text"]
+    tokens = extract_tokens(text)["tokens"]
+    matches = [tok for tok in tokens if tok["raw"].lower() == from_norm]
+    if not matches:
+        return parsed, False
+
+    offsets = utf16_offsets(text)
+    new_u_len = utf16_length(to_clean)
+    cur_text = text
+    marks = [dict(m) for m in parsed["marks"]]
+
+    for tok in reversed(matches):
+        c_start = tok["start"]
+        c_end = tok["end"]
+        u_start = offsets[c_start]
+        u_end = offsets[c_end]
+        delta = new_u_len - (u_end - u_start)
+        cur_text = cur_text[:c_start] + to_clean + cur_text[c_end:]
+
+        next_marks: list[dict[str, Any]] = []
+        for mark in marks:
+            m_start = mark["start"]
+            m_end = mark["end"]
+            if m_end <= u_start:
+                next_marks.append(mark)
+            elif m_start >= u_end:
+                mark["start"] = m_start + delta
+                mark["end"] = m_end + delta
+                next_marks.append(mark)
+            elif mark["kind"] in {"tag", "mention"} and m_start == u_start and m_end == u_end:
+                mark["kind"] = to_kind
+                mark["end"] = u_start + new_u_len
+                mark["value"] = to_value
+                next_marks.append(mark)
+            elif m_start <= u_start and m_end >= u_end:
+                mark["end"] = m_end + delta
+                if mark["end"] > mark["start"]:
+                    next_marks.append(mark)
+            else:
+                if mark["kind"] in ATOMIC_MARK_KINDS:
+                    continue
+                if m_start < u_start < m_end < u_end:
+                    mark["end"] = u_start
+                    if mark["end"] > mark["start"]:
+                        next_marks.append(mark)
+                elif u_start < m_start < u_end < m_end:
+                    mark["start"] = u_start + new_u_len
+                    mark["end"] = m_end + delta
+                    if mark["end"] > mark["start"]:
+                        next_marks.append(mark)
+                # Otherwise strictly contained inside replaced token -> drop
+        marks = next_marks
+
+    return parse_rich_text({"text": cur_text, "marks": marks}), True
+
+
+def rename_tag(
+    db: sqlite3.Connection,
+    from_tag: Any,
+    to_tag: Any,
+    *,
+    changed_nodes: set[str] | None = None,
+) -> int:
+    """Atomically rename every whole-token occurrence of from_tag to to_tag across all nodes."""
+    from backend.search import extract_tokens
+
+    if not isinstance(from_tag, str) or not isinstance(to_tag, str):
+        raise HTTPException(400, "fromTag and toTag must be strings")
+    from_clean = from_tag.strip()
+    to_clean = to_tag.strip()
+    for label, candidate in (("fromTag", from_clean), ("toTag", to_clean)):
+        if not candidate or candidate[0] not in {"#", "@"} or any(ch.isspace() for ch in candidate):
+            raise HTTPException(400, f"Invalid {label}")
+        toks = extract_tokens(candidate)["tokens"]
+        if len(toks) != 1 or toks[0]["start"] != 0 or toks[0]["end"] != len(candidate):
+            raise HTTPException(400, f"Invalid {label}")
+
+    from_norm = from_clean.lower()
+    to_norm = to_clean.lower()
+    to_kind = "tag" if to_clean.startswith("#") else "mention"
+    to_value = to_clean[1:]
+    timestamp = now()
+    updated_count = 0
+
+    rows = db.execute("SELECT id, text_json, note_json FROM nodes ORDER BY id").fetchall()
+    for row in rows:
+        node_id = row["id"]
+        try:
+            text_doc = json.loads(row["text_json"])
+            note_doc = json.loads(row["note_json"])
+        except (TypeError, ValueError):
+            continue
+        new_text_doc, text_changed = _replace_tag_in_document(
+            text_doc, from_norm, to_clean, to_kind, to_value
+        )
+        new_note_doc, note_changed = _replace_tag_in_document(
+            note_doc, from_norm, to_clean, to_kind, to_value
+        )
+        if text_changed or note_changed:
+            db.execute(
+                "UPDATE nodes SET text_json = ?, note_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    serialize_rich_text(new_text_doc),
+                    serialize_rich_text(new_note_doc),
+                    timestamp,
+                    node_id,
+                ),
+            )
+            if changed_nodes is not None:
+                changed_nodes.add(node_id)
+            updated_count += 1
+
+    if from_norm != to_norm:
+        color_row = db.execute(
+            "SELECT color FROM tag_colors WHERE tag = ?", (from_norm,)
+        ).fetchone()
+        if color_row is not None:
+            db.execute("DELETE FROM tag_colors WHERE tag = ?", (from_norm,))
+            existing_target = db.execute(
+                "SELECT 1 FROM tag_colors WHERE tag = ?", (to_norm,)
+            ).fetchone()
+            if existing_target is None:
+                db.execute(
+                    "INSERT INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?)",
+                    (to_norm, color_row["color"], timestamp),
+                )
+
+    return updated_count
 
 
 def set_collapsed(db: sqlite3.Connection, placement_id: str, value: Any) -> None:

@@ -6,7 +6,7 @@ import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
 import { EditorSuggestions, SearchPreview } from '../SearchControls'
-import { formatDateRange } from '../dates'
+import { formatDateRange, type TimeFormat } from '../dates'
 import { referenceTitle, type FormatKind } from './richText'
 import { CodeSearchPreview, RichPreview } from './RichPreview'
 import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './PlainTextEditor'
@@ -74,6 +74,7 @@ type Props = {
   chrome?: NodeRowChrome
   numberedIndex?: number
   dateFormat?: string
+  timeFormat?: TimeFormat
   imageThumbnailSize?: 'big' | 'small'
   mirrorMenuOpen: boolean
   suggestions?: RowSuggestions
@@ -96,7 +97,7 @@ type Props = {
   onOpenMovePicker: (row: Row) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   onUploadFileRequest: (nodeId: NodeId) => void
-  onDropFiles: (nodeId: NodeId, files: File[]) => void
+  onDropFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
   onPasteClipboard?: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
   onPasteStructured?: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
@@ -134,7 +135,11 @@ type Props = {
   onNotePasteText?: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onNoteKeyDownExtra?: (event: KeyboardEvent<HTMLTextAreaElement>, row: Row) => boolean
   onOpenNoteLinkPopover?: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
+  onNoteDateQuery?: (state: DateQueryState | null) => void
+  onEditNoteDate?: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onRemoveNoteDate?: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) => void
   onNavigate: (nodeId: NodeId) => void
+  onNavigateDeepLink?: (placementId: PlacementId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onEditBacklink?: (nodeId: NodeId, newText: string) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
@@ -245,6 +250,7 @@ function propsEqual(prev: Props, next: Props): boolean {
     || prev.tagColors !== next.tagColors
     || prev.numberedIndex !== next.numberedIndex
     || prev.dateFormat !== next.dateFormat
+    || prev.timeFormat !== next.timeFormat
     || prev.imageThumbnailSize !== next.imageThumbnailSize) return false
   if (next.backlinks.length > 0 && !sameBacklinkSources(next.backlinks, prev.nodes, next.nodes)) return false
   if (!sameChrome(prev.chrome, next.chrome) || !sameSuggestions(prev.suggestions, next.suggestions)) return false
@@ -305,7 +311,11 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onNotePasteText === next.onNotePasteText
     && prev.onNoteKeyDownExtra === next.onNoteKeyDownExtra
     && prev.onOpenNoteLinkPopover === next.onOpenNoteLinkPopover
+    && prev.onNoteDateQuery === next.onNoteDateQuery
+    && prev.onEditNoteDate === next.onEditNoteDate
+    && prev.onRemoveNoteDate === next.onRemoveNoteDate
     && prev.onNavigate === next.onNavigate
+    && prev.onNavigateDeepLink === next.onNavigateDeepLink
     && prev.onOpenBacklinkSource === next.onOpenBacklinkSource
     && prev.onEditBacklink === next.onEditBacklink
     && prev.onDragStart === next.onDragStart
@@ -340,6 +350,7 @@ export const NodeRow = memo(function NodeRow({
   chrome = {},
   numberedIndex,
   dateFormat,
+  timeFormat,
   imageThumbnailSize,
   mirrorMenuOpen,
   suggestions,
@@ -400,7 +411,11 @@ export const NodeRow = memo(function NodeRow({
   onNotePasteText,
   onNoteKeyDownExtra,
   onOpenNoteLinkPopover,
+  onNoteDateQuery,
+  onEditNoteDate,
+  onRemoveNoteDate,
   onNavigate,
+  onNavigateDeepLink,
   onOpenBacklinkSource,
   onEditBacklink,
   onDragStart,
@@ -414,7 +429,8 @@ export const NodeRow = memo(function NodeRow({
   onOpenMirrorLocations,
   onOpenLinkPopover,
 }: Props) {
-  const [dragOverFiles, setDragOverFiles] = useState(false)
+  const [fileDropZone, setFileDropZone] = useState<'before' | 'inside' | 'after' | null>(null)
+  const dragOverFiles = fileDropZone !== null
   const [copiedCode, setCopiedCode] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
   const menuTriggerRef = useRef<HTMLButtonElement>(null)
@@ -447,9 +463,9 @@ export const NodeRow = memo(function NodeRow({
       const raw = displayDoc.text.slice(mark.start, mark.end)
       return raw.startsWith('[[') && raw.endsWith(']]')
     }
-    if (mark.kind === 'date' && dateFormat) {
+    if (mark.kind === 'date' && (dateFormat || timeFormat)) {
       const raw = displayDoc.text.slice(mark.start, mark.end)
-      return formatDateRange(mark.date, mark.endDate, dateFormat) !== raw
+      return formatDateRange(mark.date, mark.endDate, dateFormat, mark.time, mark.endTime, timeFormat) !== raw
     }
     return false
   })
@@ -610,7 +626,9 @@ export const NodeRow = memo(function NodeRow({
         + (isDivider && node.text.text.length > 0 ? ' has-divider-title' : '')
         + (mirrorMenuOpen ? ' menu-open' : '')
         + (selected ? ' addedToSelection' : '')
-        + (dragOverFiles ? ' wf-file-drop-target' : '')
+        + (fileDropZone === 'inside' ? ' wf-file-drop-target' : '')
+        + (fileDropZone === 'before' ? ' wf-file-drop-before' : '')
+        + (fileDropZone === 'after' ? ' wf-file-drop-after' : '')
         + (chrome.className ? ' ' + chrome.className : '')
       }
       id={'item-' + placement.id}
@@ -622,6 +640,7 @@ export const NodeRow = memo(function NodeRow({
       data-collapsed={placement.collapsed}
       data-node-type={nodeTypeAttr}
       data-selected={selected ? 'true' : undefined}
+      data-file-drop-zone={fileDropZone ?? undefined}
       data-board-role={chrome.boardRole}
       data-drag-kind={chrome.dragKind}
       data-drag-id={chrome.dragId}
@@ -629,22 +648,38 @@ export const NodeRow = memo(function NodeRow({
         if (event.dataTransfer?.types?.includes('Files')) {
           event.preventDefault()
           event.dataTransfer.dropEffect = 'copy'
-          if (!dragOverFiles) setDragOverFiles(true)
+          const rect = event.currentTarget.getBoundingClientRect()
+          const relY = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5
+          const zone: 'before' | 'inside' | 'after' = !isCompactLayoutItem && relY < 0.25
+            ? 'before'
+            : !isCompactLayoutItem && relY > 0.75
+              ? 'after'
+              : 'inside'
+          if (fileDropZone !== zone) setFileDropZone(zone)
         }
       }}
       onDragLeave={event => {
         if (dragOverFiles && (!event.relatedTarget || !event.currentTarget.contains(event.relatedTarget as globalThis.Node))) {
-          setDragOverFiles(false)
+          setFileDropZone(null)
         }
       }}
       onDrop={event => {
         if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
           event.preventDefault()
           event.stopPropagation()
-          setDragOverFiles(false)
-          onDropFiles(node.id, Array.from(event.dataTransfer.files))
+          const rect = event.currentTarget.getBoundingClientRect()
+          const relY = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5
+          const zone: 'before' | 'inside' | 'after' = fileDropZone ?? (
+            !isCompactLayoutItem && relY < 0.25
+              ? 'before'
+              : !isCompactLayoutItem && relY > 0.75
+                ? 'after'
+                : 'inside'
+          )
+          setFileDropZone(null)
+          onDropFiles(node.id, Array.from(event.dataTransfer.files), zone, placement.id)
         } else if (dragOverFiles) {
-          setDragOverFiles(false)
+          setFileDropZone(null)
         }
       }}
       onFocus={() => onRowFocus(placement.id)}
@@ -817,7 +852,9 @@ export const NodeRow = memo(function NodeRow({
                   tagColors={tagColors}
                   searchQuery={searchHit ? searchQuery : undefined}
                   dateFormat={dateFormat}
+                  timeFormat={timeFormat}
                   onNavigate={onNavigate}
+                  onNavigateDeepLink={onNavigateDeepLink}
                   onToggleTag={onToggleTag}
                   onOpenTagColor={onOpenTagColor}
                   onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
@@ -865,6 +902,7 @@ export const NodeRow = memo(function NodeRow({
               nodes={nodes}
               placementByNode={placementByNode}
               dateFormat={dateFormat}
+              timeFormat={timeFormat}
               searchQuery={searchHit ? searchQuery : undefined}
               tagColors={tagColors}
               onChange={(value, after) => onNoteChange(placement.id, node, value, after)}
@@ -874,11 +912,16 @@ export const NodeRow = memo(function NodeRow({
               onToggleTag={onToggleTag}
               onOpenTagColor={onOpenTagColor}
               onNavigateLink={onNavigate}
+              onNavigateDeepLink={onNavigateDeepLink}
               onOpenLinkPopover={
                 onOpenNoteLinkPopover
                   ? (mark, rect) => onOpenNoteLinkPopover(placement.id, node.id, mark, rect)
                   : undefined
               }
+              onDateQuery={onNoteDateQuery}
+              onEditDate={onEditNoteDate ? (mark, rect) => onEditNoteDate(placement.id, node.id, mark, rect) : undefined}
+              onSearchDate={onSearchDate}
+              onRemoveDate={onRemoveNoteDate ? (mark) => onRemoveNoteDate(placement.id, node.id, mark) : undefined}
               onFormat={onNoteFormat ? (kind, range) => onNoteFormat(placement.id, node, kind, range) : undefined}
               onColorLast={onNoteColorLast ? (range) => onNoteColorLast(placement.id, node, range) : undefined}
               onRequestLink={onNoteRequestLink ? (range) => onNoteRequestLink(placement.id, node, range) : undefined}

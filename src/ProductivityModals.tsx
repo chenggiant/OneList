@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import type { LayoutMode, Node, NodeId, Placement, PlacementId, ShortcutItem, StarredItem, Workspace } from './domain'
+import type { LayoutMode, Node, NodeId, Placement, PlacementId, ShortcutItem, StarredItem, TagIndexEntry, Workspace } from './domain'
 import { safeHref } from './editor/richText'
 import { CrumbChevron, Icon, type Glyph } from './icons'
 import { trapTabKey } from './Modal'
@@ -831,6 +831,8 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'Search outline', keys: `${mod}${sep}F` },
         { label: 'Zoom in on bullet', keys: `${mac ? mod : alt}${sep}.` },
         { label: 'Zoom out to parent', keys: `${mac ? mod : alt}${sep},` },
+        { label: 'Previous / next sibling page', keys: `${mac ? mod : alt}${sep}${shift}${sep}9 / 0` },
+        { label: 'Focus previous / next sibling', keys: `${alt}${sep}${mod}${sep}↑ / ↓` },
         { label: 'Go to Home', keys: `${mod}${sep}'` },
         { label: 'Toggle sidebar', keys: mac ? 'Ctrl+L' : 'Alt+L' },
         { label: 'Star / unstar current page', keys: `${mod}${sep}${shift}${sep}8` },
@@ -1062,6 +1064,7 @@ export type SlashCommandId =
   | 'note'
   | 'upload'
   | 'mirror'
+  | 'tags'
   | 'delete'
 
 export type SlashCommandItem = {
@@ -1239,6 +1242,13 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['mirror', 'sync'],
       icon: 'copy',
       testId: 'slash-mirror',
+    },
+    {
+      id: 'tags',
+      label: 'Manage tags',
+      keywords: ['tags', 'tag', 'mentions', 'rename tag', 'tag manager'],
+      icon: 'sliders',
+      testId: 'slash-tags',
     },
     {
       id: 'delete',
@@ -1545,6 +1555,7 @@ export function MultiSelectMenu({
   onToggleBold,
   onMove,
   onDuplicate,
+  onMirror,
   onExpandAll,
   onCollapseAll,
   onExport,
@@ -1561,6 +1572,7 @@ export function MultiSelectMenu({
   onToggleBold?: () => void
   onMove?: () => void
   onDuplicate?: () => void
+  onMirror?: () => void
   onExpandAll?: () => void
   onCollapseAll?: () => void
   onExport?: () => void
@@ -1610,6 +1622,11 @@ export function MultiSelectMenu({
       {onDuplicate && (
         <button type="button" data-testid="multi-select-duplicate" onClick={onDuplicate}>
           <Icon name="copy" size={14} /> Duplicate <kbd className="wf-keycap">{mac ? '⇧⌘D' : 'Alt+Shift+D'}</kbd>
+        </button>
+      )}
+      {onMirror && (
+        <button type="button" data-testid="multi-select-mirror" onClick={onMirror}>
+          <Icon name="mirror" size={14} /> Mirror
         </button>
       )}
       {onExpandAll && (
@@ -2238,6 +2255,293 @@ export function TagColorMenu({
             </button>
           )
         })}
+      </div>
+    </div>
+  )
+}
+
+export function TagManagerModal({
+  tags,
+  onRenameTag,
+  onSelectColor,
+  onFilterTag,
+  onClose,
+}: {
+  tags: readonly TagIndexEntry[]
+  onRenameTag: (fromTag: string, toTag: string) => Promise<void> | void
+  onSelectColor: (tag: string, color: string | null) => Promise<void> | void
+  onFilterTag: (tag: string) => void
+  onClose: () => void
+}) {
+  const [filter, setFilter] = useState('')
+  const [editingTag, setEditingTag] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameError, setRenameError] = useState('')
+  const [colorPickerTag, setColorPickerTag] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const renameInputRef = useRef<HTMLInputElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    searchRef.current?.focus()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    if (editingTag) {
+      renameInputRef.current?.focus()
+      renameInputRef.current?.select()
+    }
+  }, [editingTag])
+
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return tags
+    return tags.filter(entry => entry.tag.toLowerCase().includes(q))
+  }, [tags, filter])
+
+  async function submitRename(fromTag: string) {
+    const sigil = fromTag[0] === '@' ? '@' : '#'
+    let next = renameDraft.trim()
+    if (!next) {
+      setRenameError('Enter a tag name')
+      return
+    }
+    if (!next.startsWith('#') && !next.startsWith('@')) {
+      next = sigil + next
+    }
+    if (/\s/.test(next) || next.length < 2) {
+      setRenameError('Tags cannot contain spaces')
+      return
+    }
+    if (next.toLowerCase() === fromTag.toLowerCase()) {
+      setEditingTag(null)
+      setRenameError('')
+      return
+    }
+    setBusy(true)
+    setRenameError('')
+    try {
+      await onRenameTag(fromTag, next)
+      setEditingTag(null)
+      setRenameDraft('')
+    } catch (caught) {
+      setRenameError(caught instanceof Error ? caught.message : 'Unable to rename tag')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="wf-jump-backdrop"
+      data-testid="tag-manager-backdrop"
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={modalRef}
+        className="wf-jump-modal wf-tag-manager-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Manage tags"
+        data-testid="tag-manager-modal"
+        onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (editingTag) {
+              setEditingTag(null)
+              setRenameError('')
+              return
+            }
+            onClose()
+            return
+          }
+          trapTabKey(event, modalRef.current)
+        }}
+      >
+        <div className="wf-mirror-locations-header">
+          <div className="wf-mirror-locations-title">
+            <Icon name="sliders" size={15} />
+            <span>Tags &amp; Mentions ({tags.length})</span>
+          </div>
+          <button
+            type="button"
+            className="wf-icon-btn"
+            data-testid="tag-manager-close"
+            aria-label="Close tag manager"
+            onClick={onClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+        <div className="wf-jump-input-wrap">
+          <input
+            ref={searchRef}
+            type="text"
+            className="wf-jump-input"
+            data-testid="tag-manager-search"
+            placeholder="Filter #tags and @mentions..."
+            aria-label="Filter tags"
+            value={filter}
+            onChange={event => setFilter(event.target.value)}
+          />
+        </div>
+        <div className="wf-jump-results wf-tag-manager-list" role="list" aria-label="Tag list">
+          {filtered.length === 0 ? (
+            <div className="wf-jump-empty">
+              {tags.length === 0 ? 'No #tags or @mentions found in workspace.' : 'No matching tags.'}
+            </div>
+          ) : (
+            filtered.map(entry => {
+              const isEditing = editingTag === entry.tag
+              const showSwatches = colorPickerTag === entry.tag
+              const swatchMeta = entry.color
+                ? TAG_COLOR_SWATCHES.find(s => s.id === entry.color)
+                : undefined
+              return (
+                <div
+                  key={entry.tag}
+                  className="wf-tag-manager-row"
+                  role="listitem"
+                  data-testid="tag-manager-row"
+                  data-tag={entry.tag}
+                >
+                  <div className="wf-tag-manager-row-main">
+                    {isEditing ? (
+                      <form
+                        className="wf-tag-rename-form"
+                        onSubmit={event => {
+                          event.preventDefault()
+                          void submitRename(entry.tag)
+                        }}
+                      >
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          className="wf-jump-shortcut-input"
+                          data-testid="tag-rename-input"
+                          aria-label={`Rename ${entry.tag}`}
+                          value={renameDraft}
+                          disabled={busy}
+                          onChange={event => {
+                            setRenameDraft(event.target.value)
+                            if (renameError) setRenameError('')
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          className="wf-jump-shortcut-save"
+                          data-testid="tag-rename-save"
+                          disabled={busy}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="wf-jump-shortcut-delete"
+                          disabled={busy}
+                          onClick={() => {
+                            setEditingTag(null)
+                            setRenameError('')
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        {renameError && <span className="wf-jump-shortcut-error" role="alert">{renameError}</span>}
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className={'wf-tag-manager-pill' + (entry.color ? ` tag-colored tag-color-${entry.color}` : '')}
+                          data-testid="tag-manager-filter-btn"
+                          style={swatchMeta ? { backgroundColor: swatchMeta.bg, color: swatchMeta.fg } : undefined}
+                          onClick={() => {
+                            onFilterTag(entry.tag)
+                            onClose()
+                          }}
+                        >
+                          {entry.tag}
+                        </button>
+                        <span className="wf-tag-manager-count" data-testid="tag-manager-count">
+                          {entry.count}
+                        </span>
+                        <div className="wf-tag-manager-actions">
+                          <button
+                            type="button"
+                            className="wf-tag-manager-action-btn"
+                            data-testid="tag-color-toggle"
+                            aria-label={`Colorize ${entry.tag}`}
+                            aria-expanded={showSwatches}
+                            onClick={() => setColorPickerTag(prev => prev === entry.tag ? null : entry.tag)}
+                          >
+                            Color
+                          </button>
+                          <button
+                            type="button"
+                            className="wf-tag-manager-action-btn"
+                            data-testid="tag-rename-button"
+                            aria-label={`Rename ${entry.tag}`}
+                            onClick={() => {
+                              setEditingTag(entry.tag)
+                              setRenameDraft(entry.tag)
+                              setRenameError('')
+                            }}
+                          >
+                            Rename
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  {showSwatches && (
+                    <div className="wf-tag-color-grid wf-tag-manager-swatches" data-testid="tag-manager-swatches">
+                      <button
+                        type="button"
+                        className="wf-tag-color-reset"
+                        aria-label="Remove color"
+                        title="Remove color"
+                        onClick={() => void onSelectColor(entry.tag, null)}
+                      >
+                        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                          <line x1="2.5" y1="13.5" x2="13.5" y2="2.5" stroke="#eb5757" strokeWidth="1.75" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                      {TAG_COLOR_SWATCHES.map(swatch => {
+                        const active = entry.color === swatch.id
+                        return (
+                          <button
+                            key={swatch.id}
+                            type="button"
+                            className={'wf-tag-swatch' + (active ? ' active' : '')}
+                            data-testid={`tag-manager-swatch-${swatch.id}`}
+                            aria-label={swatch.label}
+                            aria-pressed={active}
+                            style={{ backgroundColor: swatch.bg, color: swatch.fg }}
+                            onClick={() => void onSelectColor(entry.tag, active ? null : swatch.id)}
+                          >
+                            A
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          )}
+        </div>
       </div>
     </div>
   )

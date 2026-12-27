@@ -89,6 +89,14 @@ def starred_item_dto(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def tag_color_dto(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "tag": row["tag"],
+        "color": row["color"],
+        "updatedAt": row["updated_at"],
+    }
+
+
 def empty_delta() -> dict[str, Any]:
     return {
         "format": DELTA_FORMAT,
@@ -98,6 +106,7 @@ def empty_delta() -> dict[str, Any]:
         "backlinks": {"deleteSources": [], "delete": [], "insert": []},
         "attachments": {"upsert": [], "delete": []},
         "starredItems": {"upsert": [], "delete": []},
+        "tagColors": {"upsert": [], "delete": []},
     }
 
 
@@ -109,6 +118,9 @@ def delta_changed_meta(delta: dict[str, Any]) -> bool:
         return True
     starred = delta.get("starredItems")
     if isinstance(starred, dict) and (starred.get("upsert") or starred.get("delete")):
+        return True
+    tag_colors = delta.get("tagColors")
+    if isinstance(tag_colors, dict) and (tag_colors.get("upsert") or tag_colors.get("delete")):
         return True
     return False
 
@@ -288,6 +300,12 @@ _CAPTURE_SETUP = [
       rank INTEGER,
       created_at TEXT
     )""",
+    """CREATE TEMP TABLE _lt_delta_tag_colors (
+      tag TEXT PRIMARY KEY,
+      existed INTEGER NOT NULL,
+      color TEXT,
+      updated_at TEXT
+    )""",
     """CREATE TEMP TRIGGER _lt_trg_nodes_i AFTER INSERT ON main.nodes BEGIN
       INSERT OR IGNORE INTO _lt_delta_nodes(id, existed) VALUES (NEW.id, 0);
     END""",
@@ -357,6 +375,17 @@ _CAPTURE_SETUP = [
       INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed, kind, placement_id, query, label, rank, created_at)
       VALUES (OLD.id, 1, OLD.kind, OLD.placement_id, OLD.query, OLD.label, OLD.rank, OLD.created_at);
     END""",
+    """CREATE TEMP TRIGGER _lt_trg_tag_colors_i AFTER INSERT ON main.tag_colors BEGIN
+      INSERT OR IGNORE INTO _lt_delta_tag_colors(tag, existed) VALUES (NEW.tag, 0);
+    END""",
+    """CREATE TEMP TRIGGER _lt_trg_tag_colors_u BEFORE UPDATE ON main.tag_colors BEGIN
+      INSERT OR IGNORE INTO _lt_delta_tag_colors(tag, existed, color, updated_at)
+      VALUES (OLD.tag, 1, OLD.color, OLD.updated_at);
+    END""",
+    """CREATE TEMP TRIGGER _lt_trg_tag_colors_d BEFORE DELETE ON main.tag_colors BEGIN
+      INSERT OR IGNORE INTO _lt_delta_tag_colors(tag, existed, color, updated_at)
+      VALUES (OLD.tag, 1, OLD.color, OLD.updated_at);
+    END""",
 ]
 
 _CAPTURE_TEARDOWN = [
@@ -378,12 +407,16 @@ _CAPTURE_TEARDOWN = [
     "DROP TRIGGER IF EXISTS temp._lt_trg_starred_i",
     "DROP TRIGGER IF EXISTS temp._lt_trg_starred_u",
     "DROP TRIGGER IF EXISTS temp._lt_trg_starred_d",
+    "DROP TRIGGER IF EXISTS temp._lt_trg_tag_colors_i",
+    "DROP TRIGGER IF EXISTS temp._lt_trg_tag_colors_u",
+    "DROP TRIGGER IF EXISTS temp._lt_trg_tag_colors_d",
     "DROP TABLE IF EXISTS temp._lt_delta_nodes",
     "DROP TABLE IF EXISTS temp._lt_delta_edges",
     "DROP TABLE IF EXISTS temp._lt_delta_placements",
     "DROP TABLE IF EXISTS temp._lt_delta_backlinks",
     "DROP TABLE IF EXISTS temp._lt_delta_attachments",
     "DROP TABLE IF EXISTS temp._lt_delta_starred_items",
+    "DROP TABLE IF EXISTS temp._lt_delta_tag_colors",
 ]
 
 
@@ -567,6 +600,33 @@ class DeltaRecorder:
                     inverse["starredItems"]["upsert"].append(before)
                 else:
                     inverse["starredItems"]["delete"].append(sid)
+
+        # Tag colors
+        tag_color_changes = db.execute("SELECT * FROM _lt_delta_tag_colors").fetchall()
+        if tag_color_changes:
+            changed_tags = [row["tag"] for row in tag_color_changes]
+            after_tag_colors: dict[str, sqlite3.Row] = {}
+            for chunk in _chunks(changed_tags):
+                placeholders = ",".join("?" * len(chunk))
+                for r in db.execute(
+                    f"SELECT * FROM tag_colors WHERE tag IN ({placeholders})", tuple(chunk)
+                ).fetchall():
+                    after_tag_colors[r["tag"]] = r
+            for row in tag_color_changes:
+                tag_key = row["tag"]
+                before = tag_color_dto(row) if row["existed"] else None
+                after_row = after_tag_colors.get(tag_key)
+                after = tag_color_dto(after_row) if after_row is not None else None
+                if before == after:
+                    continue
+                if after is not None:
+                    forward["tagColors"]["upsert"].append(after)
+                else:
+                    forward["tagColors"]["delete"].append(tag_key)
+                if before is not None:
+                    inverse["tagColors"]["upsert"].append(before)
+                else:
+                    inverse["tagColors"]["delete"].append(tag_key)
 
         self.forward = forward
         self.inverse = inverse
@@ -858,6 +918,28 @@ def apply_delta(db: sqlite3.Connection, delta: dict[str, Any]) -> None:
                     item.get("createdAt") or timestamp,
                 )
                 for item in starred_upserts
+            ],
+        )
+
+    tag_color_deletes = delta.get("tagColors", {}).get("delete") or []
+    for chunk in _chunks(list(tag_color_deletes)):
+        placeholders = ",".join("?" * len(chunk))
+        db.execute(f"DELETE FROM tag_colors WHERE tag IN ({placeholders})", tuple(chunk))
+
+    tag_color_upserts = delta.get("tagColors", {}).get("upsert") or []
+    if tag_color_upserts:
+        db.executemany(
+            "INSERT INTO tag_colors(tag, color, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(tag) DO UPDATE SET "
+            "color = excluded.color, "
+            "updated_at = excluded.updated_at",
+            [
+                (
+                    entry["tag"],
+                    entry["color"],
+                    entry.get("updatedAt") or timestamp,
+                )
+                for entry in tag_color_upserts
             ],
         )
 

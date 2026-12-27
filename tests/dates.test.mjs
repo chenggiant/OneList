@@ -8,6 +8,8 @@ import {
   dateRangesOverlap,
   formatDateRange,
   formatDateWithPattern,
+  formatTime,
+  isValidTime,
   parseDateInput,
   parseNumericDate,
   parseSingleDateExpression,
@@ -306,4 +308,26 @@ test('custom date formats and weekStart preference (sunday vs monday) sync acros
   }
   assert.deepEqual([...searchRows(workspace, 'home', 'this week', { now: sundayAnchor, weekStart: 'sunday' }).hits], ['p-sun', 'p-next-mon'])
   assert.deepEqual([...searchRows(workspace, 'home', 'this week', { now: sundayAnchor, weekStart: 'monday' }).hits], ['p-mon', 'p-sun'])
+})
+
+test('Wave 5 time-of-day formatting supports 24h and 12h while preserving date-only default', () => {
+  assert.equal(isValidTime('09:30'), true)
+  assert.equal(isValidTime('23:59'), true)
+  assert.equal(isValidTime('24:00'), false)
+  assert.equal(isValidTime('9:30'), false)
+
+  assert.equal(formatTime('00:05', '24h'), '00:05')
+  assert.equal(formatTime('00:05', '12h'), '12:05 AM')
+  assert.equal(formatTime('12:00', '12h'), '12:00 PM')
+  assert.equal(formatTime('14:30', '24h'), '14:30')
+  assert.equal(formatTime('14:30', '12h'), '2:30 PM')
+
+  // Date-only rendering remains unchanged
+  assert.equal(formatDateRange('2026-12-25'), '2026-12-25')
+  assert.equal(formatDateRange('2026-12-25', undefined, 'YYYY-MM-DD', '14:30', undefined, '24h'), '2026-12-25 14:30')
+  assert.equal(formatDateRange('2026-12-25', undefined, 'YYYY-MM-DD', '14:30', undefined, '12h'), '2026-12-25 2:30 PM')
+  assert.equal(
+    formatDateRange('2026-12-25', '2026-12-26', 'MMM D, YYYY', '09:00', '17:30', '12h'),
+    'Dec 25, 2026 9:00 AM - Dec 26, 2026 5:30 PM',
+  )
 })

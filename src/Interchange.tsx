@@ -424,6 +424,16 @@ function InterchangeDialog({
               Copy plain text
             </button>
           </div>
+          <div className="interchange-preview-actions">
+            <a
+              href="/api/attachments/export.zip"
+              download="onelist-attachments.zip"
+              className="wf-zip-export-link"
+              data-testid="export-attachments-zip"
+            >
+              <Icon name="download" size={14} /> Download all files (.zip)
+            </a>
+          </div>
         </section>
 
         <section className="interchange-section" aria-labelledby="interchange-import-title">

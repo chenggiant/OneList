@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FoundDateItem, PlacementId } from '../domain'
 import {
   addDays,
@@ -11,6 +11,7 @@ import {
   parseDateInput,
   parseIsoDate,
   weekdayHeaders,
+  type TimeFormat,
   type WeekStart,
 } from '../dates'
 import { Icon } from '../icons'
@@ -126,8 +127,11 @@ export function FoundDatesList({
 export function DatePickerPopover({
   initialDate,
   initialEndDate,
+  initialTime,
+  initialEndTime,
   canRemove,
   dateFormat = DEFAULT_DATE_FORMAT,
+  timeFormat = '24h',
   weekStart = 'sunday',
   foundDates,
   rect,
@@ -140,12 +144,15 @@ export function DatePickerPopover({
 }: {
   initialDate: string
   initialEndDate?: string
+  initialTime?: string
+  initialEndTime?: string
   canRemove?: boolean
   dateFormat?: string
+  timeFormat?: TimeFormat
   weekStart?: WeekStart
   foundDates?: readonly FoundDateItem[]
   rect: { left: number; bottom: number }
-  onConfirm: (date: string, endDate?: string) => void
+  onConfirm: (date: string, endDate?: string, time?: string, endTime?: string) => void
   onRemove?: () => void
   onChangeDateFormat?: (format: string) => void
   onOpenFormatSettings?: () => void
@@ -161,11 +168,13 @@ export function DatePickerPopover({
   const [rangeMode, setRangeMode] = useState(Boolean(initialEndDate && initialEndDate !== initialDate))
   const [startIso, setStartIso] = useState<string>(initialDate)
   const [endIso, setEndIso] = useState<string | undefined>(initialEndDate)
+  const [timeValue, setTimeValue] = useState<string>(initialTime ?? '')
   const [awaitingEnd, setAwaitingEnd] = useState(false)
   const [focusedIso, setFocusedIso] = useState<string>(initialDate)
   const [viewYear, setViewYear] = useState(initial.getFullYear())
   const [viewMonth, setViewMonth] = useState(initial.getMonth())
   const [selectedFormat, setSelectedFormat] = useState(dateFormat)
+  void timeFormat
 
   useEffect(() => {
     setSelectedFormat(dateFormat)
@@ -245,26 +254,29 @@ export function DatePickerPopover({
       return
     }
     setInputError('')
-    onConfirm(parsed.date, rangeMode ? parsed.endDate : undefined)
+    const normalizedTime = timeValue.trim() || undefined
+    onConfirm(parsed.date, rangeMode ? parsed.endDate : undefined, normalizedTime, rangeMode ? initialEndTime : undefined)
   }
 
   function pickPreset(kind: 'today' | 'tomorrow' | 'nextWeek') {
     const now = new Date()
+    const normalizedTime = timeValue.trim() || undefined
     if (kind === 'today') {
-      onConfirm(formatIsoDate(now))
+      onConfirm(formatIsoDate(now), undefined, normalizedTime)
     } else if (kind === 'tomorrow') {
-      onConfirm(formatIsoDate(addDays(now, 1)))
+      onConfirm(formatIsoDate(addDays(now, 1)), undefined, normalizedTime)
     } else {
       const nextWeek = parseDateInput('next week', now, weekStart)
-      if (nextWeek) onConfirm(nextWeek.date, nextWeek.endDate)
+      if (nextWeek) onConfirm(nextWeek.date, nextWeek.endDate, normalizedTime)
     }
   }
 
   function pickDay(iso: string) {
     setInputError('')
     setFocusedIso(iso)
+    const normalizedTime = timeValue.trim() || undefined
     if (!rangeMode) {
-      onConfirm(iso)
+      onConfirm(iso, undefined, normalizedTime)
       return
     }
     if (!awaitingEnd) {
@@ -275,15 +287,27 @@ export function DatePickerPopover({
       return
     }
     const normalized = normalizeDateRange(startIso, iso)
-    onConfirm(normalized.date, normalized.endDate)
+    onConfirm(normalized.date, normalized.endDate, normalizedTime, initialEndTime)
   }
 
-  const estimatedHeight = canRemove ? 435 : 395
+  const extraFoundHeight = foundDates && foundDates.length > 0 ? Math.min(140, 32 + foundDates.length * 26) : 0
+  const estimatedHeight = (canRemove ? 450 : 410) + extraFoundHeight
   const left = Math.max(12, Math.min(rect.left, window.innerWidth - 268))
-  const fitsBelow = rect.bottom + 6 + estimatedHeight <= window.innerHeight - 12
+  const [measuredHeight, setMeasuredHeight] = useState<number>(estimatedHeight)
+
+  useLayoutEffect(() => {
+    const el = popoverRef.current
+    if (!el) return
+    const h = el.scrollHeight
+    if (h > 0 && h !== measuredHeight) setMeasuredHeight(h)
+  }, [canRemove, rangeMode, awaitingEnd, foundDates?.length, inputError, timeValue, measuredHeight])
+
+  const effectiveHeight = Math.min(measuredHeight, window.innerHeight - 24)
+  const fitsBelow = rect.bottom + 6 + effectiveHeight <= window.innerHeight - 12
   const top = fitsBelow
     ? Math.max(12, rect.bottom + 6)
-    : Math.max(12, Math.min(rect.bottom - estimatedHeight - 28, window.innerHeight - estimatedHeight - 12))
+    : Math.max(12, Math.min(rect.bottom - effectiveHeight - 28, window.innerHeight - effectiveHeight - 12))
+  const maxHeightPx = Math.max(180, window.innerHeight - top - 12)
   const rangeHi = endIso ?? startIso
   const activeGridIso = cells.some(c => c.iso === focusedIso) ? focusedIso : (cells.find(c => c.inMonth)?.iso ?? cells[0]?.iso ?? initialDate)
 
@@ -295,7 +319,7 @@ export function DatePickerPopover({
       role="dialog"
       aria-modal="true"
       aria-label="Date picker"
-      style={{ left: `${left}px`, top: `${top}px`, maxHeight: 'calc(100dvh - 24px)', overflowY: 'auto' }}
+      style={{ left: `${left}px`, top: `${top}px`, maxHeight: `${maxHeightPx}px`, overflowY: 'auto' }}
       onKeyDown={event => {
         if (event.key === 'Tab') {
           trapTabKey(event, popoverRef.current)
@@ -335,6 +359,16 @@ export function DatePickerPopover({
         </button>
         <button type="button" data-testid="date-preset-next-week" onClick={() => pickPreset('nextWeek')}>
           <Icon name="calendar" size={14} /> Next week
+        </button>
+        <button
+          type="button"
+          data-testid="date-picker-no-date"
+          onClick={() => {
+            if (canRemove && onRemove) onRemove()
+            else onClose('outside')
+          }}
+        >
+          <Icon name="close" size={14} /> No date
         </button>
       </div>
       <div className="wf-date-picker-cal">
@@ -447,6 +481,35 @@ export function DatePickerPopover({
           </button>
         </label>
         <div className="wf-date-format-row">
+          <label className="wf-date-format-label" htmlFor="wf-date-picker-time">Time</label>
+          <input
+            id="wf-date-picker-time"
+            type="time"
+            className="wf-date-format-select"
+            data-testid="date-picker-time-input"
+            aria-label="Time of day"
+            value={timeValue}
+            onChange={event => setTimeValue(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                submitText()
+              }
+            }}
+          />
+          {timeValue && (
+            <button
+              type="button"
+              className="wf-date-format-settings-btn"
+              aria-label="Clear time"
+              title="Clear time"
+              onClick={() => setTimeValue('')}
+            >
+              <Icon name="close" size={11} />
+            </button>
+          )}
+        </div>
+        <div className="wf-date-format-row">
           <label className="wf-date-format-label" htmlFor="wf-date-picker-format">Format</label>
           <select
             id="wf-date-picker-format"
@@ -477,12 +540,12 @@ export function DatePickerPopover({
             </button>
           )}
         </div>
-        {canRemove && !rangeMode && Boolean(initialEndDate) && (
+        {((canRemove && !rangeMode && Boolean(initialEndDate)) || timeValue !== (initialTime ?? '')) && (
           <button
             type="button"
             className="primary wf-date-apply-btn"
             data-testid="date-picker-apply"
-            onClick={() => onConfirm(startIso)}
+            onClick={() => onConfirm(startIso, rangeMode ? endIso : undefined, timeValue.trim() || undefined, rangeMode ? initialEndTime : undefined)}
           >
             Apply
           </button>

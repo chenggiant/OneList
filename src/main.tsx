@@ -18,6 +18,7 @@ import {
   updateShortcut,
   deleteShortcut,
   fetchFoundDates,
+  fetchTags,
   loadTagColors,
   saveTagColor,
   loadSettings,
@@ -42,6 +43,7 @@ import {
   type ShortcutItem,
   type SortBy,
   type StarredItem,
+  type TagIndexEntry,
   type TextColorId,
   type Workspace,
 } from './domain'
@@ -54,8 +56,8 @@ import { SelectionToolbar, type ToolbarSelection, type ToolbarSelectionTarget } 
 import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
-import { DEFAULT_DATE_FORMAT, formatIsoDate, type WeekStart } from './dates'
-import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, formatIsoDate, type TimeFormat, type WeekStart } from './dates'
+import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, safeHref, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText, RichPreview } from './editor/RichPreview'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
@@ -77,6 +79,7 @@ import {
   MovePickerModal,
   MultiSelectMenu,
   TagColorMenu,
+  TagManagerModal,
   TemplatePickerModal,
   MirrorLocationsModal,
   LinkPopover,
@@ -326,6 +329,9 @@ type DatePickerState =
       tokenEnd: number
       initialDate: string
       initialEndDate?: string
+      initialTime?: string
+      initialEndTime?: string
+      target?: 'content' | 'note'
       rect: { left: number; bottom: number }
     }
   | {
@@ -333,8 +339,10 @@ type DatePickerState =
       placementId: PlacementId
       nodeId: NodeId
       mark: Extract<Mark, { kind: 'date' }>
+      target?: 'content' | 'note'
       rect: { left: number; bottom: number }
     }
+type DateSuggestState = DateQueryState & { target?: 'content' | 'note' }
 type EditorSuggestion = {
   placementId: PlacementId
   start: number
@@ -399,7 +407,7 @@ type RowHandlers = {
   onOpenMovePicker: (row: Row) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   onUploadFileRequest: (nodeId: NodeId) => void
-  onDropFiles: (nodeId: NodeId, files: File[]) => void
+  onDropFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
   onPasteFiles: (nodeId: NodeId, files: File[]) => void
   onPasteClipboard: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
   onPasteStructured: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
@@ -437,7 +445,11 @@ type RowHandlers = {
   onNotePasteText: (placementId: PlacementId, node: Node, text: string, selection: { start: number; end: number }) => boolean
   onNoteKeyDownExtra: (event: KeyboardEvent<HTMLTextAreaElement>, row: Row) => boolean
   onOpenNoteLinkPopover: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
+  onNoteDateQuery: (state: DateQueryState | null) => void
+  onEditNoteDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
+  onRemoveNoteDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) => void
   onNavigate: (nodeId: NodeId) => void
+  onNavigateDeepLink: (placementId: PlacementId) => void
   onOpenBacklinkSource: (nodeId: NodeId) => void
   onEditBacklink: (nodeId: NodeId, newText: string) => void
   onDragStart: (event: ReactPointerEvent<HTMLButtonElement>, placementId: PlacementId, kind: 'row' | 'card') => void
@@ -485,7 +497,7 @@ type AppActions = {
   openMovePickerForFocused: () => void
   bulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   uploadFileRequest: (nodeId: NodeId) => void
-  uploadFiles: (nodeId: NodeId, files: File[]) => void
+  uploadFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
   pasteClipboard: (placementId: PlacementId, node: Node, clipboard: DataTransfer, selection: { start: number; end: number }) => boolean
   pasteStructured: (placementId: PlacementId, node: Node, items: ParsedPasteItem[]) => void
   pasteLines: (placementId: PlacementId, node: Node, lines: PastedLine[]) => void
@@ -522,7 +534,11 @@ type AppActions = {
   notePasteText: RowHandlers['onNotePasteText']
   noteKeyDownExtra: RowHandlers['onNoteKeyDownExtra']
   openNoteLinkPopover: RowHandlers['onOpenNoteLinkPopover']
+  noteDateQuery: RowHandlers['onNoteDateQuery']
+  editNoteDate: RowHandlers['onEditNoteDate']
+  removeNoteDate: RowHandlers['onRemoveNoteDate']
   navigate: (nodeId: NodeId) => void
+  navigateDeepLink: (placementId: PlacementId) => void
   openBacklinkSource: (nodeId: NodeId) => void
   editBacklink: (nodeId: NodeId, newText: string) => void
   suggestionPick: (placementId: PlacementId, item: string) => void
@@ -552,6 +568,7 @@ type AppActions = {
   batchOutdentSelected: () => void
   batchReorderSelected: (direction: 'up' | 'down') => void
   batchDuplicateSelected: () => void
+  batchMirrorSelected: () => void
   batchExpandAllSelected: () => void
   batchCollapseAllSelected: () => void
   batchExportSelected: () => void
@@ -562,6 +579,8 @@ type AppActions = {
   clearSelection: () => void
   zoomHome: () => void
   zoomOut: () => void
+  zoomSiblingPage: (direction: 'prev' | 'next') => void
+  focusSiblingRow: (direction: 'prev' | 'next') => void
   toggleShowCompleted: () => void
   toggleStarPage: () => void
   toggleSidebar: () => void
@@ -800,7 +819,10 @@ function EditablePageHeading({
   placementByNode,
   tagColors,
   dateFormat,
+  timeFormat,
   searchQuery,
+  mirrorCount,
+  onOpenMirrorLocations,
   titleSuggestions,
   noteSuggestions,
   onEditTitle,
@@ -817,6 +839,7 @@ function EditablePageHeading({
   onToggleTag,
   onOpenTagColor,
   onNavigate,
+  onNavigateDeepLink,
   onOpenLinkPopover,
   onEditDate,
   onSearchDate,
@@ -829,7 +852,10 @@ function EditablePageHeading({
   placementByNode: ReadonlyMap<NodeId, PlacementId>
   tagColors: ReadonlyMap<string, string>
   dateFormat?: string
+  timeFormat?: TimeFormat
   searchQuery?: Query
+  mirrorCount?: number
+  onOpenMirrorLocations?: () => void
   titleSuggestions?: { items: string[]; activeIndex: number; rect?: { left: number; bottom: number }; onPick: (item: string) => void; onHover: (index: number) => void }
   noteSuggestions?: { items: string[]; activeIndex: number; rect?: { left: number; bottom: number }; onPick: (item: string) => void; onHover: (index: number) => void }
   onEditTitle: (value: string, before: { start: number; end: number } | undefined, after: { start: number; end: number }) => void
@@ -846,6 +872,7 @@ function EditablePageHeading({
   onToggleTag: (token: string) => void
   onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
   onNavigate: (nodeId: NodeId) => void
+  onNavigateDeepLink?: (placementId: PlacementId) => void
   onOpenLinkPopover: (target: 'page-title' | 'page-note', mark: Extract<Mark, { kind: 'link' }>, rect: { left: number; bottom: number }) => void
   onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
   onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
@@ -943,6 +970,19 @@ function EditablePageHeading({
 
   return (
     <>
+      {mirrorCount !== undefined && mirrorCount > 1 && onOpenMirrorLocations && (
+        <div className="wf-zoomed-mirror-bar">
+          <button
+            type="button"
+            className="wf-zoomed-mirror-badge"
+            data-testid="zoomed-mirror-badge"
+            onClick={onOpenMirrorLocations}
+          >
+            <Icon name="mirror" size={13} />
+            <span>{mirrorCount} mirrors</span>
+          </button>
+        </div>
+      )}
       <div className={'wf-page-title-wrap' + (hasTitlePreview ? ' has-preview' : '')}>
         <h1
           ref={titleRef}
@@ -1015,10 +1055,12 @@ function EditablePageHeading({
               placementByNode={placementByNode}
               tagColors={tagColors}
               dateFormat={dateFormat}
+              timeFormat={timeFormat}
               searchQuery={searchQuery}
               onToggleTag={onToggleTag}
               onOpenTagColor={onOpenTagColor}
               onNavigate={onNavigate}
+              onNavigateDeepLink={onNavigateDeepLink}
               onOpenLinkPopover={(mark, rect) => onOpenLinkPopover('page-title', mark, rect)}
               onEditDate={onEditDate}
               onSearchDate={onSearchDate}
@@ -1097,10 +1139,12 @@ function EditablePageHeading({
                 placementByNode={placementByNode}
                 tagColors={tagColors}
                 dateFormat={dateFormat}
+                timeFormat={timeFormat}
                 searchQuery={searchQuery}
                 onToggleTag={onToggleTag}
                 onOpenTagColor={onOpenTagColor}
                 onNavigate={onNavigate}
+                onNavigateDeepLink={onNavigateDeepLink}
                 onOpenLinkPopover={(mark, rect) => onOpenLinkPopover('page-note', mark, rect)}
               />
             </div>
@@ -1290,6 +1334,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [tagColorMenu, setTagColorMenu] = useState<{ tag: string; rect: { left: number; bottom: number } } | null>(null)
   const tagColorMenuRef = useRef(tagColorMenu)
   tagColorMenuRef.current = tagColorMenu
+  const [tagManagerOpen, setTagManagerOpen] = useState(false)
+  const [tagIndex, setTagIndex] = useState<TagIndexEntry[]>([])
+  const [uploadProgress, setUploadProgress] = useState<{ filename: string; index: number; total: number } | null>(null)
   const queryRef = useRef(query)
   queryRef.current = query
   const [editingStarId, setEditingStarId] = useState<string | null>(null)
@@ -1305,7 +1352,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const [selectedIds, setSelectedIds] = useState<Set<PlacementId>>(new Set())
   const [mirrorTrigger, setMirrorTrigger] = useState<MirrorTriggerState | null>(null)
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null)
-  const [dateSuggest, setDateSuggest] = useState<DateQueryState | null>(null)
+  const [dateSuggest, setDateSuggest] = useState<DateSuggestState | null>(null)
   const [datePicker, setDatePicker] = useState<DatePickerState | null>(null)
   const selectionAnchorRef = useRef<PlacementId | null>(null)
   const selectedIdsRef = useRef<Set<PlacementId>>(selectedIds)
@@ -1341,7 +1388,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onOpenMovePicker: row => actionsRef.current!.openMovePicker(row),
     onBulletPointerDown: (event, placementId) => actionsRef.current!.bulletPointerDown(event, placementId),
     onUploadFileRequest: nodeId => actionsRef.current!.uploadFileRequest(nodeId),
-    onDropFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
+    onDropFiles: (nodeId, files, position, placementId) => actionsRef.current!.uploadFiles(nodeId, files, position, placementId),
     onPasteFiles: (nodeId, files) => actionsRef.current!.uploadFiles(nodeId, files),
     onPasteClipboard: (placementId, node, clipboard, selection) => actionsRef.current!.pasteClipboard(placementId, node, clipboard, selection),
     onPasteStructured: (placementId, node, items) => actionsRef.current!.pasteStructured(placementId, node, items),
@@ -1379,7 +1426,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onNotePasteText: (placementId, node, value, selection) => actionsRef.current!.notePasteText(placementId, node, value, selection),
     onNoteKeyDownExtra: (event, row) => actionsRef.current!.noteKeyDownExtra(event, row),
     onOpenNoteLinkPopover: (placementId, nodeId, mark, rect) => actionsRef.current!.openNoteLinkPopover(placementId, nodeId, mark, rect),
+    onNoteDateQuery: state => actionsRef.current!.noteDateQuery(state),
+    onEditNoteDate: (placementId, nodeId, mark, rect) => actionsRef.current!.editNoteDate(placementId, nodeId, mark, rect),
+    onRemoveNoteDate: (placementId, nodeId, mark) => actionsRef.current!.removeNoteDate(placementId, nodeId, mark),
     onNavigate: nodeId => actionsRef.current!.navigate(nodeId),
+    onNavigateDeepLink: placementId => actionsRef.current!.navigateDeepLink(placementId),
     onOpenBacklinkSource: nodeId => actionsRef.current!.openBacklinkSource(nodeId),
     onEditBacklink: (nodeId, newText) => actionsRef.current!.editBacklink(nodeId, newText),
     onDragStart: (event, placementId, kind) => actionsRef.current!.dragStart(event, placementId, kind),
@@ -1456,6 +1507,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     ? null
     : effectiveNodes.get(rootPlacement.nodeId) ?? null
   const activeDateFormat = settings.dateFormat || DEFAULT_DATE_FORMAT
+  const activeTimeFormat: TimeFormat = settings.timeFormat === '12h' ? '12h' : DEFAULT_TIME_FORMAT
   const activeWeekStart: WeekStart = settings.weekStart === 'monday' ? 'monday' : 'sunday'
   const activeImageThumbnailSize: 'big' | 'small' =
     (settings.imageThumbnailSize ?? settings.imageThumbSize) === 'small' ? 'small' : 'big'
@@ -1741,6 +1793,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             loadStarred().then(setStarred).catch(() => {})
             listShortcuts().then(setShortcuts).catch(() => {})
             fetchFoundDates().then(setFoundDates).catch(() => {})
+            loadTagColors().then(setTagColorMap).catch(() => {})
+            fetchTags().then(setTagIndex).catch(() => {})
           }
           const activeEl = document.activeElement
           const inNonOutlineInput = activeEl instanceof HTMLElement
@@ -2131,6 +2185,66 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (active) setAllBacklinksLoaded(true)
     })
     return () => { active = false }
+  }, [])
+
+  const shareHandledRef = useRef(false)
+  const initialShareRef = useRef<{ title: string; text: string; url: string } | null | undefined>(undefined)
+  if (initialShareRef.current === undefined) {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search)
+      const shareTitle = params.get('share_title')?.trim() ?? ''
+      const shareText = params.get('share_text')?.trim() ?? ''
+      const shareUrl = params.get('share_url')?.trim() ?? ''
+      initialShareRef.current = (shareTitle || shareText || shareUrl)
+        ? { title: shareTitle, text: shareText, url: shareUrl }
+        : null
+    } else {
+      initialShareRef.current = null
+    }
+  }
+  useEffect(() => {
+    if (shareHandledRef.current || typeof window === 'undefined') return
+    const payload = initialShareRef.current
+    if (!payload) return
+    shareHandledRef.current = true
+    const { title: shareTitle, text: shareText, url: shareUrl } = payload
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('share_title') || params.has('share_text') || params.has('share_url')) {
+      params.delete('share_title')
+      params.delete('share_text')
+      params.delete('share_url')
+      const nextSearch = params.toString()
+      const cleanUrl = window.location.pathname + (nextSearch ? `?${nextSearch}` : '') + window.location.hash
+      window.history.replaceState(null, '', cleanUrl)
+    }
+    const parts: string[] = []
+    if (shareTitle) parts.push(shareTitle)
+    if (shareText && shareText !== shareTitle) parts.push(shareText)
+    if (shareUrl && !parts.includes(shareUrl)) parts.push(shareUrl)
+    const combined = parts.join(' — ') || shareUrl
+    const marks: Mark[] = []
+    if (shareUrl) {
+      const validated = safeHref(shareUrl)
+      if (validated) {
+        const idx = combined.indexOf(shareUrl)
+        if (idx >= 0) {
+          marks.push({ kind: 'link', start: idx, end: idx + shareUrl.length, href: validated })
+        }
+      }
+    }
+    const existing = children(current.current, current.current.rootPlacementId)
+    const rank = rankBetween(undefined, existing[0]?.rank)
+    commit(
+      {
+        op: 'createPlacement',
+        parentPlacementId: current.current.rootPlacementId,
+        rank,
+        text: { text: combined, marks: normalizeMarks(marks, combined.length) },
+      },
+      { placementId: null, start: 0, end: 0 },
+      { focusFirstCreated: true, refreshMeta: true },
+    )
+    showToast('Shared item added', 'success')
   }, [])
 
   const initialBacklinksWorkspaceRef = useRef(workspace)
@@ -2536,6 +2650,28 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           actionsRef.current?.toggleShowCompleted()
           return
         }
+        if (
+          !event.defaultPrevented
+          && event.shiftKey
+          && ((mod && !event.altKey) || (event.altKey && !event.metaKey && !event.ctrlKey))
+          && (event.code === 'Digit9' || event.code === 'Digit0' || event.key === '9' || event.key === '0' || event.key === '(' || event.key === ')')
+        ) {
+          event.preventDefault()
+          const isPrev = event.code === 'Digit9' || event.key === '9' || event.key === '('
+          actionsRef.current?.zoomSiblingPage(isPrev ? 'prev' : 'next')
+          return
+        }
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && (event.metaKey || event.ctrlKey)
+          && event.altKey
+          && (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.focusSiblingRow(event.key === 'ArrowUp' ? 'prev' : 'next')
+          return
+        }
         if (mod && event.shiftKey && !event.altKey && (event.key === '8' || event.key === '*' || event.code === 'Digit8')) {
           event.preventDefault()
           actionsRef.current?.toggleStarPage()
@@ -2637,8 +2773,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     typing.current.boundary()
     focusVersionRef.current += 1
     const canonicalId = id === ('root-placement' as PlacementId) ? current.current.rootPlacementId : id
-    let nextHistoryIndex = 0
-    let activeQuery = ''
+    const currentPane = panesRef.current.find(p => p.id === paneId)
+    let nextHistoryIndex = currentPane?.historyIndex ?? 0
+    if (currentPane && !options.fromHistory && currentPane.historyStack[currentPane.historyIndex] !== canonicalId) {
+      nextHistoryIndex = currentPane.historyIndex + 1
+    }
+    const activeQuery = options.clearQuery ? '' : (currentPane?.query ?? '')
     updatePane(paneId, pane => {
       let nextStack = pane.historyStack
       let nextIndex = pane.historyIndex
@@ -2646,12 +2786,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         nextStack = [...pane.historyStack.slice(0, pane.historyIndex + 1), canonicalId]
         nextIndex = nextStack.length - 1
       }
-      nextHistoryIndex = nextIndex
-      activeQuery = options.clearQuery ? '' : pane.query
       return {
         ...pane,
         rootId: canonicalId,
-        query: activeQuery,
+        query: options.clearQuery ? '' : pane.query,
         historyStack: nextStack,
         historyIndex: nextIndex,
       }
@@ -2876,13 +3014,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     saveLastLinkParent(parentId)
   }
 
-  function reformatAllWorkspaceDates(nextDateFormat: string) {
+  function reformatAllWorkspaceDates(nextDateFormat: string, nextTimeFormat: TimeFormat = activeTimeFormat) {
     const commands: Command[] = []
     const version = ++localVersion.current
     for (const node of effectiveWorkspace.nodes) {
       const hasTextDate = node.text.marks.some(mark => mark.kind === 'date')
       if (hasTextDate) {
-        const reformatted = reformatDocDates(node.text, nextDateFormat)
+        const reformatted = reformatDocDates(node.text, nextDateFormat, nextTimeFormat)
         if (reformatted.text !== node.text.text) {
           setPendingField(node.id, 'text', reformatted, version)
           commands.push({ op: 'editText', nodeId: node.id, text: reformatted })
@@ -2890,7 +3028,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
       const hasNoteDate = node.note.marks.some(mark => mark.kind === 'date')
       if (hasNoteDate) {
-        const reformattedNote = reformatDocDates(node.note, nextDateFormat)
+        const reformattedNote = reformatDocDates(node.note, nextDateFormat, nextTimeFormat)
         if (reformattedNote.text !== node.note.text) {
           setPendingField(node.id, 'note', reformattedNote, version)
           commands.push({ op: 'editNote', nodeId: node.id, note: reformattedNote })
@@ -2911,8 +3049,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       previousSettings = previous
       return { ...previous, ...patch }
     })
-    if (patch.dateFormat && patch.dateFormat !== settings.dateFormat) {
-      reformatAllWorkspaceDates(patch.dateFormat)
+    const nextDateFormat = patch.dateFormat ?? activeDateFormat
+    const nextTimeFormat: TimeFormat = (patch.timeFormat ?? activeTimeFormat) === '12h' ? '12h' : '24h'
+    if (
+      (patch.dateFormat && patch.dateFormat !== settings.dateFormat)
+      || (patch.timeFormat && patch.timeFormat !== settings.timeFormat)
+    ) {
+      reformatAllWorkspaceDates(nextDateFormat, nextTimeFormat)
     }
     try {
       const updated = await saveSettings(patch)
@@ -3225,7 +3368,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     setDateSuggest(state)
   }
 
-  function acceptDateSuggestion(target?: DateQueryState) {
+  function handleNoteDateQuery(state: DateQueryState | null) {
+    if (!state) {
+      setDateSuggest(previous => (previous?.target === 'note' ? null : previous))
+      return
+    }
+    if (state.trigger === 'picker') {
+      setDateSuggest(null)
+      fetchFoundDates().then(setFoundDates).catch(() => {})
+      setDatePicker({
+        mode: 'insert',
+        placementId: state.placementId as PlacementId,
+        nodeId: state.nodeId as NodeId,
+        tokenStart: state.tokenStart,
+        tokenEnd: state.tokenEnd,
+        initialDate: state.date,
+        target: 'note',
+        rect: { left: state.rect.left, bottom: state.rect.bottom },
+      })
+      return
+    }
+    setDateSuggest({ ...state, target: 'note' })
+  }
+
+  function acceptDateSuggestion(target?: DateSuggestState) {
     const active = target ?? dateSuggest
     if (!active) return
     const placementId = active.placementId as PlacementId
@@ -3235,21 +3401,31 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setDateSuggest(null)
       return
     }
-    const inserted = insertDateMark(sourceNode.text, active.tokenStart, active.tokenEnd, active.date, active.endDate, activeDateFormat)
+    const isNote = active.target === 'note'
+    const baseDoc = isNote ? sourceNode.note : sourceNode.text
+    const inserted = insertDateMark(baseDoc, active.tokenStart, active.tokenEnd, active.date, active.endDate, activeDateFormat, undefined, undefined, activeTimeFormat)
     const doc = reconcileReferences(inserted.doc, currentNodeList())
     const version = ++localVersion.current
-    setPendingField(sourceNode.id, 'text', doc, version)
+    setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
     setDateSuggest(null)
-    setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: 'content' })
+    setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: isNote ? 'note' : 'content' })
     commit(
-      {
-        op: 'editText',
-        nodeId: sourceNode.id,
-        text: doc,
-        placementId,
-        beforeCursor: { placementId, start: active.tokenStart, end: active.tokenEnd },
-      },
-      { placementId, start: inserted.caret, end: inserted.caret },
+      isNote
+        ? {
+            op: 'editNote',
+            nodeId: sourceNode.id,
+            note: doc,
+            placementId,
+            beforeCursor: { placementId, start: active.tokenStart, end: active.tokenEnd, target: 'note' },
+          }
+        : {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId,
+            beforeCursor: { placementId, start: active.tokenStart, end: active.tokenEnd },
+          },
+      { placementId, start: inserted.caret, end: inserted.caret, target: isNote ? 'note' : 'content' },
       { restore: false },
     )
   }
@@ -3267,57 +3443,79 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       tokenEnd: active.tokenEnd,
       initialDate: active.date,
       initialEndDate: active.endDate,
+      target: active.target ?? 'content',
       rect: { left: active.rect.left, bottom: active.rect.bottom },
     })
   }
 
-  function confirmDatePicker(date: string, endDate?: string) {
+  function confirmDatePicker(date: string, endDate?: string, time?: string, endTime?: string) {
     if (!datePicker) return
     const currentPicker = datePicker
     const sourceNode = effectiveNodeById(currentPicker.nodeId)
     setDatePicker(null)
     if (!sourceNode) return
+    const isNote = currentPicker.target === 'note'
+    const cursorTarget: 'content' | 'note' = isNote ? 'note' : 'content'
+    const baseDoc = isNote ? sourceNode.note : sourceNode.text
     const beforeCursor: Cursor = currentPicker.mode === 'insert'
-      ? { placementId: currentPicker.placementId, start: currentPicker.tokenStart, end: currentPicker.tokenEnd, target: 'content' }
-      : { placementId: currentPicker.placementId, start: currentPicker.mark.start, end: currentPicker.mark.end, target: 'content' }
+      ? { placementId: currentPicker.placementId, start: currentPicker.tokenStart, end: currentPicker.tokenEnd, target: cursorTarget }
+      : { placementId: currentPicker.placementId, start: currentPicker.mark.start, end: currentPicker.mark.end, target: cursorTarget }
     const result = currentPicker.mode === 'insert'
-      ? insertDateMark(sourceNode.text, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate, activeDateFormat)
-      : replaceDateMark(sourceNode.text, currentPicker.mark, date, endDate, activeDateFormat)
+      ? insertDateMark(baseDoc, currentPicker.tokenStart, currentPicker.tokenEnd, date, endDate, activeDateFormat, time, endTime, activeTimeFormat)
+      : replaceDateMark(baseDoc, currentPicker.mark, date, endDate, activeDateFormat, time, endTime, activeTimeFormat)
     const doc = reconcileReferences(result.doc, currentNodeList())
     const version = ++localVersion.current
-    setPendingField(sourceNode.id, 'text', doc, version)
-    setPendingFocus({ placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: 'content' })
+    setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
+    setPendingFocus({ placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: cursorTarget })
     commit(
-      {
-        op: 'editText',
-        nodeId: sourceNode.id,
-        text: doc,
-        placementId: currentPicker.placementId,
-        beforeCursor,
-      },
-      { placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: 'content' },
+      isNote
+        ? {
+            op: 'editNote',
+            nodeId: sourceNode.id,
+            note: doc,
+            placementId: currentPicker.placementId,
+            beforeCursor,
+          }
+        : {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId: currentPicker.placementId,
+            beforeCursor,
+          },
+      { placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: cursorTarget },
       { restore: false },
     )
   }
 
-  function removeDateTag(placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>) {
+  function removeDateTag(placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, target: 'content' | 'note' = 'content') {
     const sourceNode = effectiveNodeById(nodeId)
     setDatePicker(null)
     if (!sourceNode) return
-    const removed = removeDateMark(sourceNode.text, mark)
+    const isNote = target === 'note'
+    const baseDoc = isNote ? sourceNode.note : sourceNode.text
+    const removed = removeDateMark(baseDoc, mark)
     const doc = reconcileReferences(removed.doc, currentNodeList())
     const version = ++localVersion.current
-    setPendingField(sourceNode.id, 'text', doc, version)
-    setPendingFocus({ placementId, start: removed.caret, end: removed.caret, target: 'content' })
+    setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
+    setPendingFocus({ placementId, start: removed.caret, end: removed.caret, target })
     commit(
-      {
-        op: 'editText',
-        nodeId: sourceNode.id,
-        text: doc,
-        placementId,
-        beforeCursor: { placementId, start: mark.start, end: mark.end, target: 'content' },
-      },
-      { placementId, start: removed.caret, end: removed.caret, target: 'content' },
+      isNote
+        ? {
+            op: 'editNote',
+            nodeId: sourceNode.id,
+            note: doc,
+            placementId,
+            beforeCursor: { placementId, start: mark.start, end: mark.end, target: 'note' },
+          }
+        : {
+            op: 'editText',
+            nodeId: sourceNode.id,
+            text: doc,
+            placementId,
+            beforeCursor: { placementId, start: mark.start, end: mark.end, target: 'content' },
+          },
+      { placementId, start: removed.caret, end: removed.caret, target },
       { restore: false },
     )
   }
@@ -3338,15 +3536,71 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     fileInputRef.current?.click()
   }
 
-  async function uploadFilesToNode(nodeId: NodeId, files: File[]) {
+  const MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+  async function uploadFilesToNode(
+    nodeId: NodeId,
+    files: File[],
+    position: 'before' | 'inside' | 'after' = 'inside',
+    placementId?: PlacementId,
+  ) {
     if (!files.length) return
+    const validFiles: File[] = []
     for (const file of files) {
-      try {
-        const created = await uploadAttachment(nodeId, file)
-        setAttachments(previous => [...previous, created])
-      } catch (caught) {
-        setError(caught instanceof Error ? caught.message : 'Upload failed')
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setError(`"${file.name}" exceeds the 25 MB upload limit.`)
+        continue
       }
+      validFiles.push(file)
+    }
+    if (!validFiles.length) return
+    let targetNodeId = nodeId
+    if ((position === 'before' || position === 'after') && placementId) {
+      const targetPlacement = derived.index.placements.get(placementId)
+      if (targetPlacement?.parentPlacementId) {
+        const parentId = targetPlacement.parentPlacementId
+        const siblings = children(current.current, parentId)
+        const idx = siblings.findIndex(s => s.id === placementId)
+        const rank = position === 'before'
+          ? rankBetween(idx > 0 ? siblings[idx - 1]?.rank : undefined, targetPlacement.rank)
+          : rankBetween(targetPlacement.rank, idx >= 0 ? siblings[idx + 1]?.rank : undefined)
+        const prevPlacementIds = new Set(current.current.placements.map(p => p.id))
+        try {
+          const result = await saveCommand(
+            {
+              op: 'createPlacement',
+              parentPlacementId: parentId,
+              rank,
+              text: { text: validFiles[0].name, marks: [] },
+            },
+            { placementId, start: 0, end: 0, target: 'content' },
+          )
+          const nextWorkspace = applyCommandResult(current.current, result)
+          current.current = nextWorkspace
+          setWorkspace(nextWorkspace)
+          const createdPlacement = nextWorkspace.placements.find(p => !prevPlacementIds.has(p.id) && p.nodeId)
+          if (createdPlacement?.nodeId) {
+            targetNodeId = createdPlacement.nodeId
+          }
+        } catch (caught) {
+          setError(caught instanceof Error ? caught.message : 'Unable to create bullet for dropped file')
+          return
+        }
+      }
+    }
+    try {
+      for (let i = 0; i < validFiles.length; i++) {
+        const file = validFiles[i]
+        setUploadProgress({ filename: file.name, index: i + 1, total: validFiles.length })
+        try {
+          const created = await uploadAttachment(targetNodeId, file)
+          setAttachments(previous => [...previous, created])
+        } catch (caught) {
+          setError(caught instanceof Error ? caught.message : 'Upload failed')
+        }
+      }
+    } finally {
+      setUploadProgress(null)
     }
   }
 
@@ -3912,6 +4166,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setMovePicker(sourceRow)
     } else if (commandId === 'mirror' && sourceRow) {
       setMirrorPicker(sourceRow)
+    } else if (commandId === 'tags') {
+      openTagManager()
     }
   }
 
@@ -4598,6 +4854,78 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' },
       { focusFirstCreated: true, refreshMeta: true },
     )
+  }
+
+  function batchMirrorSelected() {
+    const rows = topLevelSelectedRows()
+    if (!rows.length) return
+    const latest = effectiveWorkspace
+    const byParent = new Map<PlacementId, Row[]>()
+    for (const row of rows) {
+      const parentId = row.placement.parentPlacementId ?? latest.rootPlacementId
+      const list = byParent.get(parentId) ?? []
+      list.push(row)
+      byParent.set(parentId, list)
+    }
+    const commands: Command[] = []
+    for (const [parentId, group] of byParent.entries()) {
+      const siblings = children(latest, parentId)
+      const selectedSet = new Set(group.map(r => r.placement.id))
+      const ordered = siblings.filter(s => selectedSet.has(s.id))
+      if (!ordered.length) continue
+      const last = ordered[ordered.length - 1]
+      const lastIdx = siblings.findIndex(s => s.id === last.id)
+      const nextSiblingRank = lastIdx >= 0 ? siblings[lastIdx + 1]?.rank : undefined
+      let prevRank: string | undefined = last.rank
+      for (const item of ordered) {
+        if (!item.nodeId) continue
+        const rank = rankBetween(prevRank, nextSiblingRank)
+        prevRank = rank
+        commands.push({ op: 'createMirror', nodeId: item.nodeId, parentPlacementId: parentId, rank })
+      }
+    }
+    if (!commands.length) return
+    clearSelection()
+    commit(
+      commands.length > 1
+        ? { op: 'batch', commands, beforeCursor: { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' } }
+        : commands[0],
+      { placementId: rows[0].placement.id, start: 0, end: 0, target: 'content' },
+      { focusFirstCreated: true, refreshMeta: true },
+    )
+    showToast(`Mirrored ${commands.length} ${commands.length === 1 ? 'item' : 'items'}`, 'success')
+  }
+
+  function openTagManager() {
+    setMoreMenuOpen(false)
+    setTagManagerOpen(true)
+    fetchTags().then(setTagIndex).catch(() => {})
+  }
+
+  async function handleRenameTag(fromTag: string, toTag: string) {
+    commit(
+      { op: 'renameTag', fromTag, toTag },
+      { placementId: null, start: 0, end: 0 },
+      { restore: false, refreshMeta: true },
+    )
+    showToast(`Renamed ${fromTag} → ${toTag}`, 'success')
+  }
+
+  function navigateDeepLink(targetId: PlacementId) {
+    if (derived.index.placements.has(targetId) || targetId === workspace.rootPlacementId) {
+      const hadQuery = Boolean(query.trim())
+      if (hadQuery) updateQuery('')
+      go(targetId, { clearQuery: hadQuery })
+      return
+    }
+    const byNode = placementByNode.get(targetId as unknown as NodeId)
+    if (byNode) {
+      const hadQuery = Boolean(query.trim())
+      if (hadQuery) updateQuery('')
+      go(byNode, { clearQuery: hadQuery })
+      return
+    }
+    showToast('Target node not found')
   }
 
   function collectCollapsiblePlacements(startIds: PlacementId[], includeSelf: boolean): Placement[] {
@@ -6305,6 +6633,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 
   function handleNoteKeyDownExtra(event: KeyboardEvent<HTMLTextAreaElement>, row: Row): boolean {
     const placementId = row.placement.id
+    if (dateSuggest && dateSuggest.placementId === placementId && dateSuggest.target === 'note' && !(event.metaKey || event.ctrlKey)) {
+      if ((event.key === 'Enter' && !event.shiftKey && !event.altKey) || (event.key === 'Tab' && !event.shiftKey)) {
+        event.preventDefault()
+        acceptDateSuggestion(dateSuggest)
+        return true
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setDateSuggest(null)
+        return true
+      }
+    }
     if (picker && picker.placementId === placementId && picker.target === 'note' && !(event.metaKey || event.ctrlKey)) {
       const candidates = linkCandidates(currentNodeList(), picker.nodeId, picker.query)
       const total = pickerItemCount(candidates.length, picker.query)
@@ -7961,6 +8302,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       hasChildren={(derived.childCounts.get(row.placement.id) ?? 0) > 0}
       numberedIndex={rowNumberedIndex}
       dateFormat={activeDateFormat}
+      timeFormat={activeTimeFormat}
       imageThumbnailSize={activeImageThumbnailSize}
       occurrenceCount={occurrenceCount}
       isMirrorRoot={isMirrorRoot}
@@ -8063,7 +8405,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     },
     bulletPointerDown: startBulletDrag,
     uploadFileRequest: requestUploadForNode,
-    uploadFiles: (nodeId, files) => { void uploadFilesToNode(nodeId, files) },
+    uploadFiles: (nodeId, files, position, placementId) => { void uploadFilesToNode(nodeId, files, position, placementId) },
     pasteClipboard: handlePasteClipboard,
     pasteStructured: handlePasteStructured,
     pasteLines: handlePasteLines,
@@ -8119,7 +8461,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     notePasteText: (placementId, node, value, selection) => handleNotePasteText(placementId, node, value, selection, 'note'),
     noteKeyDownExtra: handleNoteKeyDownExtra,
     openNoteLinkPopover: (placementId, nodeId, mark, rect) => setLinkPopover({ placementId, nodeId, mark, rect, target: 'note' }),
+    noteDateQuery: handleNoteDateQuery,
+    editNoteDate: (placementId, nodeId, mark, rect) => {
+      setDateSuggest(null)
+      fetchFoundDates().then(setFoundDates).catch(() => {})
+      setDatePicker({ mode: 'edit', placementId, nodeId, mark, rect, target: 'note' })
+    },
+    removeNoteDate: (placementId, nodeId, mark) => removeDateTag(placementId, nodeId, mark, 'note'),
     navigate: navigateToLink,
+    navigateDeepLink,
     copyInternalLink,
     openBacklinkSource,
     editBacklink: handleEditBacklink,
@@ -8150,6 +8500,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     batchOutdentSelected,
     batchReorderSelected,
     batchDuplicateSelected,
+    batchMirrorSelected,
     batchExpandAllSelected,
     batchCollapseAllSelected,
     batchExportSelected,
@@ -8164,6 +8515,38 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     zoomOut: () => {
       if (root !== workspace.rootPlacementId) {
         go(rootPlacement?.parentPlacementId ?? workspace.rootPlacementId)
+      }
+    },
+    zoomSiblingPage: direction => {
+      if (root === workspace.rootPlacementId || !rootPlacement?.parentPlacementId) return
+      const siblings = children(effectiveWorkspace, rootPlacement.parentPlacementId).filter(sibling => {
+        const siblingNode = sibling.nodeId ? effectiveNodes.get(sibling.nodeId) : undefined
+        return Boolean(siblingNode && (showCompleted || !siblingNode.completedAt))
+      })
+      const idx = siblings.findIndex(s => s.id === root)
+      if (idx < 0) return
+      const target = direction === 'prev' ? siblings[idx - 1] : siblings[idx + 1]
+      if (target) go(target.id)
+    },
+    focusSiblingRow: direction => {
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null
+      const activePid = (activeEl?.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId as PlacementId | undefined)
+        ?? editingPlacementId
+        ?? lastOutlineFocusRef.current
+      if (!activePid) return
+      const rows = displayRows
+      const currentIdx = rows.findIndex(r => r.placement.id === activePid)
+      if (currentIdx < 0) return
+      const currentRow = rows[currentIdx]
+      const targetParent = currentRow.placement.parentPlacementId
+      const step = direction === 'prev' ? -1 : 1
+      for (let i = currentIdx + step; i >= 0 && i < rows.length; i += step) {
+        if (rows[i].placement.parentPlacementId === targetParent) {
+          const targetRow = rows[i]
+          const offset = Math.min(selectionOffset().start, targetRow.node.text.text.length)
+          restoreCaret(targetRow.placement.id, offset, offset)
+          return
+        }
       }
     },
     toggleShowCompleted: () => {
@@ -8234,6 +8617,37 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       isSource: p.id === primaryId || idx === 0,
     }))
   }, [mirrorLocationsFor, effectiveWorkspace, effectiveNodes, placementByNode])
+
+  const effectiveTagIndex = useMemo<TagIndexEntry[]>(() => {
+    if (!tagManagerOpen) return tagIndex
+    const counts = new Map<string, { display: string; count: number }>()
+    for (const node of effectiveNodeList) {
+      for (const field of [node.text.text, node.note.text]) {
+        if (!field) continue
+        const extracted = extractTokens(field)
+        for (const tok of extracted.tokens) {
+          const raw = (tok.kind === 'tag' ? '#' : '@') + tok.value
+          const key = raw.toLowerCase()
+          const existing = counts.get(key)
+          if (existing) existing.count += 1
+          else counts.set(key, { display: raw, count: 1 })
+        }
+      }
+    }
+    if (counts.size === 0 && tagIndex.length > 0) {
+      return tagIndex.map(entry => ({
+        ...entry,
+        color: tagColorMap[entry.tag.toLowerCase()] ?? entry.color ?? null,
+      }))
+    }
+    return [...counts.entries()]
+      .map(([key, info]) => ({
+        tag: info.display,
+        count: info.count,
+        color: tagColorMap[key] ?? null,
+      }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+  }, [tagManagerOpen, tagIndex, effectiveNodeList, tagColorMap])
 
   const effectiveExportScope: ExportScope | null = exportScope
     ?? (root !== workspace.rootPlacementId && rootNode
@@ -8327,6 +8741,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const isExpanded = (hasVisibleChildren && sidebarExpanded.has(child.id)) || isCreatingHere
       const isActive = root === child.id
       const text = childNode.text.text || 'Untitled'
+      const isMirrored = (derived.occurrenceCounts.get(childNode.id) ?? 0) > 1 || child.kind === 'mirror'
       const isBoldTitle = childNode.text.marks.some(
         mark => mark.kind === 'bold' && mark.end > mark.start && (mark.end - mark.start) >= text.trim().length * 0.5,
       )
@@ -8337,10 +8752,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             'wf-sidebar-node'
             + (isActive ? ' active' : '')
             + (isBoldTitle ? ' bold' : '')
+            + (isMirrored ? ' mirrored' : '')
           }
           data-testid="sidebar-tree-item"
           data-placement-id={child.id}
           data-sidebar-placement-id={child.id}
+          data-mirror={isMirrored ? 'true' : undefined}
           data-collapsed={hasVisibleChildren && !isExpanded ? 'true' : 'false'}
           data-depth={depth}
           style={{ paddingLeft: (depth + 1) * 12 }}
@@ -8373,6 +8790,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               else go(child.id)
             }}
           >
+            {isMirrored && <span className="sidebar-mirror-diamond" aria-hidden="true" />}
             <span>{text}</span>
           </a>
           <button
@@ -8662,6 +9080,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               query={paneParsedQuery}
               showCompleted={paneShowCompleted}
               onShowCompletedChange={value => setShowCompletedForPane(pane.id, value)}
+              isZoomed={paneRoot !== workspace.rootPlacementId}
+              onSearchEverywhere={() => goInPane(pane.id, workspace.rootPlacementId, { clearQuery: false })}
               isStarredSearch={Boolean(paneSearchStar)}
               onToggleStarSearch={() => void togglePaneStarSearch()}
               hasSearchShortcut={Boolean(paneSearchShortcut)}
@@ -8810,6 +9230,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                         type="button"
                         role="menuitem"
                         className="wf-more-menu-item"
+                        data-testid="more-menu-tag-manager"
+                        onClick={openTagManager}
+                      >
+                        <Icon name="sliders" size={14} />
+                        <span>Manage tags</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wf-more-menu-item"
                         data-testid="more-menu-shortcuts"
                         onClick={() => {
                           setMoreMenuOpen(false)
@@ -8926,7 +9356,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               placementByNode={placementByNode}
               tagColors={tagColors}
               dateFormat={activeDateFormat}
+              timeFormat={activeTimeFormat}
               searchQuery={paneParsedQuery}
+              mirrorCount={derived.occurrenceCounts.get(paneRootNode.id) ?? 1}
+              onOpenMirrorLocations={paneRootPlacement ? () => setMirrorLocationsFor({ placement: paneRootPlacement, node: paneRootNode, depth: 0 }) : undefined}
               titleSuggestions={titleSuggestionState}
               noteSuggestions={noteSuggestionState}
               onEditTitle={(value, before, after) => handleTextInput(paneRoot, paneRootNode, value, before, after)}
@@ -8964,6 +9397,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               onToggleTag={toggleTagFilter}
               onOpenTagColor={(tag, rect) => setTagColorMenu({ tag, rect })}
               onNavigate={navigateToLink}
+              onNavigateDeepLink={navigateDeepLink}
               onOpenLinkPopover={(target, mark, rect) => setLinkPopover({ placementId: paneRoot, nodeId: paneRootNode.id, mark, rect, target })}
               onEditDate={(mark, rect) => {
                 setDateSuggest(null)
@@ -9438,15 +9872,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       <DatePickerPopover
         initialDate={datePicker.mode === 'insert' ? datePicker.initialDate : datePicker.mark.date}
         initialEndDate={datePicker.mode === 'insert' ? datePicker.initialEndDate : datePicker.mark.endDate}
+        initialTime={datePicker.mode === 'insert' ? datePicker.initialTime : datePicker.mark.time}
+        initialEndTime={datePicker.mode === 'insert' ? datePicker.initialEndTime : datePicker.mark.endTime}
         canRemove={datePicker.mode === 'edit'}
         dateFormat={activeDateFormat}
+        timeFormat={activeTimeFormat}
         weekStart={activeWeekStart}
         foundDates={foundDates}
         rect={datePicker.rect}
         onConfirm={confirmDatePicker}
         onRemove={
           datePicker.mode === 'edit'
-            ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark)
+            ? () => removeDateTag(datePicker.placementId, datePicker.nodeId, datePicker.mark, datePicker.target ?? 'content')
             : undefined
         }
         onChangeDateFormat={nextFormat => void handleUpdateSettings({ dateFormat: nextFormat })}
@@ -9461,9 +9898,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         onClose={reason => {
           const returnPlacementId = datePicker.placementId
           const returnOffset = datePicker.mode === 'insert' ? datePicker.tokenEnd : datePicker.mark.end
+          const returnTarget = datePicker.target ?? 'content'
           setDatePicker(null)
           if (reason === 'escape') {
-            restoreCaret(returnPlacementId, returnOffset, returnOffset)
+            if (returnTarget === 'note') restoreNoteCaret(returnPlacementId, returnOffset, returnOffset)
+            else restoreCaret(returnPlacementId, returnOffset, returnOffset)
           }
         }}
       />
@@ -9479,6 +9918,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onSetLayoutMode={batchSetLayoutMode}
       onMove={() => setBatchMoveOpen(true)}
       onDuplicate={batchDuplicateSelected}
+      onMirror={batchMirrorSelected}
       onExpandAll={batchExpandAllSelected}
       onCollapseAll={batchCollapseAllSelected}
       onExport={batchExportSelected}
@@ -9545,6 +9985,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         rect={tagColorMenu.rect}
         onSelect={color => void handleSelectTagColor(tagColorMenu.tag, color)}
         onClose={() => setTagColorMenu(null)}
+      />
+    )}
+    {tagManagerOpen && (
+      <TagManagerModal
+        tags={effectiveTagIndex}
+        onRenameTag={handleRenameTag}
+        onSelectColor={async (tag, color) => {
+          await handleSelectTagColor(tag, color)
+          fetchTags().then(setTagIndex).catch(() => {})
+        }}
+        onFilterTag={tag => updateQuery(tag)}
+        onClose={() => setTagManagerOpen(false)}
       />
     )}
     {shortcutsOpen && <ShortcutsDrawer onClose={() => setShortcutsOpen(false)} />}
@@ -9632,6 +10084,26 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onChoose={destinationId => createAndLinkReference(createLinkDest.title, destinationId, createLinkDest)}
       onClose={() => setCreateLinkDest(null)}
     />}
+    {uploadProgress && (
+      <div
+        className="wf-upload-progress"
+        data-testid="upload-progress"
+        role="status"
+        aria-live="polite"
+      >
+        Uploading {uploadProgress.filename} ({uploadProgress.index}/{uploadProgress.total})…
+      </div>
+    )}
+    <button
+      type="button"
+      className="wf-mobile-quick-add"
+      data-testid="mobile-quick-add"
+      aria-label="Quick add"
+      title="Quick add bullet"
+      onClick={() => addChild(root)}
+    >
+      <Icon name="plus" size={18} />
+    </button>
     {toastMessage && (
       <div
         className={'wf-toast' + (toastVariant === 'success' ? ' wf-toast-success' : '')}
