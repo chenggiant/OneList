@@ -298,6 +298,7 @@ export function SearchControls({
   const [dismissedValue, setDismissedValue] = useState<string | null>(null)
   const [caret, setCaret] = useState<number | null>(null)
   const [filterMenuOpen, setFilterMenuOpen] = useState(false)
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false)
   const resolvedCaret = Math.min(caret ?? value.length, value.length)
   const trailing = useMemo(() => tokenAtCaret(value, resolvedCaret), [value, resolvedCaret])
   const operatorMatch = useMemo(
@@ -317,6 +318,7 @@ export function SearchControls({
       const target = event.target
       if (target instanceof globalThis.Node && container.current?.contains(target)) return
       setFilterMenuOpen(false)
+      setMoreFiltersOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -324,6 +326,7 @@ export function SearchControls({
         event.preventDefault()
         event.stopPropagation()
         setFilterMenuOpen(false)
+        setMoreFiltersOpen(false)
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
@@ -389,10 +392,10 @@ export function SearchControls({
     () => new Set(query.tokens.map((token) => token.raw.toLowerCase())),
     [query.tokens],
   )
-  const activeFilterCount = useMemo(() => {
+  const moreActiveCount = useMemo(() => {
     let count = 0
-    for (const preset of ALL_FILTER_PRESETS) {
-      if (preset.matches.some((token) => activeTokenSet.has(token))) count++
+    for (const preset of COLOR_STYLE_FILTER_PRESETS) {
+      if (activeTokenSet.has(preset.token)) count++
     }
     for (const preset of DATE_FILTER_PRESETS) {
       if (activeTokenSet.has(preset.token)) count++
@@ -402,6 +405,13 @@ export function SearchControls({
     }
     return count
   }, [activeTokenSet])
+  const activeFilterCount = useMemo(() => {
+    let count = moreActiveCount
+    for (const preset of ALL_FILTER_PRESETS) {
+      if (preset.matches.some((token) => activeTokenSet.has(token))) count++
+    }
+    return count
+  }, [activeTokenSet, moreActiveCount])
 
   function handlePresetClick(preset: FilterPreset) {
     const matchedExisting = preset.matches.find((token) => activeTokenSet.has(token))
@@ -497,6 +507,7 @@ export function SearchControls({
                 event.stopPropagation()
                 event.nativeEvent.stopPropagation()
                 setFilterMenuOpen(false)
+                setMoreFiltersOpen(false)
                 return
               }
               if (value) {
@@ -529,7 +540,12 @@ export function SearchControls({
           aria-label="Search filters"
           title={activeFilterCount > 0 ? `Search filters (${activeFilterCount} active)` : 'Search filters'}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => setFilterMenuOpen((previous) => !previous)}
+          onClick={() => {
+            setFilterMenuOpen((previous) => {
+              if (previous) setMoreFiltersOpen(false)
+              return !previous
+            })
+          }}
         >
           <Icon name="sliders" size={13} />
         </button>
@@ -723,147 +739,165 @@ export function SearchControls({
               )
             })}
           </div>
-          <div className="search-filter-divider" />
-          <div className="sf-section-label">Colors</div>
-          <div className="sf-activity-grid" role="group" aria-label="Color and styling filters">
-            {COLOR_STYLE_FILTER_PRESETS.map((preset) => {
-              const isActive = activeTokenSet.has(preset.token)
-              return (
-                <button
-                  key={preset.token}
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={isActive}
-                  className={'search-filter-chip' + (isActive ? ' active' : '')}
-                  data-testid="search-filter-option"
-                  data-filter-token={preset.token}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    update(toggleQueryToken(value, preset.token))
-                    input.current?.focus()
-                  }}
-                >
-                  {preset.label}
-                </button>
-              )
-            })}
-          </div>
-          <div className="sf-ops-bar">
-            {(['color:', 'highlight:', 'text:', 'in:backlink:'] as const).map((prefix) => (
-              <button
-                key={prefix}
-                type="button"
-                className="search-filter-op-btn"
-                data-testid="search-color-prefix"
-                data-filter-prefix={prefix}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const trimmed = value.trim()
-                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
-                  setFilterMenuOpen(false)
-                  pendingCaret.current = next.length
-                  update(next)
-                  input.current?.focus()
-                }}
-              >
-                {prefix}
-              </button>
-            ))}
-          </div>
-          <div className="search-filter-divider" />
-          <div className="sf-section-label">Dates</div>
-          <div className="sf-date-grid" role="group" aria-label="Date preset filters">
-            {DATE_FILTER_PRESETS.map((preset) => {
-              const isActive = activeTokenSet.has(preset.token)
-              return (
-                <button
-                  key={preset.token}
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={isActive}
-                  className={'search-filter-chip' + (isActive ? ' active' : '')}
-                  data-testid="search-filter-option"
-                  data-filter-token={preset.token}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    update(toggleQueryToken(value, preset.token))
-                    input.current?.focus()
-                  }}
-                >
-                  {preset.label}
-                </button>
-              )
-            })}
-          </div>
-          <div className="sf-ops-bar">
-            {(['date:', 'date-before:', 'date-after:', 'day-of-week:'] as const).map((prefix) => (
-              <button
-                key={prefix}
-                type="button"
-                className="search-filter-op-btn"
-                data-testid="search-date-prefix"
-                data-filter-prefix={prefix}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const trimmed = value.trim()
-                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
-                  setFilterMenuOpen(false)
-                  pendingCaret.current = next.length
-                  update(next)
-                  input.current?.focus()
-                }}
-              >
-                {prefix}
-              </button>
-            ))}
-          </div>
-          <div className="search-filter-divider" />
-          <div className="sf-section-label">Activity</div>
-          <div className="sf-activity-grid" role="group" aria-label="Activity timeframe filters">
-            {ACTIVITY_FILTER_PRESETS.map((preset) => {
-              const isActive = activeTokenSet.has(preset.token)
-              return (
-                <button
-                  key={preset.token}
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={isActive}
-                  className={'search-filter-chip' + (isActive ? ' active' : '')}
-                  data-testid="search-filter-option"
-                  data-filter-token={preset.token}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    update(toggleQueryToken(value, preset.token))
-                    input.current?.focus()
-                  }}
-                >
-                  {preset.label}
-                </button>
-              )
-            })}
-          </div>
-          <div className="sf-ops-bar">
-            {(['created:', 'changed:', 'last-changed:', 'completed:'] as const).map((prefix) => (
-              <button
-                key={prefix}
-                type="button"
-                className="search-filter-op-btn"
-                data-testid="search-activity-prefix"
-                data-filter-prefix={prefix}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const trimmed = value.trim()
-                  const next = trimmed ? `${trimmed} ${prefix}` : prefix
-                  setFilterMenuOpen(false)
-                  pendingCaret.current = next.length
-                  update(next)
-                  input.current?.focus()
-                }}
-              >
-                {prefix}
-              </button>
-            ))}
-          </div>
+          <button
+            type="button"
+            className={'sf-more-toggle' + (moreFiltersOpen ? ' open' : '')}
+            data-testid="search-more-filters-toggle"
+            aria-expanded={moreFiltersOpen}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => setMoreFiltersOpen((previous) => !previous)}
+          >
+            <span>More filters</span>
+            <span className="sf-more-hint">
+              {moreActiveCount > 0 ? `${moreActiveCount} active` : 'Colors, Dates, Activity'}
+            </span>
+            <Icon name="right" size={12} />
+          </button>
+          {moreFiltersOpen && (
+            <div className="sf-more-body" data-testid="search-more-filters">
+              <div className="sf-section-label">Colors</div>
+              <div className="sf-activity-grid" role="group" aria-label="Color and styling filters">
+                {COLOR_STYLE_FILTER_PRESETS.map((preset) => {
+                  const isActive = activeTokenSet.has(preset.token)
+                  return (
+                    <button
+                      key={preset.token}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={isActive}
+                      className={'search-filter-chip' + (isActive ? ' active' : '')}
+                      data-testid="search-filter-option"
+                      data-filter-token={preset.token}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        update(toggleQueryToken(value, preset.token))
+                        input.current?.focus()
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="sf-ops-bar">
+                {(['color:', 'highlight:', 'text:', 'in:backlink:'] as const).map((prefix) => (
+                  <button
+                    key={prefix}
+                    type="button"
+                    className="search-filter-op-btn"
+                    data-testid="search-color-prefix"
+                    data-filter-prefix={prefix}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const trimmed = value.trim()
+                      const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                      setFilterMenuOpen(false)
+                      setMoreFiltersOpen(false)
+                      pendingCaret.current = next.length
+                      update(next)
+                      input.current?.focus()
+                    }}
+                  >
+                    {prefix}
+                  </button>
+                ))}
+              </div>
+              <div className="sf-section-label">Dates</div>
+              <div className="sf-date-grid" role="group" aria-label="Date preset filters">
+                {DATE_FILTER_PRESETS.map((preset) => {
+                  const isActive = activeTokenSet.has(preset.token)
+                  return (
+                    <button
+                      key={preset.token}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={isActive}
+                      className={'search-filter-chip' + (isActive ? ' active' : '')}
+                      data-testid="search-filter-option"
+                      data-filter-token={preset.token}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        update(toggleQueryToken(value, preset.token))
+                        input.current?.focus()
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="sf-ops-bar">
+                {(['date:', 'date-before:', 'date-after:', 'day-of-week:'] as const).map((prefix) => (
+                  <button
+                    key={prefix}
+                    type="button"
+                    className="search-filter-op-btn"
+                    data-testid="search-date-prefix"
+                    data-filter-prefix={prefix}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const trimmed = value.trim()
+                      const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                      setFilterMenuOpen(false)
+                      setMoreFiltersOpen(false)
+                      pendingCaret.current = next.length
+                      update(next)
+                      input.current?.focus()
+                    }}
+                  >
+                    {prefix}
+                  </button>
+                ))}
+              </div>
+              <div className="sf-section-label">Activity</div>
+              <div className="sf-activity-grid" role="group" aria-label="Activity timeframe filters">
+                {ACTIVITY_FILTER_PRESETS.map((preset) => {
+                  const isActive = activeTokenSet.has(preset.token)
+                  return (
+                    <button
+                      key={preset.token}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={isActive}
+                      className={'search-filter-chip' + (isActive ? ' active' : '')}
+                      data-testid="search-filter-option"
+                      data-filter-token={preset.token}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        update(toggleQueryToken(value, preset.token))
+                        input.current?.focus()
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="sf-ops-bar">
+                {(['created:', 'changed:', 'last-changed:', 'completed:'] as const).map((prefix) => (
+                  <button
+                    key={prefix}
+                    type="button"
+                    className="search-filter-op-btn"
+                    data-testid="search-activity-prefix"
+                    data-filter-prefix={prefix}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const trimmed = value.trim()
+                      const next = trimmed ? `${trimmed} ${prefix}` : prefix
+                      setFilterMenuOpen(false)
+                      setMoreFiltersOpen(false)
+                      pendingCaret.current = next.length
+                      update(next)
+                      input.current?.focus()
+                    }}
+                  >
+                    {prefix}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
       {open && (

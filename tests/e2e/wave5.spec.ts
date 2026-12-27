@@ -96,17 +96,49 @@ test.describe('Wave 5, Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () => {
     await expect(nodeRow(page, ids.b1)).toBeVisible()
     await expect(page.getByTestId('search-everywhere-button')).toHaveCount(0)
 
-    // Filter popover exposes Types, Colors, Dates, and Contains
+    // Filter popover shows core sections by default; Colors, Dates & Activity live under More filters
     await page.getByTestId('search-filters-button').click()
     const menu = page.getByTestId('search-filter-menu')
     await expect(menu).toBeVisible()
     await expect(menu).toContainText('Contains')
     await expect(menu).toContainText('Item type')
-    await expect(menu).toContainText('Colors')
-    await expect(menu).toContainText('Dates')
-    await expect(menu.locator('[data-filter-prefix="color:"]')).toBeVisible()
-    await expect(menu.locator('[data-filter-prefix="highlight:"]')).toBeVisible()
-    await expect(menu.locator('[data-filter-prefix="text:"]')).toBeVisible()
+    await expect(menu.getByTestId('search-more-filters')).toHaveCount(0)
+    await expect(menu.locator('[data-filter-prefix="color:"]')).toHaveCount(0)
+
+    await menu.getByTestId('search-more-filters-toggle').click()
+    const more = menu.getByTestId('search-more-filters')
+    await expect(more).toBeVisible()
+    await expect(more).toContainText('Colors')
+    await expect(more).toContainText('Dates')
+    await expect(more).toContainText('Activity')
+    await expect(more.locator('[data-filter-prefix="color:"]')).toBeVisible()
+    await expect(more.locator('[data-filter-prefix="highlight:"]')).toBeVisible()
+    await expect(more.locator('[data-filter-prefix="text:"]')).toBeVisible()
+
+    // No horizontal overflow or clipped buttons inside the expanded More filters section
+    const overflowCheck = await menu.evaluate((menuEl) => {
+      const menuRect = menuEl.getBoundingClientRect()
+      const badButtons: Array<{ text: string; reason: string }> = []
+      const moreEl = menuEl.querySelector('[data-testid="search-more-filters"]')
+      if (moreEl) {
+        for (const btn of moreEl.querySelectorAll('button')) {
+          const r = btn.getBoundingClientRect()
+          if (r.left < menuRect.left - 0.5 || r.right > menuRect.right + 0.5) {
+            badButtons.push({ text: btn.textContent?.trim() ?? '', reason: 'exceeds menu bounds' })
+          } else if (btn.scrollWidth > btn.clientWidth + 0.5) {
+            badButtons.push({ text: btn.textContent?.trim() ?? '', reason: `scrollWidth ${btn.scrollWidth} > clientWidth ${btn.clientWidth}` })
+          }
+        }
+      }
+      return {
+        menuOverflow: menuEl.scrollWidth > menuEl.clientWidth,
+        scrollWidth: menuEl.scrollWidth,
+        clientWidth: menuEl.clientWidth,
+        badButtons,
+      }
+    })
+    expect(overflowCheck.menuOverflow, `menu overflow: ${overflowCheck.scrollWidth} > ${overflowCheck.clientWidth}`).toBe(false)
+    expect(overflowCheck.badButtons).toEqual([])
   })
 
   test('Date Picker No date, time-of-day (HH:mm), Time Format setting & Dates in Notes', async ({
