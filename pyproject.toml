@@ -1,6 +1,6 @@
 [project]
 name = "onelist"
-version = "0.0.2"
+version = "0.0.3"
 requires-python = ">=3.12"
 dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
 

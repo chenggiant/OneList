@@ -77,7 +77,7 @@ from backend.history import (
 from backend.migration import connect_database
 from backend.search import extract_tokens, search_workspace
 
-APP_VERSION = "0.0.2"
+APP_VERSION = "0.0.3"
 ROOT = Path(__file__).resolve().parent.parent
 APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
 TESTING = APP_ENV == "test"
