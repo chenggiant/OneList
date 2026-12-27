@@ -45,6 +45,16 @@
   margin-left: 0;
 }
 
+@container (min-width: 900px) {
+  article.wf-page:not(.wf-page-board) .inline-board {
+    margin-right: calc(-1 * min(320px, (100cqi - 832px) / 2 + 38px));
+  }
+
+  article.wf-page:not(.wf-page-board) .board-card .inline-board {
+    margin-right: 0;
+  }
+}
+
 /* Workflowy-style flat bordered columns (310px width, 10px gap preserved) */
 .board-column {
   position: relative;
@@ -107,8 +117,10 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-weight: 700;
-  font-size: 16px;
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 22px;
+  letter-spacing: -0.012em;
 }
 
 /* Board column resize divider handle (GAP-04-06) */
@@ -168,9 +180,16 @@
 
 .board-column-row .plain-content,
 .board-column-row .rich-preview {
-  font-weight: 700;
-  font-size: 16px;
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 22px;
+  letter-spacing: -0.012em;
   color: var(--wf-text-primary);
+}
+
+:root[data-font='mono'] .board-column-row .plain-content,
+:root[data-font='mono'] .board-column-row .rich-preview {
+  letter-spacing: 0;
 }
 
 .board-cards {
@@ -347,7 +366,7 @@
   border-radius: 6px;
   background: var(--wf-gray-100);
   color: var(--wf-text-tertiary);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 16px;
   font-weight: 500;
 }
@@ -370,7 +389,7 @@
   background: transparent;
   color: var(--wf-text-secondary);
   font-size: 11px;
-  line-height: 13px;
+  line-height: 15px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease, transform 100ms ease;
@@ -402,11 +421,11 @@
 }
 
 .wf-rm-section-label {
-  padding: 4px 6px 1px;
-  font-size: 10.5px;
-  line-height: 14px;
+  padding: 6px 6px 2px;
+  font-size: 11px;
+  line-height: 15px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   color: var(--wf-text-tertiary);
 }
@@ -455,9 +474,11 @@
 }
 
 .row-menu .wf-menu-divider {
+  height: 6px;
   margin: 2px 0;
   border: 0;
-  border-top: 1px solid var(--wf-border-secondary);
+  border-top: 0;
+  background: transparent;
 }
 
 .wf-rm-list {
@@ -478,7 +499,7 @@
   border-radius: 6px;
   background: transparent;
   color: var(--wf-text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 400;
   text-align: left;
   white-space: nowrap;
@@ -705,6 +726,8 @@
   gap: 12px;
   font-size: 16px;
   font-weight: 600;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
 }
 
 .mirror-picker header button {
@@ -718,6 +741,7 @@
   margin: 8px 0 12px;
   color: var(--wf-text-tertiary);
   font-size: 13px;
+  text-wrap: pretty;
 }
 
 .mirror-destinations {
@@ -749,6 +773,7 @@
   color: var(--wf-text-tertiary);
   font-size: 14px;
   line-height: 1.5;
+  text-wrap: pretty;
 }
 
 .confirm-dialog footer {

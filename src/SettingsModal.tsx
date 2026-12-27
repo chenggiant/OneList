@@ -137,7 +137,7 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
             <span className="wf-settings-desc">Customize how date tags are displayed and which day starts each week.</span>
           </div>
           <div className="wf-settings-profile-grid">
-            <label className="wf-settings-field" htmlFor="setting-date-format">
+            <label className="wf-settings-field wf-settings-field-wide" htmlFor="setting-date-format">
               <span className="wf-settings-field-label">Date format</span>
               <select
                 id="setting-date-format"

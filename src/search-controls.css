@@ -37,7 +37,7 @@
   flex: 1;
   min-width: 0;
   font-size: 14px;
-  line-height: 16px;
+  line-height: 20px;
   color: var(--wf-text-primary);
   padding: 0;
 }
@@ -143,7 +143,7 @@
   border-radius: 4px;
   background: transparent;
   color: var(--wf-text-sky);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease;
@@ -155,11 +155,11 @@
 }
 
 .sf-section-label {
-  padding: 2px 2px 0;
-  font-size: 10.5px;
-  line-height: 14px;
+  padding: 6px 2px 2px;
+  font-size: 11px;
+  line-height: 15px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   color: var(--wf-text-tertiary);
 }
@@ -223,7 +223,7 @@
   background: var(--wf-gray-100);
   color: var(--wf-text-secondary);
   font-size: 11px;
-  line-height: 13px;
+  line-height: 15px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 100ms ease;
@@ -287,9 +287,9 @@
 }
 
 .search-filter-divider {
-  height: 1px;
+  height: 6px;
   margin: 2px 0;
-  background: var(--wf-border-secondary);
+  background: transparent;
 }
 
 .sf-date-grid {
@@ -354,7 +354,7 @@
   border: 0;
   border-radius: 4px;
   font-family: var(--wf-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 16px;
   color: var(--wf-text-tertiary);
   background: transparent;
@@ -493,7 +493,7 @@
   color: var(--wf-text-tertiary);
   margin-right: 6px;
   text-transform: uppercase;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.07em;
 }
 
 .search-preview mark {
@@ -550,6 +550,7 @@
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
   font-size: 13px;
   line-height: 18px;
+  font-variant-numeric: tabular-nums;
   color: var(--wf-text-secondary);
   transition: left 0.22s ease;
 }
@@ -610,84 +611,4 @@
   .app.open .wf-search-summary {
     left: 50%;
   }
-}
-
-/* Settings Modal */
-.wf-settings-modal {
-  width: min(440px, 94vw);
-  padding: 20px 22px 22px;
-  gap: 16px;
-}
-
-.wf-settings-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--wf-text-primary);
-}
-
-.wf-settings-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.wf-settings-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.wf-settings-label-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.wf-settings-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--wf-text-primary);
-}
-
-.wf-settings-desc {
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--wf-text-tertiary);
-}
-
-.wf-settings-segment {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--wf-gray-100);
-}
-
-.wf-settings-segment-btn {
-  height: 32px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--wf-text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
-}
-
-.wf-settings-segment-btn:hover,
-.wf-settings-segment-btn:focus-visible {
-  color: var(--wf-text-primary);
-  background: transparent;
-}
-
-.wf-settings-segment-btn.active {
-  background: var(--wf-bg-primary);
-  color: var(--wf-text-sky);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
 }

@@ -14,6 +14,7 @@
     "e2e:bootstrap:export": ".venv/bin/python scripts/export-e2e-bootstrap.py"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^6.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

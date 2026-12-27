@@ -89,6 +89,8 @@ import {
   type SlashCommandId,
   type TemplateOption,
 } from './ProductivityModals'
+import '@fontsource-variable/inter/wght.css'
+import '@fontsource-variable/inter/wght-italic.css'
 import './board.css'
 import './editor/editor.css'
 import './features.css'
