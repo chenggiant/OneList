@@ -210,6 +210,12 @@ test.describe('Wave 5, Polish, Tag Manager, Bulk ZIP, PWA & Deep Links', () => {
       { key: 'second', text: 'Shared Item Two' },
     ])
 
+    // 0. Non-mirrored root items must NOT show the sidebar mirror diamond
+    await page.getByLabel('Open sidebar').click()
+    await expect(page.locator('[data-testid="sidebar-tree-item"][data-mirror="true"]')).toHaveCount(0)
+    await expect(page.locator('.sidebar-mirror-diamond')).toHaveCount(0)
+    await page.getByLabel('Close sidebar').click()
+
     // 1. Multi-select both rows and click Mirror in MultiSelectMenu
     await nodeRow(page, ids.first).getByTestId('node-bullet').click({ modifiers: ['Alt'] })
     await nodeRow(page, ids.second).getByTestId('node-bullet').click({ modifiers: ['Alt'] })

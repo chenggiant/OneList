@@ -8492,7 +8492,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const isExpanded = (hasVisibleChildren && sidebarExpanded.has(child.id)) || isCreatingHere
       const isActive = root === child.id
       const text = childNode.text.text || 'Untitled'
-      const isMirrored = (derived.occurrenceCounts.get(childNode.id) ?? 0) > 1 || child.kind === 'mirror'
+      const isMirrored = (derived.occurrenceCounts.get(childNode.id) ?? 0) > 1
       const isBoldTitle = childNode.text.marks.some(
         mark => mark.kind === 'bold' && mark.end > mark.start && (mark.end - mark.start) >= text.trim().length * 0.5,
       )
