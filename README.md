@@ -1,12 +1,12 @@
 # LoomTree
 
-LoomTree is a local-first, single-user outliner. It runs as one FastAPI process backed by one SQLite file and a Vite React TypeScript frontend. Some platform identifiers use the release name **OneList**, including the PWA manifest, `onelist://` deep links, `ONELIST_API_KEY`, and the `onelist-mcp` server.
+LoomTree is a local-first, single-user outliner. It runs as one Node 26 TypeScript process (`core/` + `server/`) backed by one SQLite file (`node:sqlite`) and a Vite React TypeScript frontend. Some platform identifiers use the release name **OneList**, including the PWA manifest, `onelist://` deep links, `ONELIST_API_KEY`, and the `onelist-mcp` server.
 
 ## Specifications
 
 - [Architecture reference](replica/architecture.md) covers the stack, invariants, data models, HTTP routes, command operations, MCP tools, DOM contracts, and test gates.
 - [Product and behavioral specification](replica/recon.md) documents every screen, shortcut, editor rule, search operator, and workflow.
-- [SQLite schema](replica/schema.sql) mirrors the 14 tables created by `backend/migration.py`.
+- [SQLite schema](replica/schema.sql) mirrors the 14 tables created by `core/migration.ts`.
 - [Feature matrix](replica/features.csv) tracks implemented features and intentional exclusions.
 - [M1 DOM and test contract](AGENTS.md) lists fixed browser-test selectors and composition rules.
 
@@ -23,33 +23,34 @@ LoomTree is a local-first, single-user outliner. It runs as one FastAPI process 
 - Navigation with true visit history, simplified Workflowy-style top bar, persistent sidebar, starred drag-reorder, Quick Jump with custom text shortcuts, and side-by-side multi-pane editing.
 - Scoped and full export (`opml`, `markdown`, `plain`, `html`) and clean or append import (`opml`, `markdown`, `plain`).
 - Incremental row-level delta undo and redo with typing coalescing, cursor restoration, and `beforeunload` keepalive flushing.
-- Installable PWA with Web Share Target capture, local `/api/v1` REST API with optional Bearer auth, and a pure-stdlib stdio MCP server (`backend/mcp_server.py`).
+- Platform-independent TypeScript SQLite Core (`core/`, zero `node:*` imports) over an async `SqliteDriver` interface, ready for desktop (Electron) and mobile (Capacitor) runtimes.
+- Installable PWA with Web Share Target capture, local `/api/v1` REST API with optional Bearer auth, and a zero-dependency stdio MCP server (`server/mcp.ts`).
 
 ## Set up and run locally
 
-Install backend and frontend dependencies:
+Requires Node.js 26+ (native TypeScript execution and built-in `node:sqlite`).
+
+Install dependencies:
 
 ```sh
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -e '.[test]'
 npm ci
 ```
 
-Start the FastAPI backend and the Vite dev server in separate terminals:
+Start the Node 26 TypeScript server and the Vite dev server in separate terminals:
 
 ```sh
-.venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload
+npm run server
 npm run dev
 ```
 
 Open `http://127.0.0.1:5173/` in your browser.
 
-To protect `/api/v1` endpoints, set `ONELIST_API_KEY` before starting the backend. When `ONELIST_API_KEY` is empty or unset, local requests succeed without authentication.
+To protect `/api/v1` endpoints, set `ONELIST_API_KEY` before starting the server. When `ONELIST_API_KEY` is empty or unset, local requests succeed without authentication.
 
 To run the local stdio MCP server:
 
 ```sh
-.venv/bin/python -m backend.mcp_server
+npm run mcp
 ```
 
 ## Test and verify
@@ -59,16 +60,16 @@ Run all four verification gates from the repository root:
 ```sh
 npm run build
 npm test
-npm run test:backend
+npm run test:core
 npm run test:e2e
 ```
 
 Current counts (regenerate with the commands above):
 
-- `npm run build` runs `tsc --noEmit` and `vite build` with zero errors.
+- `npm run build` runs `tsc --noEmit`, `tsc -p tsconfig.server.json --noEmit`, and `vite build` with zero errors.
 - `npm test` runs 65 Node unit tests in `tests/*.test.mjs`.
-- `npm run test:backend` runs 124 pytest tests in `tests/backend/`.
-- `npm run test:e2e` runs 143 Playwright E2E tests in headless Chrome with one worker and zero retries.
+- `npm run test:core` (also aliased as `npm run test:backend`) runs 24 Node tests across 12 suites in `tests/core/*.test.mjs` covering migrations, graph commands, 50k-node delta performance, interchange, bootstrap seeding, HTTP API, public `/api/v1` REST API, and MCP JSON-RPC.
+- `npm run test:e2e` runs the Playwright E2E suite in headless Chrome with one worker and zero retries against `node server/index.ts`.
 
 The E2E launcher (`scripts/test-e2e.mjs`) creates a temporary SQLite database with `APP_ENV=test` on loopback ports. Do not point `POST /api/test/reset` or `POST /api/test/seed` at `data/loomtree.sqlite3`. The backend refuses to start if `APP_ENV=test` resolves to `data/loomtree.sqlite3`.
 

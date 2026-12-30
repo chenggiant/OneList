@@ -1,5 +1,5 @@
 -- LoomTree local SQLite schema.
--- Mirrors backend/migration.py (14 required tables).
+-- Mirrors core/migration.ts (14 required tables).
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;

@@ -10,12 +10,12 @@ LoomTree is a personal, single-user, local-first outliner. It runs as one local 
 
 | Layer | Choice |
 | --- | --- |
-| Backend | Python 3.12 or later, FastAPI on Uvicorn ASGI |
-| Persistence | Native `sqlite3`, WAL mode, parameterized SQL, explicit transactions, 14 tables in [schema.sql](schema.sql) |
+| Backend / Core | Node.js 26+ TypeScript (`core/` platform-agnostic core with zero `node:*` imports + `server/` Node HTTP/MCP host) |
+| Persistence | Async `SqliteDriver` interface backed by Node 26 built-in `node:sqlite` (`server/sqliteDriver.ts`), WAL mode, parameterized SQL, explicit transactions, 14 tables in [schema.sql](schema.sql); ready for Electron/Capacitor SQLite drivers |
 | Frontend | Vite, TypeScript, React 19, installable PWA (`public/manifest.webmanifest` with Web Share Target) |
 | Styling | CSS custom properties for `light`, `dark`, and `system` themes, `sans`, `serif`, and `mono` fonts, and `default`, `compact`, and `comfortable` density |
-| Automation | Local REST API under `/api/v1` and pure-stdlib stdio MCP server (`backend/mcp_server.py`) |
-| Tests | `pytest` in `tests/backend/`, Node test runner in `tests/*.test.mjs`, and Playwright in `tests/e2e/` |
+| Automation | Local REST API under `/api/v1` and zero-dependency stdio MCP server (`server/mcp.ts`, `npm run mcp`) |
+| Tests | Node test runner in `tests/core/*.test.mjs` (`npm run test:core`) and `tests/*.test.mjs` (`npm test`), and Playwright in `tests/e2e/` (`npm run test:e2e`) |
 
 ## Core invariants
 
@@ -43,7 +43,7 @@ LoomTree is a personal, single-user, local-first outliner. It runs as one local 
 
 - Zoom is a `rootPlacementId` in the URL hash (`#/<placementId>`) and in per-pane state. Breadcrumbs derive from the placement parent chain and never mutate data.
 - Multi-pane mode keeps an array of pane objects. Each pane stores its own `rootId`, `historyStack`, `historyIndex`, `query`, and `showCompleted`. All panes share the live workspace graph.
-- Search is a read-only projection over placements. `src/search.ts` mirrors `backend/search.py`. Search keeps matching placements and full ancestor paths, prunes unrelated branches, filters cards inside inline boards, highlights matches, and allows in-place editing.
+- Search is a read-only projection over placements. `core/workspaceMeta.ts` directly reuses `src/search.ts` and `src/dates.ts` for single-source-of-truth frontend and backend search parity. Search keeps matching placements and full ancestor paths, prunes unrelated branches, filters cards inside inline boards, highlights matches, and allows in-place editing.
 - Board view projects a node when `layout_mode` is `board`, or projects Home when `settings.homeLayoutMode` is `board`. Direct children render as columns and grandchildren render as cards. Drag and resize actions use standard placement and node commands.
 
 ### Incremental delta undo and redo
@@ -106,7 +106,7 @@ Optional keys validated by `PUT /api/settings` (passing `null` clears a key):
 
 ## HTTP API reference
 
-All routes live in `backend/app.py`.
+All routes live in `server/http.ts` (launched via `server/index.ts` / `npm run server`) and delegate to `core/*`.
 
 ### Workspace, search, tags, links, and dates
 
@@ -193,7 +193,7 @@ Public REST routes under `/api/v1`:
 
 When `ONELIST_API_KEY` is non-empty, `/api/v1` requires `Authorization: Bearer <ONELIST_API_KEY>` and returns HTTP `401` otherwise. Test routes are never exposed under `/api/v1`.
 
-`backend/mcp_server.py` implements a pure-stdlib JSON-RPC 2.0 MCP server named `onelist-mcp`. It runs over stdio and exports `handle_jsonrpc_message(msg, db_path=...)` for tests. Supported tools are `list_nodes`, `get_node`, `search_nodes`, `create_node`, `update_node`, `complete_node`, and `delete_node`.
+`server/mcp.ts` (`npm run mcp`) implements a zero-dependency JSON-RPC 2.0 MCP server named `onelist-mcp`. It runs over stdio and exports `handleMcpRequest` (`handleJsonRpcMessage`) for tests. Supported tools are `list_nodes`, `get_node`, `search_nodes`, `create_node`, `update_node`, `complete_node`, and `delete_node`.
 
 ### Test-only routes
 
@@ -215,7 +215,7 @@ Never weaken or edit `tests/e2e/m1-*.spec.ts`, `tests/e2e/helpers/`, `tests/e2e/
 
 | Gate | Command | Current count | Scope |
 | --- | --- | --- | --- |
-| Build | `npm run build` | 0 errors | `tsc --noEmit` and `vite build` |
+| Build | `npm run build` | 0 errors | `tsc --noEmit`, `tsc -p tsconfig.server.json --noEmit`, and `vite build` |
 | Node unit tests | `npm test` | 65 tests | `tests/dates.test.mjs`, `editor.test.mjs`, `rank.test.mjs`, `search.test.mjs`, `workspace.test.mjs` |
-| Backend pytest | `npm run test:backend` | 124 tests | `tests/backend/test_*.py` covering graph, documents, search, delta history, interchange, link titles, public API, MCP, and waves 0 to 5 |
-| Playwright E2E | `npm run test:e2e` | 143 tests | `tests/e2e/*.spec.ts` run with 1 worker, 0 retries, and isolated `APP_ENV=test` database |
+| Core & server tests | `npm run test:core` | 24 tests | `tests/core/*.test.mjs` covering migrations, graph, documents, search, 50k-node delta performance, interchange, bootstrap, link titles, HTTP API, public `/api/v1` API, and MCP |
+| Playwright E2E | `npm run test:e2e` | 147 specs | `tests/e2e/*.spec.ts` run with 1 worker, 0 retries, and isolated `APP_ENV=test` database against `node server/index.ts` |

@@ -1419,8 +1419,8 @@ button.expand:hover {
 .mention {
   color: var(--wf-text-tertiary);
   word-break: normal;
-  padding: 0 1px;
-  margin: 0 -1px;
+  padding: 0;
+  margin: 0;
   border-radius: 3px;
   cursor: pointer;
   pointer-events: auto;
@@ -1456,6 +1456,7 @@ button.expand:hover {
 .tag:hover,
 .mention:hover {
   background: var(--wf-bg-tertiary);
+  box-shadow: 0 0 0 1px var(--wf-bg-tertiary);
 }
 
 .tag.tag-match,
@@ -1466,9 +1467,15 @@ button.expand:hover {
   border-radius: 2px;
 }
 
+.tag.tag-match,
+.mention.tag-match {
+  box-shadow: 0 0 0 1px var(--wf-bg-found);
+}
+
 .tag.tag-match:hover,
 .mention.tag-match:hover {
   background: #f5f57a;
+  box-shadow: 0 0 0 1px #f5f57a;
 }
 
 .done .tag,

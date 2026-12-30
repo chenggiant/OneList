@@ -4,14 +4,17 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "node --test tests/*.test.mjs",
+    "test:core": "node --test tests/core/*.test.mjs",
     "build": "npm run check && vite build",
     "dev": "vite",
+    "server": "node server/index.ts",
+    "mcp": "node server/mcp.ts",
     "start": "vite preview",
-    "test:backend": ".venv/bin/pytest -q",
+    "test:backend": "node --test tests/core/*.test.mjs",
     "test:e2e": "node scripts/test-e2e.mjs",
-    "e2e:bootstrap:export": ".venv/bin/python scripts/export-e2e-bootstrap.py"
+    "e2e:bootstrap:export": "node scripts/export-e2e-bootstrap.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^6.0.0",
@@ -20,6 +23,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",
+    "@types/node": "^26.6.12",
     "@types/react": "19.1.8",
     "@types/react-dom": "19.1.6",
     "@vitejs/plugin-react": "^5.2.0",

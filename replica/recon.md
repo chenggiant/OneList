@@ -23,7 +23,7 @@ Out of scope:
 - Multi-user collaboration, sharing permissions, accounts, OAuth, and billing.
 - Cloud multi-device sync, native OS binaries, and mobile OS widgets.
 - Managed third-party SaaS connectors such as Readwise, Zapier, and inbound email.
-- Built-in AI writing assistant. External AI tools connect through `backend/mcp_server.py`.
+- Built-in AI writing assistant. External AI tools connect through `server/mcp.ts` (`npm run mcp`).
 
 ## Navigation, top bar, sidebar, Quick Jump, and multi-pane
 
@@ -175,7 +175,7 @@ Typing `/` at the start of a line or after whitespace opens the filterable slash
 
 ## Search and operators
 
-Search matches between `src/search.ts` and `backend/search.py`. It keeps matching placements and ancestor paths, filters cards inside inline boards, syncs `?q=` in the URL, and displays a bottom match summary pill. When zoomed into a section with an active query, **Search everywhere** (`search-everywhere-button`) jumps to Home while keeping the query. Press `Cmd+F` or `Ctrl+F` to focus search. Press `Escape` once to close suggestions and again to clear and blur.
+Search is shared between the frontend (`src/search.ts`) and core (`core/workspaceMeta.ts`). It keeps matching placements and ancestor paths, filters cards inside inline boards, syncs `?q=` in the URL, and displays a bottom match summary pill. When zoomed into a section with an active query, **Search everywhere** (`search-everywhere-button`) jumps to Home while keeping the query. Press `Cmd+F` or `Ctrl+F` to focus search. Press `Escape` once to close suggestions and again to clear and blur.
 
 | Category | Syntax |
 | --- | --- |
@@ -239,4 +239,4 @@ Every operator accepts a leading `-` for negation. The filter popover groups **S
 - Import supports `append` (default when items exist) and `clean` replace modes for `opml`, `markdown`, and `plain`.
 - **Settings** stores theme, font, density, date format, week start, time format, default image thumbnail size, and template profile fields.
 - `public/manifest.webmanifest` configures standalone PWA install and Web Share Target (`?share_title=`, `?share_text=`, `?share_url=`). On launch with share query parameters, the app creates a root node and strips the query parameters. A Quick Add button (`mobile-quick-add`) adds and focuses a new root node.
-- External tools can use the `/api/v1` REST API (with optional Bearer `ONELIST_API_KEY`) or the local stdio MCP server in `backend/mcp_server.py`.
+- External tools can use the `/api/v1` REST API (with optional Bearer `ONELIST_API_KEY`) or the local stdio MCP server in `server/mcp.ts` (`npm run mcp`).

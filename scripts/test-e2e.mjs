@@ -45,8 +45,11 @@ async function ready(url) {
 }
 
 try {
-  launch('.venv/bin/uvicorn', ['backend.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
-    APP_ENV: 'test', LOOMTREE_DB: join(databaseDir, 'e2e.sqlite3'),
+  launch(process.execPath, ['server/index.ts'], {
+    LOOMTREE_HOST: '127.0.0.1',
+    LOOMTREE_PORT: String(apiPort),
+    APP_ENV: 'test',
+    LOOMTREE_DB: join(databaseDir, 'e2e.sqlite3'),
   })
   launch('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--strictPort', '--port', String(webPort)], {
     LOOMTREE_API_ORIGIN: apiURL,

@@ -33,7 +33,7 @@ Image thumbnail size setting,media,should,yes,yes,Big (480 px) and Small (200 px
 Inline PDF cover and viewer,media,should,yes,yes,PDF preview card and full-screen scrollable viewer backed by magic-byte checked inline serving with nosniff
 Bulk attachments ZIP export,media,should,yes,yes,GET /api/attachments/export.zip linked from Import and Export dialog with deduplicated safe filenames
 Kanban boards,board,must,yes,yes,Zoomed inline and Home root board mode with column and card drag vertical drop bar auto-scroll hover bullets Untitled placeholder and persisted columnWidth resize
-Search tree pruning and parity,search,must,yes,yes,Read-only projection matching backend/search.py with ancestor retention inline board filtering URL query sync match pill and Search everywhere escape hatch
+Search tree pruning and parity,search,must,yes,yes,Read-only projection shared by src/search.ts and core/workspaceMeta.ts with ancestor retention inline board filtering URL query sync match pill and Search everywhere escape hatch
 Search operators,search,must,yes,yes,Word-prefix quoted phrase AND OR negation nesting tags is has in text highlight color created changed completed and date operators
 Tags mentions and Tag Manager,search,should,yes,yes,Unicode and emoji tags with non-underlined sigil left color trigger click-to-filter frequency autocomplete and undoable global renameTag modal
 Date tags time and formats,links,should,yes,yes,Date picker with No date HH:mm time 12h and 24h formats custom Date Format weekStart Found Dates and semantic date search
@@ -45,7 +45,7 @@ Settings and theming,settings,should,yes,yes,SQLite-persisted theme font density
 Application delta undo and redo,history,must,yes,yes,Incremental row-level forward and inverse deltas with typing coalescing cursor restore attachment undo and keepalive flush
 PWA and Web Share Target,platform,should,yes,yes,manifest.webmanifest standalone install mobile meta tags share query capture and Quick Add button
 Local public REST API,extensibility,should,yes,yes,/api/v1/nodes CRUD and /api/v1/search with optional Bearer ONELIST_API_KEY auth
-Local MCP server,extensibility,should,yes,yes,Pure-stdlib JSON-RPC 2.0 stdio server in backend/mcp_server.py exposing 7 tools backed by SQLite
+Local MCP server,extensibility,should,yes,yes,Zero-dependency JSON-RPC 2.0 stdio server in server/mcp.ts exposing 7 tools backed by SQLite
 Table layout,excluded,skip,yes,no,Intentionally removed; outline hierarchy and Kanban boards cover structured views
 Collaboration and sharing,excluded,skip,yes,no,Out of scope for single-user local-first LoomTree
 Accounts OAuth and billing,excluded,skip,yes,no,Out of scope for local-first software
