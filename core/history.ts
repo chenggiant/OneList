@@ -1553,7 +1553,7 @@ export async function unlinkOrphanBlobs(
     try {
       await blobStore.delete(storageName)
     } catch {
-      // Best-effort cleanup matching backend/app.py _unlink_orphan_uploads.
+      // Best-effort cleanup of unreferenced attachment blobs.
     }
   }
 }

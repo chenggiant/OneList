@@ -2360,7 +2360,7 @@ export async function renameTag(
 }
 
 // ---------------------------------------------------------------------------
-// Graph invariant validator (parity with backend/graph.py validate_graph)
+// Graph invariant validator
 // ---------------------------------------------------------------------------
 
 export async function validateGraph(db: SqliteDriver): Promise<void> {

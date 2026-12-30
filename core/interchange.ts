@@ -159,7 +159,7 @@ export interface ZipEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Local rank & graph helpers (matching backend/graph.py 100%)
+// Local rank & graph helpers
 // ---------------------------------------------------------------------------
 
 function isValidRank(value: unknown): value is string {
@@ -768,7 +768,7 @@ function assertPayloadSize(raw: string, maxBytes: number): void {
 }
 
 // ---------------------------------------------------------------------------
-// Plan Validation (exact parity with backend/interchange.py:_validate_plan)
+// Plan validation
 // ---------------------------------------------------------------------------
 
 export function validatePlan(plan: ImportPlan, rootId = ROOT_PLACEMENT_ID): void {
@@ -1067,7 +1067,7 @@ export function parsePlain(
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
 
-  // Match Python str.splitlines() exactly
+  // Split on all Unicode line breaks while preserving empty middle lines
   const rawLines =
     normalized === ''
       ? []
@@ -3529,7 +3529,7 @@ export async function exportAttachmentsZip(
 }
 
 // ---------------------------------------------------------------------------
-// Bootstrap Seeding (matching backend/app.py:seed_bootstrap_if_empty)
+// Bootstrap seeding
 // ---------------------------------------------------------------------------
 
 interface BootstrapMeta {

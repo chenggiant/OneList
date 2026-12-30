@@ -1,4 +1,4 @@
-/** Node 26 HTTP server for OneList (100% parity with backend/app.py). */
+/** Node 26 HTTP server for OneList. */
 
 import { existsSync } from 'node:fs'
 import { readFile, rm, stat } from 'node:fs/promises'

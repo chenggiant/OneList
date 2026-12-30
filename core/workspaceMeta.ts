@@ -243,7 +243,7 @@ function safeDecodeURIComponent(raw: string): string {
   try {
     return decodeURIComponent(raw)
   } catch {
-    // Decode valid %XX sequences without throwing on malformed escapes (matching Python unquote)
+    // Decode valid %XX sequences without throwing on malformed escapes
     return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
       try {
         return decodeURIComponent(seq)
