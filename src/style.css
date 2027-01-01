@@ -1124,6 +1124,18 @@ article.wf-page.wf-page-board {
   margin: 0 0 4px -4px;
 }
 
+.wf-page-title-wrap.has-date,
+.wf-page-note-wrap.has-date {
+  font-variant-numeric: tabular-nums;
+}
+
+.wf-page-title-wrap.has-date h1.wf-page-title,
+.wf-page-title-wrap.has-date .wf-page-title-preview,
+.wf-page-note-wrap.has-date .wf-page-note,
+.wf-page-note-wrap.has-date .wf-page-note-preview {
+  font-variant-numeric: tabular-nums;
+}
+
 .wf-page-title-wrap + .outline {
   margin-top: 14px;
 }

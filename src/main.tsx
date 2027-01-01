@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { activePaneIdForElement, contentFor, isCaretOnVisualEdge, noteFor, restoreCaret, restoreNoteCaret, rowFor, selectionOffset, selectionRect } from './caret'
+import { activePaneIdForElement, contentFor, directedSelectionOffset, isCaretOnVisualEdge, noteFor, restoreCaret, restoreDirectedSelection, restoreNoteCaret, rowFor, selectionOffset, selectionRect } from './caret'
 import { connect, saveCommand, historyCommand } from './storage'
 import {
   loadAllBacklinks,
@@ -76,7 +76,7 @@ import {
   CalendarLayoutModal,
   MoveToDatePopover,
 } from './editor/CalendarBar'
-import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, safeHref, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
+import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, atomicDateDeletionRange, dateMarksOf, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, safeHref, setFormat, setTextColor, snapOffsetOutOfDate, splitRichText, stepOffsetAcrossDate, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText, RichPreview } from './editor/RichPreview'
 import { CodeBlockView } from './editor/CodeBlockView'
 import { TypingGroupTracker } from './editor/typing'
@@ -815,19 +815,24 @@ function MirrorPicker({
   </ModalFrame>
 }
 
-function headingSelectionOffset(container: HTMLElement): { start: number; end: number } {
+function headingDirectedSelectionOffset(container: HTMLElement): { anchor: number; focus: number; start: number; end: number } {
   const sel = window.getSelection()
-  if (!sel?.rangeCount || !sel.anchorNode || !sel.focusNode) return { start: 0, end: 0 }
-  if (!container.contains(sel.anchorNode) || !container.contains(sel.focusNode)) return { start: 0, end: 0 }
+  if (!sel?.rangeCount || !sel.anchorNode || !sel.focusNode) return { anchor: 0, focus: 0, start: 0, end: 0 }
+  if (!container.contains(sel.anchorNode) || !container.contains(sel.focusNode)) return { anchor: 0, focus: 0, start: 0, end: 0 }
   const offset = (node: globalThis.Node, at: number) => {
     const range = document.createRange()
     range.selectNodeContents(container)
     range.setEnd(node, at)
     return range.toString().length
   }
-  const a = offset(sel.anchorNode, sel.anchorOffset)
-  const b = offset(sel.focusNode, sel.focusOffset)
-  return { start: Math.min(a, b), end: Math.max(a, b) }
+  const anchor = offset(sel.anchorNode, sel.anchorOffset)
+  const focus = offset(sel.focusNode, sel.focusOffset)
+  return { anchor, focus, start: Math.min(anchor, focus), end: Math.max(anchor, focus) }
+}
+
+function headingSelectionOffset(container: HTMLElement): { start: number; end: number } {
+  const { start, end } = headingDirectedSelectionOffset(container)
+  return { start, end }
 }
 
 function headingCaretRect(container: HTMLElement): { left: number; top: number; bottom: number; right: number; width: number; height: number } {
@@ -870,6 +875,42 @@ function singleLineNodeTitle(node: Node | undefined): string {
     return first || 'Code block'
   }
   return node.text.text || 'Untitled'
+}
+
+function setHeadingSelection(el: HTMLElement, anchor: number, focus: number) {
+  if (anchor === focus) {
+    setHeadingCaret(el, anchor)
+    return
+  }
+  const sel = window.getSelection()
+  if (!sel) return
+  const locateInEl = (target: number): { node: globalThis.Node; offset: number } => {
+    let remaining = Math.max(0, target)
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+    let textNode = walker.nextNode() as Text | null
+    let last: Text | null = null
+    while (textNode) {
+      last = textNode
+      if (remaining <= textNode.data.length) return { node: textNode, offset: remaining }
+      remaining -= textNode.data.length
+      textNode = walker.nextNode() as Text | null
+    }
+    if (last) return { node: last, offset: last.data.length }
+    return { node: el, offset: 0 }
+  }
+  const a = locateInEl(anchor)
+  const f = locateInEl(focus)
+  if (typeof sel.setBaseAndExtent === 'function') {
+    sel.setBaseAndExtent(a.node, a.offset, f.node, f.offset)
+  } else {
+    const range = document.createRange()
+    const lo = anchor <= focus ? a : f
+    const hi = anchor <= focus ? f : a
+    range.setStart(lo.node, lo.offset)
+    range.setEnd(hi.node, hi.offset)
+    sel.removeAllRanges()
+    sel.addRange(range)
+  }
 }
 
 function setHeadingCaret(el: HTMLElement, offset: number) {
@@ -1053,6 +1094,74 @@ function EditablePageHeading({
     return false
   }
 
+  function handleDateKeysForHeading(
+    target: 'page-title' | 'page-note',
+    event: KeyboardEvent<HTMLElement>,
+  ): boolean {
+    const doc = target === 'page-title' ? node.text : node.note
+    const dateRanges = dateMarksOf(doc.marks)
+    if (!dateRanges.length) return false
+    const el = event.currentTarget
+    const currentText = el.textContent ?? ''
+    if (currentText !== doc.text) return false
+    const sel = headingDirectedSelectionOffset(el)
+    if (
+      (event.key === 'Backspace' || event.key === 'Delete')
+      && !(IS_MAC ? event.metaKey || event.ctrlKey : event.metaKey || event.altKey)
+    ) {
+      const wordDelete = IS_MAC ? event.altKey : event.ctrlKey
+      const range = atomicDateDeletionRange(currentText, dateRanges, sel.start, sel.end, event.key, wordDelete)
+      if (range) {
+        event.preventDefault()
+        const nextText = currentText.slice(0, range.start) + currentText.slice(range.end)
+        el.textContent = nextText
+        setHeadingCaret(el, range.start)
+        const after = { start: range.start, end: range.start }
+        if (target === 'page-title') onEditTitle(nextText, range, after)
+        else onEditNote(nextText, after)
+        reportTriggers(target, el, nextText, range.start)
+        return true
+      }
+    }
+    if (
+      (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+    ) {
+      const dir = event.key === 'ArrowLeft' ? 'left' : 'right'
+      if (!event.shiftKey && sel.start === sel.end) {
+        const jumped = stepOffsetAcrossDate(dateRanges, sel.start, dir)
+        if (jumped !== null) {
+          event.preventDefault()
+          setHeadingCaret(el, jumped)
+          reportTriggers(target, el, currentText, jumped)
+          return true
+        }
+      } else if (event.shiftKey) {
+        const jumped = stepOffsetAcrossDate(dateRanges, sel.focus, dir)
+        if (jumped !== null) {
+          event.preventDefault()
+          setHeadingSelection(el, sel.anchor, jumped)
+          reportTriggers(target, el, currentText, jumped)
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  function handleHeadingMouseUp(target: 'page-title' | 'page-note', el: HTMLElement) {
+    const doc = target === 'page-title' ? node.text : node.note
+    const dateRanges = dateMarksOf(doc.marks)
+    if (!dateRanges.length || (el.textContent ?? '') !== doc.text) return
+    const sel = headingSelectionOffset(el)
+    if (sel.start === sel.end) {
+      const snapped = snapOffsetOutOfDate(dateRanges, sel.start, 'nearest')
+      if (snapped !== sel.start) setHeadingCaret(el, snapped)
+    }
+  }
+
   function reportTriggers(target: 'page-title' | 'page-note', el: HTMLElement, value: string, caret: number) {
     const lq = linkQuery(value, caret)
     if (lq) {
@@ -1189,7 +1298,7 @@ function EditablePageHeading({
           />
         </div>
       ) : (
-      <div className={'wf-page-title-wrap' + (hasTitlePreview ? ' has-preview' : '')}>
+      <div className={'wf-page-title-wrap' + (hasTitlePreview ? ' has-preview' : '') + (dateMarksOf(node.text.marks).length > 0 ? ' has-date' : '')}>
         <h1
           ref={titleRef}
           className="wf-page-title"
@@ -1240,6 +1349,7 @@ function EditablePageHeading({
             if (titleComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
             if (onKeyDownExtra('page-title', event)) return
             if (handleRichShortcuts('page-title', event)) return
+            if (handleDateKeysForHeading('page-title', event)) return
             if (event.key === 'Enter' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
               event.preventDefault()
               setNoteOpen(true)
@@ -1251,6 +1361,9 @@ function EditablePageHeading({
               event.preventDefault()
               onEnterTitle()
             }
+          }}
+          onMouseUp={event => {
+            if (!titleComposing.current) handleHeadingMouseUp('page-title', event.currentTarget)
           }}
         />
         {hasTitlePreview && (
@@ -1286,7 +1399,7 @@ function EditablePageHeading({
       </div>
       )}
       {showNote && (
-        <div className={'wf-page-note-wrap' + (hasNotePreview ? ' has-preview' : '')}>
+        <div className={'wf-page-note-wrap' + (hasNotePreview ? ' has-preview' : '') + (dateMarksOf(node.note.marks).length > 0 ? ' has-date' : '')}>
           <p
             ref={noteRef}
             className="wf-page-note"
@@ -1330,12 +1443,16 @@ function EditablePageHeading({
               if (noteComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
               if (onKeyDownExtra('page-note', event)) return
               if (handleRichShortcuts('page-note', event)) return
+              if (handleDateKeysForHeading('page-note', event)) return
               if (event.key === 'Escape') {
                 event.preventDefault()
                 event.stopPropagation()
                 if (!(event.currentTarget.textContent ?? '').trim()) setNoteOpen(false)
                 titleRef.current?.focus()
               }
+            }}
+            onMouseUp={event => {
+              if (!noteComposing.current) handleHeadingMouseUp('page-note', event.currentTarget)
             }}
           />
           {hasNotePreview && (
@@ -3842,6 +3959,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const inserted = insertDateMark(baseDoc, active.tokenStart, active.tokenEnd, active.date, active.endDate, activeDateFormat, undefined, undefined, activeTimeFormat)
     const doc = reconcileReferences(inserted.doc, currentNodeList())
     const version = ++localVersion.current
+    if (!isNote) {
+      const el = contentFor(placementId)
+      if (el) {
+        syncPlainContentDom(el, doc.text, false)
+        restoreCaret(placementId, inserted.caret, inserted.caret)
+      }
+    }
     setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
     setDateSuggest(null)
     setPendingFocus({ placementId, start: inserted.caret, end: inserted.caret, target: isNote ? 'note' : 'content' })
@@ -3901,6 +4025,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       : replaceDateMark(baseDoc, currentPicker.mark, date, endDate, activeDateFormat, time, endTime, activeTimeFormat)
     const doc = reconcileReferences(result.doc, currentNodeList())
     const version = ++localVersion.current
+    if (!isNote) {
+      const el = contentFor(currentPicker.placementId)
+      if (el) {
+        syncPlainContentDom(el, doc.text, false)
+        restoreCaret(currentPicker.placementId, result.caret, result.caret)
+      }
+    }
     setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
     setPendingFocus({ placementId: currentPicker.placementId, start: result.caret, end: result.caret, target: cursorTarget })
     commit(
@@ -3930,9 +4061,16 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!sourceNode) return
     const isNote = target === 'note'
     const baseDoc = isNote ? sourceNode.note : sourceNode.text
-    const removed = removeDateMark(baseDoc, mark)
+    const removed = removeDateMark(baseDoc, mark, activeDateFormat, activeTimeFormat)
     const doc = reconcileReferences(removed.doc, currentNodeList())
     const version = ++localVersion.current
+    if (!isNote) {
+      const el = contentFor(placementId)
+      if (el) {
+        syncPlainContentDom(el, doc.text, false)
+        restoreCaret(placementId, removed.caret, removed.caret)
+      }
+    }
     setPendingField(sourceNode.id, isNote ? 'note' : 'text', doc, version)
     setPendingFocus({ placementId, start: removed.caret, end: removed.caret, target })
     commit(
@@ -6625,7 +6763,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       nextDoc = { text: value, marks: [] }
       if (pendingFormatsRef.current?.placementId === placementId) pendingFormatsRef.current = null
     } else {
-      let nextBase = applyTextEdit(oldDoc, value, anchor, activeDateFormat)
+      let nextBase = applyTextEdit(oldDoc, value, anchor, activeDateFormat, activeTimeFormat)
       const pendingFmt = pendingFormatsRef.current
       if (pendingFmt && pendingFmt.placementId === placementId && pendingFmt.states.size > 0 && diff.newEnd > diff.start && diff.start === pendingFmt.offset) {
         for (const [kind, enabled] of pendingFmt.states) {
@@ -6700,7 +6838,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const effective = effectiveNodeById(node.id) ?? node
     const oldNote = effective.note
     const diff = diffText(oldNote.text, value)
-    let nextNote = reconcileWithCurrent(applyTextEdit(oldNote, value, undefined, activeDateFormat))
+    let nextNote = reconcileWithCurrent(applyTextEdit(oldNote, value, undefined, activeDateFormat, activeTimeFormat))
     if (diff.newEnd > diff.start && /\s/.test(value.slice(diff.start, diff.newEnd)) && nextNote.text.includes('://')) {
       nextNote = reconcileExternalLinks(nextNote, placementsByIdRef.current, window.location.origin, {
         onlyBeforeOffset: diff.start + 1,
@@ -8346,55 +8484,54 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
       return
     }
-    if (event.key === 'Backspace' && selection.start === selection.end && selection.start > 0 && node.layoutMode !== 'code') {
-      const hitDate = node.text.marks.find(
-        (mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date' && mark.end === selection.start,
-      )
-      if (hitDate) {
-        event.preventDefault()
-        const newText = node.text.text.slice(0, hitDate.start) + node.text.text.slice(hitDate.end)
-        const doc = reconcileReferences(applyTextEdit(node.text, newText, { start: hitDate.start, end: hitDate.end }), currentNodeList())
-        const version = ++localVersion.current
-        setPendingField(node.id, 'text', doc, version)
-        setPendingFocus({ placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' })
-        commit(
-          {
-            op: 'editText',
-            nodeId: node.id,
-            text: doc,
-            placementId: placement.id,
-            beforeCursor: { placementId: placement.id, start: hitDate.end, end: hitDate.end, target: 'content' },
-          },
-          { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
-          { focusSelection: { start: hitDate.start, end: hitDate.start } },
+    if (
+      (event.key === 'Backspace' || event.key === 'Delete')
+      && node.layoutMode !== 'code'
+      && !(IS_MAC ? event.metaKey || event.ctrlKey : event.metaKey || event.altKey)
+    ) {
+      const dateRanges = dateMarksOf(node.text.marks)
+      if (dateRanges.length > 0) {
+        const wordDelete = IS_MAC ? event.altKey : event.ctrlKey
+        const deleteRange = atomicDateDeletionRange(
+          node.text.text,
+          dateRanges,
+          selection.start,
+          selection.end,
+          event.key,
+          wordDelete,
         )
-        return
+        if (deleteRange) {
+          event.preventDefault()
+          const newText = node.text.text.slice(0, deleteRange.start) + node.text.text.slice(deleteRange.end)
+          const doc = reconcileReferences(
+            applyTextEdit(node.text, newText, deleteRange, activeDateFormat, activeTimeFormat),
+            currentNodeList(),
+          )
+          const version = ++localVersion.current
+          const el = contentFor(placement.id)
+          if (el) {
+            syncPlainContentDom(el, doc.text, false)
+            restoreCaret(placement.id, deleteRange.start, deleteRange.start)
+          }
+          setDateSuggest(null)
+          setPendingField(node.id, 'text', doc, version)
+          setPendingFocus({ placementId: placement.id, start: deleteRange.start, end: deleteRange.start, target: 'content' })
+          commit(
+            {
+              op: 'editText',
+              nodeId: node.id,
+              text: doc,
+              placementId: placement.id,
+              beforeCursor: { placementId: placement.id, start: selection.start, end: selection.end, target: 'content' },
+            },
+            { placementId: placement.id, start: deleteRange.start, end: deleteRange.start, target: 'content' },
+            { restore: false },
+          )
+          return
+        }
       }
     }
     if (event.key === 'Delete' && selection.start === selection.end && node.layoutMode !== 'code') {
-      const hitDate = node.text.marks.find(
-        (mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date' && mark.start === selection.start,
-      )
-      if (hitDate) {
-        event.preventDefault()
-        const newText = node.text.text.slice(0, hitDate.start) + node.text.text.slice(hitDate.end)
-        const doc = reconcileReferences(applyTextEdit(node.text, newText, { start: hitDate.start, end: hitDate.end }), currentNodeList())
-        const version = ++localVersion.current
-        setPendingField(node.id, 'text', doc, version)
-        setPendingFocus({ placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' })
-        commit(
-          {
-            op: 'editText',
-            nodeId: node.id,
-            text: doc,
-            placementId: placement.id,
-            beforeCursor: { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
-          },
-          { placementId: placement.id, start: hitDate.start, end: hitDate.start, target: 'content' },
-          { focusSelection: { start: hitDate.start, end: hitDate.start } },
-        )
-        return
-      }
       if (selection.start === currentText.length) {
         const index = displayRows.findIndex(candidate => candidate.placement.id === placement.id)
         const nextRow = index >= 0 ? displayRows[index + 1] : undefined
@@ -8465,6 +8602,28 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
     if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') && pendingFormatsRef.current?.placementId === placement.id) {
       pendingFormatsRef.current = null
+    }
+    if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.metaKey && !event.ctrlKey && !event.altKey && node.layoutMode !== 'code') {
+      const dateRanges = dateMarksOf(node.text.marks)
+      if (dateRanges.length > 0) {
+        const dir = event.key === 'ArrowLeft' ? 'left' : 'right'
+        if (!event.shiftKey && selection.start === selection.end) {
+          const jumped = stepOffsetAcrossDate(dateRanges, selection.start, dir)
+          if (jumped !== null) {
+            event.preventDefault()
+            restoreCaret(placement.id, jumped, jumped)
+            return
+          }
+        } else if (event.shiftKey) {
+          const directed = directedSelectionOffset()
+          const jumped = stepOffsetAcrossDate(dateRanges, directed.focus, dir)
+          if (jumped !== null) {
+            event.preventDefault()
+            restoreDirectedSelection(placement.id, directed.anchor, jumped)
+            return
+          }
+        }
+      }
     }
     if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       if (event.key === 'ArrowLeft' && selection.start === 0 && selection.end === 0) {
@@ -8538,6 +8697,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             const firstLineEnd = firstNl >= 0 ? firstNl : nextText.length
             targetOffset = Math.min(column, firstLineEnd)
           }
+        } else {
+          targetOffset = snapOffsetOutOfDate(dateMarksOf(nextNode.text.marks), targetOffset, 'nearest')
         }
         restoreCaret(next.placement.id, targetOffset, targetOffset)
       }

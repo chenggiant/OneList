@@ -16,6 +16,12 @@ import {
   weekdayHeaders,
 } from '../src/dates.ts'
 import { parseQuery, searchRows } from '../src/search.ts'
+import {
+  atomicDateDeletionRange,
+  removeDateMark,
+  snapOffsetOutOfDate,
+  stepOffsetAcrossDate,
+} from '../src/editor/richText.ts'
 
 // Fixed anchor date: Wednesday, 2026-12-23
 const NOW = new Date(2026, 11, 23)
@@ -330,4 +336,58 @@ test('Wave 5 time-of-day formatting supports 24h and 12h while preserving date-o
     formatDateRange('2026-12-25', '2026-12-26', 'MMM D, YYYY', '09:00', '17:30', '12h'),
     'Dec 25, 2026 9:00 AM - Dec 26, 2026 5:30 PM',
   )
+})
+
+test('atomic date cursor helpers jump, snap, and expand deletions cleanly around date marks', () => {
+  const text = 'Standup 2027-01-01 ('
+  const marks = [{ start: 8, end: 18 }]
+
+  // ArrowLeft / ArrowRight step across the date in one jump
+  assert.equal(stepOffsetAcrossDate(marks, 19, 'left'), null)
+  assert.equal(stepOffsetAcrossDate(marks, 18, 'left'), 8)
+  assert.equal(stepOffsetAcrossDate(marks, 13, 'left'), 8)
+  assert.equal(stepOffsetAcrossDate(marks, 8, 'left'), null)
+
+  assert.equal(stepOffsetAcrossDate(marks, 7, 'right'), null)
+  assert.equal(stepOffsetAcrossDate(marks, 8, 'right'), 18)
+  assert.equal(stepOffsetAcrossDate(marks, 13, 'right'), 18)
+  assert.equal(stepOffsetAcrossDate(marks, 18, 'right'), null)
+
+  // Snap offsets out of date interior
+  assert.equal(snapOffsetOutOfDate(marks, 8), 8)
+  assert.equal(snapOffsetOutOfDate(marks, 18), 18)
+  assert.equal(snapOffsetOutOfDate(marks, 11, 'nearest'), 8)
+  assert.equal(snapOffsetOutOfDate(marks, 15, 'nearest'), 18)
+  assert.equal(snapOffsetOutOfDate(marks, 15, 'left'), 8)
+  assert.equal(snapOffsetOutOfDate(marks, 11, 'right'), 18)
+
+  // Atomic Backspace / Delete (collapsed, inside, range-overlap, word-delete)
+  assert.equal(atomicDateDeletionRange(text, marks, 20, 20, 'Backspace'), null)
+  assert.equal(atomicDateDeletionRange(text, marks, 19, 19, 'Backspace'), null)
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 18, 18, 'Backspace'), { start: 8, end: 18 })
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 14, 14, 'Backspace'), { start: 8, end: 18 })
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 19, 19, 'Backspace', true), { start: 8, end: 19 })
+
+  assert.equal(atomicDateDeletionRange(text, marks, 7, 7, 'Delete'), null)
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 8, 8, 'Delete'), { start: 8, end: 18 })
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 14, 14, 'Delete'), { start: 8, end: 18 })
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 7, 7, 'Delete', true), { start: 7, end: 18 })
+
+  // Partial selection overlapping date expands to include the full date
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 15, 20, 'Backspace'), { start: 8, end: 20 })
+  assert.deepEqual(atomicDateDeletionRange(text, marks, 4, 12, 'Delete'), { start: 4, end: 18 })
+  assert.equal(atomicDateDeletionRange(text, marks, 0, 7, 'Backspace'), null)
+
+  // removeDateMark uses exact anchor even when duplicate dates exist
+  const dupDoc = {
+    text: '2027-01-01 and 2027-01-01',
+    marks: [
+      { kind: 'date', start: 0, end: 10, date: '2027-01-01' },
+      { kind: 'date', start: 15, end: 25, date: '2027-01-01' },
+    ],
+  }
+  const removedSecond = removeDateMark(dupDoc, dupDoc.marks[1])
+  assert.equal(removedSecond.doc.text, '2027-01-01 and ')
+  assert.equal(removedSecond.caret, 15)
+  assert.deepEqual(removedSecond.doc.marks, [{ kind: 'date', start: 0, end: 10, date: '2027-01-01' }])
 })

@@ -4,7 +4,9 @@ import { dateQuery, type TimeFormat } from '../dates'
 import { extractTokens, type Query } from '../search'
 import { linkQuery, type DateQueryState, type LinkQueryState } from './PlainTextEditor'
 import { buildPreviewNodes, previewToReact } from './RichPreview'
-import { normalizeMarks, type FormatKind } from './richText'
+import { atomicDateDeletionRange, normalizeMarks, snapOffsetOutOfDate, stepOffsetAcrossDate, type FormatKind } from './richText'
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
 type Props = {
   placementId: string
@@ -310,6 +312,7 @@ export function NoteEditor({
         'note-wrap'
         + (preview ? ' has-note-preview' : '')
         + (hasBracketedReference ? ' has-reference' : '')
+        + (existingDateRanges.length > 0 ? ' has-date' : '')
       }
     >
       <textarea
@@ -377,7 +380,16 @@ export function NoteEditor({
         onMouseUp={event => {
           if (composing.current) return
           const element = event.currentTarget
-          const caret = element.selectionEnd ?? element.value.length
+          const start = element.selectionStart ?? element.value.length
+          const end = element.selectionEnd ?? element.value.length
+          let caret = end
+          if (start === end && existingDateRanges.length) {
+            const snapped = snapOffsetOutOfDate(existingDateRanges, start, 'nearest')
+            if (snapped !== start) {
+              element.setSelectionRange(snapped, snapped)
+              caret = snapped
+            }
+          }
           publishTriggers(element, element.value, caret)
         }}
         onPaste={event => {
@@ -448,6 +460,66 @@ export function NoteEditor({
           // Parent hook for active note popovers (tag autocomplete / [[ link picker)
           if (onKeyDownExtra?.(event)) {
             return
+          }
+
+          // Atomic date deletion (Backspace / Delete)
+          if (
+            (event.key === 'Backspace' || event.key === 'Delete')
+            && existingDateRanges.length > 0
+            && !(IS_MAC ? event.metaKey || event.ctrlKey : event.metaKey || event.altKey)
+          ) {
+            const wordDelete = IS_MAC ? event.altKey : event.ctrlKey
+            const deleteRange = atomicDateDeletionRange(
+              element.value,
+              existingDateRanges,
+              start,
+              end,
+              event.key,
+              wordDelete,
+            )
+            if (deleteRange) {
+              event.preventDefault()
+              const nextValue = element.value.slice(0, deleteRange.start) + element.value.slice(deleteRange.end)
+              element.value = nextValue
+              element.setSelectionRange(deleteRange.start, deleteRange.start)
+              resize(element)
+              onChange(nextValue, { start: deleteRange.start, end: deleteRange.start })
+              publishTriggers(element, nextValue, deleteRange.start)
+              return
+            }
+          }
+
+          // Atomic ArrowLeft / ArrowRight navigation across date marks
+          if (
+            (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+            && existingDateRanges.length > 0
+            && !event.metaKey
+            && !event.ctrlKey
+            && !event.altKey
+          ) {
+            const dir = event.key === 'ArrowLeft' ? 'left' : 'right'
+            if (!event.shiftKey && start === end) {
+              const jumped = stepOffsetAcrossDate(existingDateRanges, start, dir)
+              if (jumped !== null) {
+                event.preventDefault()
+                element.setSelectionRange(jumped, jumped)
+                publishTriggers(element, element.value, jumped)
+                return
+              }
+            } else if (event.shiftKey) {
+              const backward = element.selectionDirection === 'backward'
+              const anchor = backward ? end : start
+              const focus = backward ? start : end
+              const jumped = stepOffsetAcrossDate(existingDateRanges, focus, dir)
+              if (jumped !== null) {
+                event.preventDefault()
+                const lo = Math.min(anchor, jumped)
+                const hi = Math.max(anchor, jumped)
+                element.setSelectionRange(lo, hi, jumped < anchor ? 'backward' : 'forward')
+                publishTriggers(element, element.value, jumped)
+                return
+              }
+            }
           }
 
           // Auto-delete empty [[]] pair on Backspace

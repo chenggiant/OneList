@@ -181,4 +181,90 @@ test.describe('Workflowy Date Tags (YYYY-MM-DD default) & Date Search', () => {
     await expect(page.getByTestId('search-suggestions')).toBeVisible()
     await expect(page.getByTestId('search-suggestions').getByTestId('search-suggestion').first()).toContainText('date:')
   })
+
+  test('date tag aligns pixel-for-pixel with caret and supports atomic arrow navigation, range deletion, and mid-line Backspace/Delete', async ({ outlinerPage: page, seedTree }) => {
+    const ids = await seedTree([
+      { key: 'a', text: 'Standup ' },
+      { key: 'b', text: 'Yesterday progress line' },
+    ])
+
+    // Insert 2027-01-01 (three narrow `1`s) followed by trailing text `(`
+    await setCaret(page, ids.a, 'end')
+    await page.keyboard.type('2027-01-01')
+    await expect(page.getByTestId('date-suggestion-popup')).toBeVisible()
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('(')
+    await expect(nodeContent(page, ids.a)).toHaveText('Standup 2027-01-01 (')
+    await expect(nodeRow(page, ids.a).getByTestId('date-tag')).toHaveText('2027-01-01')
+
+    // 1. Visual alignment: `.rich-preview` width matches `.plain-content` text width within 1px (no tabular-nums drift)
+    const alignment = await nodeRow(page, ids.a).evaluate((rowEl) => {
+      const plain = rowEl.querySelector<HTMLElement>('[data-testid="node-content"]')!
+      const preview = rowEl.querySelector<HTMLElement>('[data-testid="rich-preview"]')!
+      const plainRange = document.createRange()
+      plainRange.selectNodeContents(plain)
+      const previewRange = document.createRange()
+      previewRange.selectNodeContents(preview)
+      return {
+        plainRight: plainRange.getBoundingClientRect().right,
+        previewRight: previewRange.getBoundingClientRect().right,
+      }
+    })
+    expect(Math.abs(alignment.plainRight - alignment.previewRight)).toBeLessThanOrEqual(1.0)
+
+    const getCaret = () => page.evaluate(() => {
+      const sel = window.getSelection()!
+      const content = document.activeElement?.closest<HTMLElement>('[data-testid="node-content"]')!
+      const r1 = document.createRange()
+      r1.selectNodeContents(content)
+      r1.setEnd(sel.anchorNode!, sel.anchorOffset)
+      const r2 = document.createRange()
+      r2.selectNodeContents(content)
+      r2.setEnd(sel.focusNode!, sel.focusOffset)
+      return { anchor: r1.toString().length, focus: r2.toString().length }
+    })
+
+    // 2. ArrowLeft / ArrowRight step cleanly across the entire date tag in 1 keypress
+    await setCaret(page, ids.a, 18) // right after `2027-01-01`, before ` (`
+    await page.keyboard.press('ArrowLeft')
+    expect(await getCaret()).toEqual({ anchor: 8, focus: 8 })
+    await page.keyboard.press('ArrowRight')
+    expect(await getCaret()).toEqual({ anchor: 18, focus: 18 })
+
+    // 3. Shift+ArrowLeft selects the whole date tag in 1 keypress
+    await page.keyboard.press('Shift+ArrowLeft')
+    expect(await getCaret()).toEqual({ anchor: 18, focus: 8 })
+    await page.keyboard.press('Shift+ArrowRight')
+    expect(await getCaret()).toEqual({ anchor: 18, focus: 18 })
+
+    // 4. ArrowUp from the row below snaps out of the date interior (never traps caret inside `2027-01-01`)
+    await setCaret(page, ids.b, 13)
+    await page.keyboard.press('ArrowUp')
+    const afterUp = await getCaret()
+    expect(afterUp.anchor === 8 || afterUp.anchor === 18).toBe(true)
+
+    // 5. Mid-line Backspace right after date tag deletes it atomically and keeps caret at offset 8 (not end of line)
+    await setCaret(page, ids.a, 18)
+    await page.keyboard.press('Backspace')
+    await expect(nodeRow(page, ids.a).getByTestId('date-tag')).toHaveCount(0)
+    await expect(nodeContent(page, ids.a)).toHaveText('Standup  (')
+    expect(await getCaret()).toEqual({ anchor: 8, focus: 8 })
+
+    // Pressing ArrowRight immediately after atomic delete must NOT get yanked back by async commit completion
+    await page.keyboard.press('ArrowRight')
+    await page.waitForTimeout(150)
+    expect(await getCaret()).toEqual({ anchor: 9, focus: 9 })
+
+    // 6. Forward Delete at start of date tag deletes it atomically
+    await setCaret(page, ids.b, 0)
+    await page.keyboard.type('2027-01-02')
+    await expect(page.getByTestId('date-suggestion-popup')).toBeVisible()
+    await page.keyboard.press('Tab')
+    await expect(nodeRow(page, ids.b).getByTestId('date-tag')).toHaveText('2027-01-02')
+    await setCaret(page, ids.b, 0)
+    await page.keyboard.press('Delete')
+    await expect(nodeRow(page, ids.b).getByTestId('date-tag')).toHaveCount(0)
+    await expect(nodeContent(page, ids.b)).toHaveText(' Yesterday progress line')
+    expect(await getCaret()).toEqual({ anchor: 0, focus: 0 })
+  })
 })

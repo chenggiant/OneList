@@ -46,15 +46,15 @@ export function noteFor(id: string, scope?: CaretScope) {
   )
 }
 
-export function selectionOffset() {
+export function directedSelectionOffset() {
   const selection = window.getSelection()
-  if (!selection?.rangeCount || !selection.anchorNode) return { start: 0, end: 0 }
+  if (!selection?.rangeCount || !selection.anchorNode) return { anchor: 0, focus: 0, start: 0, end: 0 }
   const element = selection.anchorNode instanceof Element
     ? selection.anchorNode
     : selection.anchorNode.parentElement
   const content = element?.closest<HTMLElement>('[data-testid="node-content"]')
   if (!content || !content.contains(selection.anchorNode) || !selection.focusNode || !content.contains(selection.focusNode)) {
-    return { start: 0, end: 0 }
+    return { anchor: 0, focus: 0, start: 0, end: 0 }
   }
   const offset = (node: Node, at: number) => {
     const range = document.createRange()
@@ -62,9 +62,14 @@ export function selectionOffset() {
     range.setEnd(node, at)
     return range.toString().length
   }
-  const a = offset(selection.anchorNode, selection.anchorOffset)
-  const b = offset(selection.focusNode, selection.focusOffset)
-  return { start: Math.min(a, b), end: Math.max(a, b) }
+  const anchor = offset(selection.anchorNode, selection.anchorOffset)
+  const focus = offset(selection.focusNode, selection.focusOffset)
+  return { anchor, focus, start: Math.min(anchor, focus), end: Math.max(anchor, focus) }
+}
+
+export function selectionOffset() {
+  const { start, end } = directedSelectionOffset()
+  return { start, end }
 }
 
 function textNodes(root: Node) {
@@ -105,6 +110,32 @@ export function restoreCaret(id: string, offset?: number, end?: number, scope?: 
   const selection = window.getSelection()
   selection?.removeAllRanges()
   selection?.addRange(range)
+  const rowEl = rowFor(id, scope)
+  rowEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  return true
+}
+
+export function restoreDirectedSelection(id: string, anchor: number, focus: number, scope?: CaretScope) {
+  if (anchor === focus) return restoreCaret(id, anchor, anchor, scope)
+  const content = contentFor(id, scope)
+  if (!content) {
+    return restoreNoteCaret(id, Math.min(anchor, focus), Math.max(anchor, focus), scope)
+  }
+  content.focus({ preventScroll: true })
+  const nodes = textNodes(content)
+  const total = nodes.reduce((sum, node) => sum + node.length, 0)
+  const clampedAnchor = Math.max(0, Math.min(anchor, total))
+  const clampedFocus = Math.max(0, Math.min(focus, total))
+  const start = locate(content, nodes, clampedAnchor)
+  const finish = locate(content, nodes, clampedFocus)
+  const selection = window.getSelection()
+  if (selection && typeof selection.setBaseAndExtent === 'function') {
+    selection.setBaseAndExtent(start.node, start.offset, finish.node, finish.offset)
+  } else {
+    const lo = Math.min(clampedAnchor, clampedFocus)
+    const hi = Math.max(clampedAnchor, clampedFocus)
+    return restoreCaret(id, lo, hi, scope)
+  }
   const rowEl = rowFor(id, scope)
   rowEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   return true

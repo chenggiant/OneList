@@ -27,6 +27,10 @@
   min-width: 0;
 }
 
+.row .editor.has-date {
+  font-variant-numeric: tabular-nums;
+}
+
 .row .editor > .plain-content,
 .row .editor > .rich-preview {
   grid-area: 1 / 1;
@@ -38,6 +42,7 @@
   font-size: inherit;
   line-height: inherit;
   font-weight: inherit;
+  font-variant-numeric: inherit;
   letter-spacing: inherit;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -803,6 +808,10 @@
   margin: 0 0 2px;
 }
 
+.row .note-wrap.has-date {
+  font-variant-numeric: tabular-nums;
+}
+
 .row .note-editor,
 .row .note-preview {
   grid-area: 1 / 1;
@@ -812,6 +821,7 @@
   margin: 0;
   padding: 0;
   font: 400 13px/19px var(--wf-font-family);
+  font-variant-numeric: inherit;
   letter-spacing: -0.005em;
   color: var(--wf-text-tertiary);
   white-space: pre-wrap;
@@ -859,6 +869,7 @@
 
 .row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview a.external-link,
 .row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview a.internal-link,
+.row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview time.date-tag,
 .row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview .inline-tag,
 .row .note-wrap.has-note-preview.has-reference:focus-within > .note-preview .tag-color-trigger {
   pointer-events: none !important;
@@ -927,6 +938,30 @@
 .row .note-preview .inline-tag {
   pointer-events: auto;
   cursor: pointer;
+}
+
+.row .note-preview time.date-tag {
+  pointer-events: auto;
+  display: inline;
+  cursor: pointer;
+  color: var(--wf-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  border-radius: 3px;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.row .note-preview time.date-tag:hover {
+  background: var(--wf-gray-200);
+  color: var(--wf-text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.row .note-preview time.date-tag.date-match {
+  background: var(--wf-bg-found);
+  color: var(--wf-text-primary);
+  border-radius: 2px;
+  box-shadow: 0 0 0 2px var(--wf-bg-found);
 }
 
 .row .note-editor:focus {

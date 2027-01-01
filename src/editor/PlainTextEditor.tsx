@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type KeyboardEvent } from 'react'
 import { restoreCaret, selectionOffset, selectionRect } from '../caret'
 import { dateQuery, type InlineDateMatch } from '../dates'
+import { snapOffsetOutOfDate } from './richText'
 import {
   hasStructuredMarkdown,
   parseHtmlPaste,
@@ -331,7 +332,16 @@ export function PlainTextEditor({
       onMouseUp={event => {
         if (composing.current || isCodeBlock) return
         const value = event.currentTarget.textContent ?? ''
-        const caret = selectionOffset().end
+        const sel = selectionOffset()
+        let caret = sel.end
+        if (sel.start === sel.end && existingDateRanges?.length) {
+          const snapped = snapOffsetOutOfDate(existingDateRanges, sel.start, 'nearest')
+          if (snapped !== sel.start) {
+            restoreCaret(placementId, snapped, snapped)
+            caret = snapped
+          }
+        }
+        before.current = { start: sel.start === sel.end ? caret : sel.start, end: caret }
         publishTextState(value, caret)
       }}
       onPaste={event => {

@@ -1068,11 +1068,111 @@ export function reformatDocDates(doc: RichText, dateFormat?: string, timeFormat?
 export function removeDateMark(
   doc: RichText,
   target: Extract<Mark, { kind: 'date' }>,
+  dateFormat?: string,
+  timeFormat?: TimeFormat,
 ): { doc: RichText; caret: number } {
   const from = Math.max(0, Math.min(target.start, doc.text.length))
   let to = Math.max(from, Math.min(target.end, doc.text.length))
   if (doc.text[to] === ' ' && (from === 0 || doc.text[from - 1] === ' ')) to += 1
   const newText = doc.text.slice(0, from) + doc.text.slice(to)
-  const adjusted = applyTextEdit(doc, newText)
+  const adjusted = applyTextEdit(doc, newText, { start: from, end: to }, dateFormat, timeFormat)
   return { doc: adjusted, caret: from }
+}
+
+export type DateRangeSpan = { start: number; end: number }
+
+export function dateMarksOf(marks: readonly Mark[]): Array<Extract<Mark, { kind: 'date' }>> {
+  return marks.filter((mark): mark is Extract<Mark, { kind: 'date' }> => mark.kind === 'date')
+}
+
+export function snapOffsetOutOfDate(
+  ranges: ReadonlyArray<DateRangeSpan>,
+  offset: number,
+  bias: 'left' | 'right' | 'nearest' = 'nearest',
+): number {
+  for (const mark of ranges) {
+    if (offset > mark.start && offset < mark.end) {
+      if (bias === 'left') return mark.start
+      if (bias === 'right') return mark.end
+      return (offset - mark.start) <= (mark.end - offset) ? mark.start : mark.end
+    }
+  }
+  return offset
+}
+
+export function stepOffsetAcrossDate(
+  ranges: ReadonlyArray<DateRangeSpan>,
+  offset: number,
+  direction: 'left' | 'right',
+): number | null {
+  if (direction === 'left') {
+    for (const mark of ranges) {
+      if (offset > mark.start && offset <= mark.end) return mark.start
+    }
+    return null
+  }
+  for (const mark of ranges) {
+    if (offset >= mark.start && offset < mark.end) return mark.end
+  }
+  return null
+}
+
+export function atomicDateDeletionRange(
+  text: string,
+  ranges: ReadonlyArray<DateRangeSpan>,
+  start: number,
+  end: number,
+  key: 'Backspace' | 'Delete',
+  wordDelete = false,
+): DateRangeSpan | null {
+  if (!ranges.length) return null
+  const from = Math.max(0, Math.min(start, text.length))
+  const to = Math.max(from, Math.min(end, text.length))
+  if (to > from) {
+    let expandedStart = from
+    let expandedEnd = to
+    let touched = false
+    for (const mark of ranges) {
+      if (mark.start < expandedEnd && mark.end > expandedStart) {
+        expandedStart = Math.min(expandedStart, mark.start)
+        expandedEnd = Math.max(expandedEnd, mark.end)
+        touched = true
+      }
+    }
+    return touched ? { start: expandedStart, end: expandedEnd } : null
+  }
+  if (key === 'Backspace') {
+    if (from <= 0) return null
+    for (const mark of ranges) {
+      if (from > mark.start && from <= mark.end) {
+        return { start: mark.start, end: mark.end }
+      }
+    }
+    if (wordDelete) {
+      let probe = from
+      while (probe > 0 && /\s/.test(text[probe - 1])) probe -= 1
+      for (const mark of ranges) {
+        if (probe > mark.start && probe <= mark.end) {
+          return { start: mark.start, end: from }
+        }
+      }
+    }
+    return null
+  }
+  if (from >= text.length) return null
+  for (const mark of ranges) {
+    if (from >= mark.start && from < mark.end) {
+      return { start: mark.start, end: mark.end }
+    }
+  }
+  if (wordDelete) {
+    let probe = from
+    while (probe < text.length && /\s/.test(text[probe])) probe += 1
+    for (const mark of ranges) {
+      if (probe >= mark.start && probe < mark.end) {
+        return { start: from, end: mark.end }
+      }
+    }
+  }
+  return null
 }

@@ -455,6 +455,7 @@ export const NodeRow = memo(function NodeRow({
     ? 'code-block'
     : (layoutMode !== 'list' && layoutMode !== 'board' ? layoutMode : undefined)
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
+  const hasDate = !isCodeBlock && existingDateRanges.length > 0
   const existingReferenceRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference')
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
   const hasBracketedReference = !isCodeBlock && displayDoc.marks.some(mark => {
@@ -794,7 +795,7 @@ export const NodeRow = memo(function NodeRow({
         <div className="body">
           <div className={isDivider ? 'wf-divider-wrap' : undefined}>
             <div
-              className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '') + (node.text.text.length === 0 ? ' is-empty' : '')}
+              className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (hasDate ? ' has-date' : '') + (isCodeBlock ? ' code-block' : '') + (node.text.text.length === 0 ? ' is-empty' : '')}
               data-placeholder={chrome.placeholder}
             >
               {isCodeBlock ? (
