@@ -53,6 +53,27 @@ To run the local stdio MCP server:
 npm run mcp
 ```
 
+## Desktop app (Electron)
+
+The desktop build runs the same local-first server in-process on an ephemeral
+`127.0.0.1` port and serves the built `dist/` frontend from an Electron window.
+SQLite and uploads live in the OS `userData` directory (`OneList/loomtree.sqlite3`),
+and `bootstrap/` is copied into the app bundle for first-launch seeding.
+
+```sh
+npm run desktop:dev      # build web + main bundle, launch Electron from dist/
+npm run desktop:pack     # unpacked app: release/mac-arm64/OneList.app
+npm run desktop:dist     # distributables: .app, .dmg, and .zip in release/
+npm run test:desktop     # Playwright _electron E2E against the packaged .app
+```
+
+Local macOS builds use an ad-hoc signature (`identity: "-"`, hardened runtime off)
+so they launch on Apple Silicon without a Developer ID. For distribution, replace
+that in `electron-builder.yml` and configure `CSC_LINK`/`CSC_NAME` plus notarization
+variables. Windows (`nsis`) and Linux (`AppImage`, `deb`) targets are pre-configured
+in `electron-builder.yml`. Build scripts regenerate `build/icon.{png,ico,icns}` and
+`build/icons/` from the brand mark automatically.
+
 ## Test and verify
 
 Run all four verification gates from the repository root:
@@ -77,4 +98,4 @@ The E2E launcher (`scripts/test-e2e.mjs`) creates a temporary SQLite database wi
 
 - Automated browser coverage runs in headless Chrome on macOS. Firefox, Safari, mobile device hardware, and real hardware IME sessions are not tested in CI.
 - Performance probes use synthetic fixtures to check incremental delta scaling. They are not production load benchmarks.
-- Table layout, multi-user collaboration, accounts, OAuth, billing, cloud sync, native OS binaries, and third-party SaaS connectors are out of scope.
+- Table layout, multi-user collaboration, accounts, OAuth, billing, cloud sync, and third-party SaaS connectors are out of scope. Desktop packaging is macOS-first; Windows and Linux are configured in `electron-builder.yml` but not built or verified here. Capacitor iOS/Android packaging is next.

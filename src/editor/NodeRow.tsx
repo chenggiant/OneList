@@ -5,7 +5,7 @@ import type { Query } from '../search'
 import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
-import { EditorSuggestions, SearchPreview } from '../SearchControls'
+import { EditorSuggestions } from '../SearchControls'
 import { formatDateRange, type TimeFormat } from '../dates'
 import { referenceTitle, type FormatKind } from './richText'
 import { CodeSearchPreview, RichPreview } from './RichPreview'
@@ -113,7 +113,6 @@ type Props = {
   onTextBlur: (placementId: PlacementId) => void
   onRowFocus: (placementId: PlacementId) => void
   onRowBlur: (placementId: PlacementId) => void
-  onFilterToken: (token: string) => void
   onToggleTag: (token: string) => void
   onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
   onEditDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
@@ -285,7 +284,6 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onTextBlur === next.onTextBlur
     && prev.onRowFocus === next.onRowFocus
     && prev.onRowBlur === next.onRowBlur
-    && prev.onFilterToken === next.onFilterToken
     && prev.onToggleTag === next.onToggleTag
     && prev.onOpenTagColor === next.onOpenTagColor
     && prev.onEditDate === next.onEditDate
@@ -385,7 +383,6 @@ export const NodeRow = memo(function NodeRow({
   onTextBlur,
   onRowFocus,
   onRowBlur,
-  onFilterToken,
   onToggleTag,
   onOpenTagColor,
   onEditDate,
@@ -924,7 +921,6 @@ export const NodeRow = memo(function NodeRow({
               onOpenSettings={onOpenSettings}
             />
           )}
-          {searchHit && !isCodeBlock && <SearchPreview node={node} query={searchQuery} onFilter={onFilterToken} />}
           {suggestions && <EditorSuggestions
             items={suggestions.items}
             activeIndex={suggestions.activeIndex}

@@ -1514,6 +1514,9 @@ export async function createAppServer(opts: AppServerOptions = {}): Promise<AppS
         if (typeof server.closeIdleConnections === 'function') {
           server.closeIdleConnections()
         }
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections()
+        }
       })
     }
 

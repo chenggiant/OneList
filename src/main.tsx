@@ -426,7 +426,6 @@ type RowHandlers = {
   onTextBlur: (placementId: PlacementId) => void
   onRowFocus: (placementId: PlacementId) => void
   onRowBlur: (placementId: PlacementId) => void
-  onFilterToken: (token: string) => void
   onToggleTag: (token: string) => void
   onOpenTagColor: (tag: string, rect: { left: number; bottom: number }) => void
   onEditDate: (placementId: PlacementId, nodeId: NodeId, mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
@@ -515,7 +514,6 @@ type AppActions = {
   textBlur: (placementId: PlacementId) => void
   rowFocus: (placementId: PlacementId) => void
   rowBlur: (placementId: PlacementId) => void
-  filterToken: (token: string) => void
   toggleTag: (token: string) => void
   openTagColor: (tag: string, rect: { left: number; bottom: number }) => void
   editDate: RowHandlers['onEditDate']
@@ -1396,7 +1394,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onTextBlur: placementId => actionsRef.current!.textBlur(placementId),
     onRowFocus: placementId => actionsRef.current!.rowFocus(placementId),
     onRowBlur: placementId => actionsRef.current!.rowBlur(placementId),
-    onFilterToken: token => actionsRef.current!.filterToken(token),
     onToggleTag: token => actionsRef.current!.toggleTag(token),
     onOpenTagColor: (tag, rect) => actionsRef.current!.openTagColor(tag, rect),
     onEditDate: (placementId, nodeId, mark, rect) => actionsRef.current!.editDate(placementId, nodeId, mark, rect),
@@ -2105,6 +2102,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   useEffect(() => {
     document.title = rootNode ? `${rootNode.text.text || 'Untitled'} - OneList` : 'OneList'
   }, [rootNode?.text.text])
+
+  useEffect(() => {
+    const bridge = window.onelistDesktop
+    if (!bridge?.onOpenSettings) return
+    return bridge.onOpenSettings(() => setSettingsOpen(true))
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -6895,17 +6898,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (row) applyEditorSuggestion(row, item)
   }
 
-  function addFilterToken(token: string) {
-    updateQuery(previous => {
-      const trimmed = previous.trim()
-      if (!trimmed) return token
-      const tokens = trimmed.split(/\s+/)
-      if (tokens.some(item => item.toLowerCase() === token.toLowerCase())) return previous
-      return trimmed + ' ' + token
-    })
-    setEditorSuggestions(null)
-  }
-
   function toggleTagFilter(token: string) {
     updateQuery(previous => toggleQueryToken(previous, token))
     setEditingPlacementId(null)
@@ -8201,7 +8193,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       setEditingPlacementId(placementId)
     },
     rowBlur: placementId => setEditingPlacementId(previous => previous === placementId ? null : previous),
-    filterToken: addFilterToken,
     toggleTag: toggleTagFilter,
     openTagColor: (tag, rect) => setTagColorMenu({ tag, rect }),
     editDate: (placementId, nodeId, mark, rect) => {

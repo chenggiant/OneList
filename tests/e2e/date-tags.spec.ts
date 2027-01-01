@@ -169,7 +169,7 @@ test.describe('Workflowy Date Tags (YYYY-MM-DD default) & Date Search', () => {
     await searchInput.fill('Jan')
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([ids.d3])
 
-    await searchInput.fill('Dec 25')
+    await searchInput.fill('Dec 25, 2026')
     await expect.poll(async () => (await getVisibleTree(page)).map(r => r.placementId)).toEqual([ids.d2])
 
     await searchInput.fill('-Jan')

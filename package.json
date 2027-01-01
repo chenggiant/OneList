@@ -1,10 +1,14 @@
 {
   "name": "LoomTree",
+  "productName": "OneList",
   "version": "0.0.3",
   "private": true,
   "type": "module",
+  "main": "dist-electron/main.mjs",
+  "description": "Local-first infinite outliner",
+  "author": "OneList",
   "scripts": {
-    "check": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "check": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "test": "node --test tests/*.test.mjs",
     "test:core": "node --test tests/core/*.test.mjs",
     "build": "npm run check && vite build",
@@ -14,7 +18,12 @@
     "start": "vite preview",
     "test:backend": "node --test tests/core/*.test.mjs",
     "test:e2e": "node scripts/test-e2e.mjs",
-    "e2e:bootstrap:export": "node scripts/export-e2e-bootstrap.mjs"
+    "e2e:bootstrap:export": "node scripts/export-e2e-bootstrap.mjs",
+    "desktop:build:main": "node scripts/build-electron.mjs",
+    "desktop:dev": "npm run build && npm run desktop:build:main && electron .",
+    "desktop:pack": "npm run build && npm run desktop:build:main && electron-builder --dir --mac --arm64",
+    "desktop:dist": "npm run build && npm run desktop:build:main && electron-builder --mac --arm64",
+    "test:desktop": "node --test tests/desktop/electron.spec.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^6.0.0",
@@ -27,6 +36,9 @@
     "@types/react": "19.1.8",
     "@types/react-dom": "19.1.6",
     "@vitejs/plugin-react": "^5.2.0",
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "typescript": "5.8.3",
     "vite": "^7.3.8"
   }

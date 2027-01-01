@@ -1,14 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Node, Workspace } from './domain'
+import type { Workspace } from './domain'
 import {
-  hasPositiveTerms,
-  highlight,
   removeQueryToken,
   replaceTokenAtCaret,
   suggestionsFor,
   toggleQueryToken,
   tokenAtCaret,
-  type HighlightPart,
   type Query,
 } from './search'
 import { Icon, type Glyph } from './icons'
@@ -924,85 +921,6 @@ export function SearchControls({
         </div>
       )}
     </div>
-  )
-}
-
-function HighlightParts({ parts, onFilter }: { parts: HighlightPart[]; onFilter?: (token: string) => void }) {
-  return (
-    <>
-      {parts.map((part, index) => {
-        if (!part.hit) {
-          if ((part.kind === 'tag' || part.kind === 'mention') && part.token && onFilter) {
-            return (
-              <button
-                type="button"
-                className="token-filter untagged"
-                data-testid="token-filter"
-                data-token={part.token}
-                key={index}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onFilter(part.token ?? part.text)
-                }}
-              >
-                {part.text}
-              </button>
-            )
-          }
-          return <span key={index}>{part.text}</span>
-        }
-        if ((part.kind === 'tag' || part.kind === 'mention') && part.token && onFilter) {
-          return (
-            <button
-              type="button"
-              className="token-filter"
-              data-testid="token-filter"
-              data-token={part.token}
-              key={index}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={(event) => {
-                event.stopPropagation()
-                onFilter(part.token ?? part.text)
-              }}
-            >
-              <mark>{part.text}</mark>
-            </button>
-          )
-        }
-        return <mark key={index}>{part.text}</mark>
-      })}
-    </>
-  )
-}
-
-type SearchPreviewProps = {
-  node: Node
-  query: Query
-  onFilter?: (token: string) => void
-}
-
-export function SearchPreview({ node, query, onFilter }: SearchPreviewProps) {
-  const textParts = useMemo(() => highlight(node.text.text, query, 'text'), [node.text.text, query])
-  const noteParts = useMemo(() => highlight(node.note.text, query, 'note'), [node.note.text, query])
-  if (!hasPositiveTerms(query)) return null
-  const textHit = textParts.some((part) => part.hit)
-  const noteHit = noteParts.some((part) => part.hit)
-  if (!textHit && !noteHit) return null
-  return (
-    <>
-      {textHit && (
-        <div className="search-preview" data-testid="search-preview" aria-label="Search matches">
-          <HighlightParts parts={textParts} onFilter={onFilter} />
-        </div>
-      )}
-      {noteHit && (
-        <div className="search-preview search-note-preview" data-testid="search-note-preview" aria-label="Note matches">
-          <span className="note-label">Note</span>
-          <HighlightParts parts={noteParts} onFilter={onFilter} />
-        </div>
-      )}
-    </>
   )
 }
 

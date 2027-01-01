@@ -1028,13 +1028,6 @@
   color: transparent;
 }
 
-.row .search-preview {
-  margin: 2px 0 4px;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--wf-text-secondary);
-}
-
 @keyframes wf-picker-in {
   from {
     opacity: 0;

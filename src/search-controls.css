@@ -549,26 +549,6 @@
   color: var(--wf-text-sky);
 }
 
-.search-note-preview {
-  padding-left: 10px;
-  border-left: 2px solid var(--wf-border-primary);
-}
-
-.search-note-preview .note-label {
-  font-size: 11px;
-  color: var(--wf-text-tertiary);
-  margin-right: 6px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-}
-
-.search-preview mark {
-  background: var(--wf-bg-found);
-  color: inherit;
-  border-radius: 2px;
-  padding: 0 1px;
-}
-
 .token-filter {
   display: inline;
   padding: 0;

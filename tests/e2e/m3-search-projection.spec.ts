@@ -23,13 +23,15 @@ test.describe('M3 search projection, tags, mentions and completion visibility', 
     await search.fill('#p2')
     expect((await getVisibleTree(page)).map(row => row.placementId)).toEqual([ids.folder, ids.hit])
     expect((await getVisibleTree(page))[0].collapsed).toBe(true)
-    await expect(nodeRow(page, ids.hit).locator('[data-testid="search-note-preview"] mark')).toHaveText('#p2')
+    await expect(nodeRow(page, ids.hit).locator('[data-testid="note-preview"] .inline-tag.tag-match')).toHaveText('#p2')
+    await expect(page.locator('[data-testid="search-note-preview"]')).toHaveCount(0)
 
     await search.fill('#p1')
     expect(await getVisibleTree(page)).toEqual([])
     await search.fill('#今天')
     expect((await getVisibleTree(page)).map(row => row.placementId)).toEqual([ids.folder, ids.unicode])
-    await expect(nodeRow(page, ids.unicode).locator('.search-preview mark')).toHaveText('#今天')
+    await expect(nodeRow(page, ids.unicode).locator('.rich-preview .inline-tag.tag-match')).toHaveText('#今天')
+    await expect(page.locator('[data-testid="search-preview"]')).toHaveCount(0)
     await search.fill('#今')
     expect(await getVisibleTree(page)).toEqual([])
     await search.fill('@bob')
@@ -127,8 +129,8 @@ test.describe('M3 search projection, tags, mentions and completion visibility', 
     expect((await getVisibleTree(page)).map(row => row.placementId)).toEqual([ids.beta, ids.gamma])
 
     await search.fill('Alpha')
-    await page.locator('[data-testid="token-filter"][data-token="#project"]').click()
-    await expect(search).toHaveValue('Alpha #project')
+    await nodeRow(page, ids.alpha).locator('[data-testid="inline-tag"][data-token="#project"]').click()
+    await expect(search).toHaveValue('Alpha #project ')
     expect((await getVisibleTree(page)).map(row => row.placementId)).toEqual([ids.alpha])
   })
 

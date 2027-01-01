@@ -1,0 +1,71 @@
+appId: com.onelist.app
+productName: OneList
+copyright: Copyright © 2026 OneList
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!node_modules/**/*"
+
+extraResources:
+  - from: bootstrap
+    to: bootstrap
+    filter:
+      - "**/*"
+
+asar: true
+npmRebuild: false
+
+protocols:
+  - name: OneList
+    schemes:
+      - onelist
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+  category: public.app-category.productivity
+  icon: build/icon.icns
+  darkModeSupport: true
+  # Local builds use an ad-hoc signature. Set CSC_LINK/CSC_NAME and replace "-"
+  # with your Developer ID Application identity for distribution + notarization.
+  identity: "-"
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  notarize: false
+  extendInfo:
+    NSHumanReadableCopyright: Copyright © 2026 OneList
+
+dmg:
+  title: OneList ${version}
+  icon: build/icon.icns
+
+win:
+  target:
+    - nsis
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+
+linux:
+  target:
+    - AppImage
+    - deb
+  icon: build/icons
+  category: Office
+  maintainer: OneList
+  synopsis: Local-first infinite outliner
