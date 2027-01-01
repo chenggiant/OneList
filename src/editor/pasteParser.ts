@@ -4,6 +4,7 @@ import { normalizeMarks, safeHref } from './richText.ts'
 export type ParsedPasteItem = {
   text: RichText
   layoutMode: LayoutMode
+  codeLanguage?: string
   completed?: boolean
   indent: number
 }
@@ -244,6 +245,7 @@ function normalizeIndentLevels(rawItems: Array<Omit<ParsedPasteItem, 'indent'> &
     return {
       text: item.text,
       layoutMode: item.layoutMode,
+      ...(item.codeLanguage ? { codeLanguage: item.codeLanguage } : {}),
       ...(item.completed !== undefined ? { completed: item.completed } : {}),
       indent,
     }
@@ -293,9 +295,11 @@ export function parseMarkdownPaste(raw: string): ParsedPasteItem[] {
         i++
       }
       if (i < lines.length) i++ // consume closing fence
+      const fenceLang = fenceMatch[2].trim().split(/\s+/)[0]?.toLowerCase() || undefined
       rawItems.push({
         text: { text: codeLines.join('\n'), marks: [] },
         layoutMode: 'code',
+        ...(fenceLang ? { codeLanguage: fenceLang } : {}),
         spaces,
       })
       continue

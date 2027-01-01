@@ -38,6 +38,7 @@ export type NodeDto = {
   completedAt: string | null
   layoutMode: LayoutMode
   columnWidth: number | null
+  codeLanguage: string | null
   createdAt: string
   updatedAt: string
 }
@@ -134,6 +135,7 @@ interface NodeRow {
   completed_at: string | null
   layout_mode: string
   column_width: number | null
+  code_language: string | null
   created_at: string
   updated_at: string
 }
@@ -287,6 +289,7 @@ export function nodeDto(row: NodeRow): NodeDto {
     completedAt: row.completed_at ?? null,
     layoutMode: row.layout_mode as LayoutMode,
     columnWidth: row.column_width ?? null,
+    codeLanguage: row.code_language ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -603,6 +606,7 @@ const CAPTURE_SETUP: readonly string[] = [
     completed_at TEXT,
     layout_mode TEXT,
     column_width INTEGER,
+    code_language TEXT,
     created_at TEXT,
     updated_at TEXT
   )`,
@@ -663,12 +667,12 @@ const CAPTURE_SETUP: readonly string[] = [
     INSERT OR IGNORE INTO _lt_delta_nodes(id, existed) VALUES (NEW.id, 0);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_nodes_u BEFORE UPDATE ON main.nodes BEGIN
-    INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)
-    VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.created_at, OLD.updated_at);
+    INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at)
+    VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.code_language, OLD.created_at, OLD.updated_at);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_nodes_d BEFORE DELETE ON main.nodes BEGIN
-    INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)
-    VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.created_at, OLD.updated_at);
+    INSERT OR IGNORE INTO _lt_delta_nodes(id, existed, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at)
+    VALUES (OLD.id, 1, OLD.text_json, OLD.note_json, OLD.completed_at, OLD.layout_mode, OLD.column_width, OLD.code_language, OLD.created_at, OLD.updated_at);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_edges_i AFTER INSERT ON main.child_edges BEGIN
     INSERT OR IGNORE INTO _lt_delta_edges(id, existed) VALUES (NEW.id, 0);
@@ -1180,14 +1184,15 @@ export async function applyDelta(
     nodesSection && Array.isArray(nodesSection.upsert) ? (nodesSection.upsert as NodeDto[]) : []
   for (const node of nodeUpserts) {
     await db.run(
-      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(id) DO UPDATE SET ' +
         'text_json = excluded.text_json, ' +
         'note_json = excluded.note_json, ' +
         'completed_at = excluded.completed_at, ' +
         'layout_mode = excluded.layout_mode, ' +
         'column_width = excluded.column_width, ' +
+        'code_language = excluded.code_language, ' +
         'created_at = excluded.created_at, ' +
         'updated_at = excluded.updated_at',
       [
@@ -1197,6 +1202,7 @@ export async function applyDelta(
         node.completedAt ?? null,
         node.layoutMode ?? 'list',
         node.columnWidth ?? null,
+        node.codeLanguage ?? null,
         node.createdAt || timestamp,
         node.updatedAt || timestamp,
       ],
@@ -1424,8 +1430,8 @@ export async function restoreSnapshot(
   const nodes = Array.isArray(data.nodes) ? (data.nodes as NodeDto[]) : []
   for (const node of nodes) {
     await db.run(
-      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         node.id,
         JSON.stringify(node.text),
@@ -1433,6 +1439,7 @@ export async function restoreSnapshot(
         node.completedAt ?? null,
         node.layoutMode ?? 'list',
         node.columnWidth ?? null,
+        node.codeLanguage ?? null,
         node.createdAt || timestamp,
         node.updatedAt || timestamp,
       ],

@@ -117,7 +117,7 @@ export function mirrorQuery(text: string, caret: number) {
 
 export function slashQuery(text: string, caret: number) {
   const prefix = text.slice(0, caret)
-  const match = /(?:^|\s)(\/((?:[a-zA-Z0-9-]+(?: [a-zA-Z0-9-]*)?)?))$/.exec(prefix)
+  const match = /(?:^|\s)(\/((?:[a-zA-Z0-9-]+(?: [a-zA-Z0-9-]*){0,3})?))$/.exec(prefix)
   if (!match) return null
   const raw = match[1]
   const cmd = match[2]
@@ -250,8 +250,13 @@ export function PlainTextEditor({
     }
     publishTrigger(linkQuery(value, caret, existingReferenceRanges), onLinkQuery)
     publishTrigger(mirrorQuery(value, caret), onMirrorQuery)
-    publishTrigger(slashQuery(value, caret), onSlashQuery)
-    publishDateTrigger(value, caret)
+    const activeSlash = slashQuery(value, caret)
+    publishTrigger(activeSlash, onSlashQuery)
+    if (activeSlash) {
+      onDateQuery?.(null)
+    } else {
+      publishDateTrigger(value, caret)
+    }
     onSuggest?.(value, caret)
   }
 

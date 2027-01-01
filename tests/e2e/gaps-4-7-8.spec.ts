@@ -153,7 +153,13 @@ test.describe('Gaps 4, 7, 8, Workflowy Parity Suite', () => {
     await expect(starredSection).toContainText('[SANDBOX] Workflowy Spec Probe')
     await expect(starredSection).toContainText('#p1')
 
+    // Sidebar stays independent of main-canvas zoom: [SANDBOX] starts collapsed in sidebar until expanded manually
     const sidebarTree = page.getByTestId('sidebar-tree')
+    await expect(sidebarTree).not.toContainText('01-Hierarchy')
+    const sandboxSidebarItem = sidebarTree.locator(
+      `[data-testid="sidebar-tree-item"][data-placement-id="${BOOTSTRAP_IDS.placements.sandbox}"]`,
+    )
+    await sandboxSidebarItem.getByTestId('sidebar-tree-toggle').click()
     await expect(sidebarTree).toContainText('01-Hierarchy')
     await expect(sidebarTree).toContainText('05-Mirror Source (Original)')
     const hierarchySidebarItem = sidebarTree.locator(

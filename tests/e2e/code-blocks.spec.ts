@@ -119,4 +119,83 @@ test.describe('Workflowy Code Blocks & Inline Code', () => {
     await page.reload()
     await expect(nodeRow(page, ids.inline).locator('[data-testid="rich-preview"] code.inline-code')).toHaveText('npm test')
   })
+
+  test('code blocks display line numbers, syntax highlighting, persisted language selection, and gutter + whole-block folding', async ({ outlinerPage: page, seedTree }) => {
+    const ids = await seedTree([{ key: 'code', text: '' }])
+    await setCaret(page, ids.code, 0)
+    await page.keyboard.type('```')
+
+    const codeRow = nodeRow(page, ids.code)
+    await expect(codeRow).toHaveAttribute('data-node-type', 'code-block')
+
+    // Type a 5-line TypeScript function
+    await page.keyboard.type('function add(a: number, b: number) {')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('const total = a + b')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('return total')
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('}')
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('add(1, 2)')
+
+    // 1. Line numbers 1..5 render in the gutter
+    await expect(codeRow.getByTestId('code-line-number')).toHaveText(['1', '2', '3', '4', '5'])
+    await expect(codeRow.getByTestId('code-block-line-count')).toHaveText('5 lines')
+
+    // 2. Auto-detected TypeScript syntax tokens render in the highlight overlay
+    await expect(codeRow.getByTestId('code-block-shell')).toHaveAttribute('data-code-language', 'typescript')
+    await expect(codeRow.locator('[data-testid="code-syntax-preview"] .tok-keyword').first()).toHaveText('function')
+    await expect(codeRow.locator('[data-testid="code-syntax-preview"] .tok-type').first()).toHaveText('number')
+
+    // 3. Language selector switches language and persists across reload
+    const langSelect = codeRow.getByTestId('code-block-lang-select')
+    await langSelect.selectOption('javascript')
+    await expect(langSelect).toHaveValue('javascript')
+    await expect(codeRow.getByTestId('code-block-shell')).toHaveAttribute('data-code-language', 'javascript')
+
+    await page.reload()
+    const reloadedRow = nodeRow(page, ids.code)
+    await expect(reloadedRow.getByTestId('code-block-lang-select')).toHaveValue('javascript')
+    await expect(reloadedRow.getByTestId('code-block-shell')).toHaveAttribute('data-code-language', 'javascript')
+    await expect(reloadedRow.getByTestId('code-line-number')).toHaveText(['1', '2', '3', '4', '5'])
+
+    // 4. Gutter region fold collapses lines 2..4 inside `function add(...) { ... }`
+    const gutterFoldBtn = reloadedRow.locator('[data-testid="code-fold-gutter-btn"][data-fold-line="0"]')
+    await expect(gutterFoldBtn).toBeAttached()
+    await gutterFoldBtn.click({ force: true })
+
+    await expect(reloadedRow.getByTestId('code-folded-view')).toBeVisible()
+    await expect(reloadedRow.getByTestId('code-fold-pill')).toContainText('3 lines')
+    // Gutter skips folded lines 2..4, showing lines 1 and 5
+    await expect(reloadedRow.getByTestId('code-line-number')).toHaveText(['1', '5'])
+
+    // Unfold via inline fold pill
+    await reloadedRow.getByTestId('code-fold-pill').click()
+    await expect(reloadedRow.getByTestId('code-folded-view')).toHaveCount(0)
+    await expect(reloadedRow.getByTestId('code-line-number')).toHaveText(['1', '2', '3', '4', '5'])
+
+    // 5. Whole-block fold collapses into a compact summary bar and expands on click
+    await reloadedRow.getByTestId('code-block-fold-toggle').click()
+    await expect(reloadedRow.getByTestId('code-block-shell')).toHaveAttribute('data-code-folded', 'true')
+    const foldedPreview = reloadedRow.getByTestId('code-block-folded-preview')
+    await expect(foldedPreview).toBeVisible()
+    await expect(foldedPreview).toContainText('function add')
+    await expect(foldedPreview).toContainText('+4 lines')
+
+    await foldedPreview.click()
+    await expect(reloadedRow.getByTestId('code-block-shell')).toHaveAttribute('data-code-folded', 'false')
+    await expect(reloadedRow.getByTestId('code-block-folded-preview')).toHaveCount(0)
+
+    // 6. Zooming into the code block renders the full CodeBlockView (not an H1 heading) without the empty-page box
+    await reloadedRow.getByTestId('node-bullet').click()
+    const zoomedCode = page.getByTestId('zoomed-code-block')
+    await expect(zoomedCode).toBeVisible()
+    await expect(zoomedCode.getByTestId('code-line-number')).toHaveText(['1', '2', '3', '4', '5'])
+    await expect(zoomedCode.getByTestId('code-block-lang-select')).toHaveValue('javascript')
+    await expect(page.getByTestId('empty-page-state')).toHaveCount(0)
+    await expect(page.getByTestId('breadcrumb-item').last()).toHaveText('function add(a: number, b: number) {')
+  })
 })

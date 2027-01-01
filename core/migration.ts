@@ -22,6 +22,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   completed_at TEXT NULL,
   layout_mode TEXT NOT NULL DEFAULT 'list',
   column_width INTEGER NULL,
+  code_language TEXT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`,
@@ -249,6 +250,7 @@ async function nodesHasLayoutCheck(db: SqliteDriver): Promise<boolean> {
 async function rebuildNodesWithoutLayoutCheck(db: SqliteDriver): Promise<void> {
   const nodeCols = await getColumns(db, 'nodes')
   const hasColumnWidth = nodeCols.has('column_width')
+  const hasCodeLanguage = nodeCols.has('code_language')
   await db.exec(`CREATE TABLE nodes__migrated (
   id TEXT PRIMARY KEY,
   text_json TEXT NOT NULL DEFAULT '{"text":"","marks":[]}',
@@ -256,13 +258,15 @@ async function rebuildNodesWithoutLayoutCheck(db: SqliteDriver): Promise<void> {
   completed_at TEXT NULL,
   layout_mode TEXT NOT NULL DEFAULT 'list',
   column_width INTEGER NULL,
+  code_language TEXT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`)
   const cwExpr = hasColumnWidth ? 'column_width' : 'NULL'
+  const clExpr = hasCodeLanguage ? 'code_language' : 'NULL'
   await db.exec(
-    `INSERT INTO nodes__migrated(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at) ` +
-      `SELECT id, text_json, note_json, completed_at, layout_mode, ${cwExpr}, created_at, updated_at FROM nodes`,
+    `INSERT INTO nodes__migrated(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at) ` +
+      `SELECT id, text_json, note_json, completed_at, layout_mode, ${cwExpr}, ${clExpr}, created_at, updated_at FROM nodes`,
   )
   await db.exec('DROP TABLE nodes')
   await db.exec('ALTER TABLE nodes__migrated RENAME TO nodes')
@@ -279,6 +283,7 @@ async function isCurrent(db: SqliteDriver): Promise<boolean> {
   if (await nodesHasLayoutCheck(db)) return false
   const nodeCols = await getColumns(db, 'nodes')
   if (!nodeCols.has('column_width')) return false
+  if (!nodeCols.has('code_language')) return false
   const starredCols = await getColumns(db, 'starred_items')
   if (!starredCols.has('rank')) return false
 
@@ -881,6 +886,9 @@ async function migrateBody(db: SqliteDriver): Promise<void> {
     const nodeCols = await getColumns(db, 'nodes')
     if (!nodeCols.has('column_width')) {
       await db.exec('ALTER TABLE nodes ADD COLUMN column_width INTEGER NULL')
+    }
+    if (!nodeCols.has('code_language')) {
+      await db.exec('ALTER TABLE nodes ADD COLUMN code_language TEXT NULL')
     }
     const starredCols = await getColumns(db, 'starred_items')
     if (!starredCols.has('rank')) {

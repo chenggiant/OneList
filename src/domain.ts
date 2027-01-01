@@ -41,6 +41,7 @@ export type Node = {
   completedAt: string | null
   layoutMode: LayoutMode
   columnWidth?: number | null
+  codeLanguage?: string | null
   createdAt?: string
   updatedAt?: string
 }
@@ -58,6 +59,11 @@ export type AppSettings = {
   userInitials?: string
   timeFormat?: '12h' | '24h'
   homeLayoutMode?: 'list' | 'board'
+  calendarEnabled?: 'true' | 'false'
+  calendarRootPlacementId?: string
+  calendarLevels?: string
+  calendarFoundDates?: 'true' | 'false'
+  calendarFriendlyNames?: 'true' | 'false'
 }
 export type Placement = {
   id: PlacementId
@@ -76,8 +82,9 @@ export type ExportFormat = 'opml' | 'markdown' | 'plain' | 'html'
 export type Command =
   | { op: 'splitPlacement'; placementId: PlacementId; offset: number; parentPlacementId: PlacementId; rank: string; newNodeId?: NodeId; newPlacementId?: PlacementId; newLayoutMode?: LayoutMode }
   | { op: 'mergePlacement'; placementId: PlacementId; targetPlacementId: PlacementId; beforeCursor?: Cursor }
-  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText; newNodeId?: NodeId; newPlacementId?: PlacementId; collapsed?: boolean }
-  | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: LayoutMode }
+  | { op: 'createPlacement'; parentPlacementId: PlacementId; rank: string; text?: RichText; newNodeId?: NodeId; newPlacementId?: PlacementId; collapsed?: boolean; layoutMode?: LayoutMode; codeLanguage?: string | null }
+  | { op: 'setLayoutMode'; nodeId: NodeId; layoutMode: LayoutMode; codeLanguage?: string | null }
+  | { op: 'setCodeLanguage'; nodeId: NodeId; codeLanguage: string | null; beforeCursor?: Cursor }
   | { op: 'createMirror'; nodeId: NodeId; parentPlacementId: PlacementId; rank: string }
   | { op: 'detachMirror'; placementId: PlacementId }
   | { op: 'rebuildBacklinks'; nodeId: NodeId }

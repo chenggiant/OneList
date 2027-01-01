@@ -126,6 +126,7 @@ interface NodeRow {
   completed_at: string | null
   layout_mode: string
   column_width: number | null
+  code_language: string | null
   created_at: string
   updated_at: string
 }
@@ -1030,8 +1031,8 @@ export async function cloneNodeSubtree(
     }
     const clonedId = newId()
     await db.run(
-      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, ' +
-        'created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, ' +
+        'created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         clonedId,
         row.text_json,
@@ -1039,6 +1040,7 @@ export async function cloneNodeSubtree(
         row.completed_at,
         row.layout_mode,
         row.column_width,
+        row.code_language ?? null,
         timestamp,
         timestamp,
       ],
@@ -2979,8 +2981,36 @@ async function applySubCommandInCapture(
     if ((await loadNodeDto(db, nodeId)) === null) {
       throw new CoreError(400, 'Unknown node')
     }
-    await db.run('UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?', [
-      layoutMode,
+    if ('codeLanguage' in command) {
+      const lang = typeof command.codeLanguage === 'string' && command.codeLanguage.trim()
+        ? command.codeLanguage.trim().toLowerCase().slice(0, 32)
+        : null
+      await db.run('UPDATE nodes SET layout_mode = ?, code_language = ?, updated_at = ? WHERE id = ?', [
+        layoutMode,
+        lang,
+        nowIso(),
+        nodeId,
+      ])
+    } else {
+      await db.run('UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?', [
+        layoutMode,
+        nowIso(),
+        nodeId,
+      ])
+    }
+    return null
+  }
+  if (op === 'setCodeLanguage') {
+    const nodeId = requireStr(command, 'nodeId')
+    if ((await loadNodeDto(db, nodeId)) === null) {
+      throw new CoreError(400, 'Unknown node')
+    }
+    const rawLang = command.codeLanguage
+    const lang = typeof rawLang === 'string' && rawLang.trim()
+      ? rawLang.trim().toLowerCase().slice(0, 32)
+      : null
+    await db.run('UPDATE nodes SET code_language = ?, updated_at = ? WHERE id = ?', [
+      lang,
       nowIso(),
       nodeId,
     ])
@@ -3073,6 +3103,12 @@ async function applySubCommandInCapture(
     }
     const newNodeId = await validateNewNodeId(db, command.newNodeId)
     const nodeId = await ensureNode(db, newNodeId, document.text, { layoutMode })
+    if (typeof command.codeLanguage === 'string' && command.codeLanguage.trim()) {
+      await db.run('UPDATE nodes SET code_language = ? WHERE id = ?', [
+        command.codeLanguage.trim().toLowerCase().slice(0, 32),
+        nodeId,
+      ])
+    }
     await storeTextDocument(db, nodeId, document)
     const createdPid = await createNodeOccurrence(db, nodeId, parentPid, rank, {
       placementId: typeof command.newPlacementId === 'string' ? command.newPlacementId : null,
@@ -3352,8 +3388,38 @@ export async function executeCommand(
       if (beforeNode === null) {
         throw new CoreError(400, 'Unknown node')
       }
-      await db.run('UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?', [
-        layoutMode as LayoutMode,
+      if ('codeLanguage' in command) {
+        const lang = typeof command.codeLanguage === 'string' && command.codeLanguage.trim()
+          ? command.codeLanguage.trim().toLowerCase().slice(0, 32)
+          : null
+        await db.run('UPDATE nodes SET layout_mode = ?, code_language = ?, updated_at = ? WHERE id = ?', [
+          layoutMode as LayoutMode,
+          lang,
+          nowIso(),
+          nodeId,
+        ])
+      } else {
+        await db.run('UPDATE nodes SET layout_mode = ?, updated_at = ? WHERE id = ?', [
+          layoutMode as LayoutMode,
+          nowIso(),
+          nodeId,
+        ])
+      }
+      const afterNode = await loadNodeDto(db, nodeId)
+      forwardDelta = buildSingleNodeDelta(afterNode)
+      inverseDelta = buildSingleNodeDelta(beforeNode)
+    } else if (op === 'setCodeLanguage') {
+      const nodeId = requireStr(command, 'nodeId')
+      const beforeNode = await loadNodeDto(db, nodeId)
+      if (beforeNode === null) {
+        throw new CoreError(400, 'Unknown node')
+      }
+      const rawLang = command.codeLanguage
+      const lang = typeof rawLang === 'string' && rawLang.trim()
+        ? rawLang.trim().toLowerCase().slice(0, 32)
+        : null
+      await db.run('UPDATE nodes SET code_language = ?, updated_at = ? WHERE id = ?', [
+        lang,
         nowIso(),
         nodeId,
       ])

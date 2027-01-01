@@ -833,6 +833,7 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
         { label: 'Zoom out to parent', keys: `${mac ? mod : alt}${sep},` },
         { label: 'Previous / next sibling page', keys: `${mac ? mod : alt}${sep}${shift}${sep}9 / 0` },
         { label: 'Focus previous / next sibling', keys: `${alt}${sep}${mod}${sep}↑ / ↓` },
+        { label: 'Jump to Today (Calendar)', keys: mac ? 'Ctrl+T' : 'Alt+T' },
         { label: 'Go to Home', keys: `${mod}${sep}'` },
         { label: 'Toggle sidebar', keys: mac ? 'Ctrl+L' : 'Alt+L' },
         { label: 'Star / unstar current page', keys: `${mod}${sep}${shift}${sep}8` },
@@ -1044,6 +1045,10 @@ export type SlashCommandId =
   | 'complete'
   | 'link'
   | 'move'
+  | 'moveToday'
+  | 'moveTomorrow'
+  | 'moveNextWeek'
+  | 'moveDate'
   | 'duplicate'
   | 'template'
   | 'shortcut'
@@ -1163,6 +1168,34 @@ export function slashCommandsFor(query: string, node: Node | undefined): SlashCo
       keywords: ['move', 'reparent', 'send'],
       icon: 'move',
       testId: 'slash-move',
+    },
+    {
+      id: 'moveToday',
+      label: 'Move to today',
+      keywords: ['move to today', 'today', 'calendar', 'schedule'],
+      icon: 'calendarDay',
+      testId: 'slash-move-today',
+    },
+    {
+      id: 'moveTomorrow',
+      label: 'Move to tomorrow',
+      keywords: ['move to tomorrow', 'tomorrow', 'calendar', 'schedule'],
+      icon: 'moon',
+      testId: 'slash-move-tomorrow',
+    },
+    {
+      id: 'moveNextWeek',
+      label: 'Move to next week',
+      keywords: ['move to next week', 'next week', 'calendar', 'schedule'],
+      icon: 'calendar',
+      testId: 'slash-move-next-week',
+    },
+    {
+      id: 'moveDate',
+      label: 'Move to date…',
+      keywords: ['move to date', 'reschedule', 'calendar', 'schedule'],
+      icon: 'calendar',
+      testId: 'slash-move-date',
     },
     {
       id: 'duplicate',
@@ -1545,6 +1578,10 @@ export function MultiSelectMenu({
   onSetLayoutMode,
   onToggleBold,
   onMove,
+  onMoveToday,
+  onMoveTomorrow,
+  onMoveNextWeek,
+  onMoveDate,
   onDuplicate,
   onMirror,
   onExpandAll,
@@ -1562,6 +1599,10 @@ export function MultiSelectMenu({
   onSetLayoutMode?: (mode: LayoutMode) => void
   onToggleBold?: () => void
   onMove?: () => void
+  onMoveToday?: () => void
+  onMoveTomorrow?: () => void
+  onMoveNextWeek?: () => void
+  onMoveDate?: (rect: { left: number; bottom: number }) => void
   onDuplicate?: () => void
   onMirror?: () => void
   onExpandAll?: () => void
@@ -1609,6 +1650,39 @@ export function MultiSelectMenu({
         <button type="button" data-testid="multi-select-move" onClick={onMove}>
           <Icon name="move" size={14} /> Move to…
         </button>
+      )}
+      {(onMoveToday || onMoveTomorrow || onMoveNextWeek || onMoveDate) && (
+        <div className="wf-rm-schedule-row wf-ms-schedule-row" role="group" aria-label="Move selected to calendar date">
+          {onMoveToday && (
+            <button type="button" className="wf-rm-sched-btn" data-testid="multi-select-move-today" title="Move to today" onClick={onMoveToday}>
+              Today
+            </button>
+          )}
+          {onMoveTomorrow && (
+            <button type="button" className="wf-rm-sched-btn" data-testid="multi-select-move-tomorrow" title="Move to tomorrow" onClick={onMoveTomorrow}>
+              Tmrw
+            </button>
+          )}
+          {onMoveNextWeek && (
+            <button type="button" className="wf-rm-sched-btn" data-testid="multi-select-move-next-week" title="Move to next week" onClick={onMoveNextWeek}>
+              Next wk
+            </button>
+          )}
+          {onMoveDate && (
+            <button
+              type="button"
+              className="wf-rm-sched-btn"
+              data-testid="multi-select-move-date"
+              title="Move to date…"
+              onClick={event => {
+                const rect = event.currentTarget.getBoundingClientRect()
+                onMoveDate({ left: rect.left, bottom: rect.bottom })
+              }}
+            >
+              Date…
+            </button>
+          )}
+        </div>
       )}
       {onDuplicate && (
         <button type="button" data-testid="multi-select-duplicate" onClick={onDuplicate}>

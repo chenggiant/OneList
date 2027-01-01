@@ -586,15 +586,14 @@
   border-radius: 4px;
 }
 
-.row:hover .mirror-controls,
-.row:focus-within .mirror-controls,
-.row.menu-open .mirror-controls,
+.row:hover > .line .mirror-controls,
+.row.menu-open > .line .mirror-controls,
+.mirror-controls:focus-within,
 .mirror-controls:has(> button[aria-expanded='true']),
-.row[data-dragging='true'] .mirror-controls,
-.row:hover .drag-handle,
-.row:focus-within .drag-handle,
+.row[data-dragging='true'] > .line .mirror-controls,
+.row:hover > .line .drag-handle,
 .drag-handle:focus-visible,
-.row[data-dragging='true'] .drag-handle {
+.row[data-dragging='true'] > .line .drag-handle {
   opacity: 1;
 }
 

@@ -216,7 +216,7 @@ test.describe('Wave 4, Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts, D
   }) => {
     const ids = await seedTree([
       { key: 'projects', text: 'Projects' },
-      { key: 'inbox', text: 'Inbox' },
+      { key: 'inbox', text: 'Inbox', children: [{ key: 'inboxItem', text: 'Triage mail' }] },
     ])
 
     await page.setViewportSize({ width: 1280, height: 800 })
@@ -236,6 +236,11 @@ test.describe('Wave 4, Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts, D
     await nodeRow(page, ids.inbox).getByTestId('node-bullet').click()
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.inbox)
 
+    // Sidebar stays independent of main-canvas zoom (Inbox is NOT auto-expanded in sidebar)
+    const inboxSidebarRow = page.locator(`[data-testid="sidebar-tree-item"][data-placement-id="${ids.inbox}"]`)
+    await expect(inboxSidebarRow).toHaveAttribute('data-collapsed', 'true')
+    await expect(page.getByTestId('sidebar-tree')).not.toContainText('Triage mail')
+
     const projectsSidebarRow = page.locator(`[data-testid="sidebar-tree-item"][data-placement-id="${ids.projects}"]`)
     await projectsSidebarRow.hover()
     await projectsSidebarRow.getByTestId('sidebar-add-child').click()
@@ -248,6 +253,11 @@ test.describe('Wave 4, Rich Notes, Advanced Search, Sidebar, JumpTo Shortcuts, D
     // Root remained zoomed on Inbox while Launch plan appeared under Projects in sidebar
     await expect(page.getByTestId('outliner-root')).toHaveAttribute('data-root-placement-id', ids.inbox)
     await expect(page.getByTestId('sidebar-tree')).toContainText('Launch plan')
+
+    // Sidebar expand state persists independently across reload
+    await page.reload()
+    await expect(page.getByTestId('sidebar-tree')).toContainText('Launch plan')
+    await expect(page.locator(`[data-testid="sidebar-tree-item"][data-placement-id="${ids.inbox}"]`)).toHaveAttribute('data-collapsed', 'true')
 
     // Escape cancels inline creation without mutating
     await projectsSidebarRow.hover()

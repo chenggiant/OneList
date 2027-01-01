@@ -62,6 +62,7 @@ export const CREATED_ATTR = '_loomtree_created_at'
 export const UPDATED_ATTR = '_loomtree_updated_at'
 export const LAYOUT_ATTR = '_loomtree_layout_mode'
 export const COLUMN_WIDTH_ATTR = '_loomtree_column_width'
+export const CODE_LANGUAGE_ATTR = '_loomtree_code_language'
 export const TEXT_MARKS_ATTR = '_loomtree_text_marks'
 export const NOTE_ATTR = '_loomtree_note'
 export const NOTE_MARKS_ATTR = '_loomtree_note_marks'
@@ -94,6 +95,7 @@ export interface PlanNode {
   completedAt: string | null
   layoutMode: LayoutMode
   columnWidth: number | null
+  codeLanguage?: string | null
   createdAt?: string
   updatedAt?: string
 }
@@ -1308,6 +1310,9 @@ export function parseOpml(
       }
     }
 
+    const rawCodeLang = (attrs[CODE_LANGUAGE_ATTR] ?? attrs.codeLanguage ?? attrs.language ?? '').trim().toLowerCase()
+    const codeLanguage = rawCodeLang ? rawCodeLang.slice(0, 32) : null
+
     const node: PlanNode = {
       id: nodeId,
       text: { text, marks },
@@ -1315,6 +1320,7 @@ export function parseOpml(
       completedAt,
       layoutMode: layout,
       columnWidth,
+      codeLanguage,
     }
     if (createdAt !== undefined) node.createdAt = createdAt
     if (updatedAt !== undefined) node.updatedAt = updatedAt
@@ -1656,7 +1662,7 @@ export function parseMarkdown(
     .replace(/\r/g, '\n')
   const rawLines = normalized.split('\n')
 
-  const parsedItems: Array<[number, RichText, LayoutMode, string | null]> = []
+  const parsedItems: Array<[number, RichText, LayoutMode, string | null, string | null]> = []
   const timestamp = nowIso()
   let idx = 0
   const total = rawLines.length
@@ -1666,6 +1672,7 @@ export function parseMarkdown(
     const fence = MD_FENCE_RE.exec(line)
     if (fence) {
       const indentPrefix = fence[1]
+      const fenceLang = fence[2].trim().split(/\s+/)[0]?.toLowerCase().slice(0, 32) || null
       const width = indentWidth(indentPrefix)
       const codeLines: string[] = []
       idx += 1
@@ -1683,7 +1690,7 @@ export function parseMarkdown(
         }
         idx += 1
       }
-      parsedItems.push([width, { text: codeLines.join('\n'), marks: [] }, 'code', null])
+      parsedItems.push([width, { text: codeLines.join('\n'), marks: [] }, 'code', null, fenceLang])
       continue
     }
 
@@ -1694,7 +1701,7 @@ export function parseMarkdown(
 
     const divider = MD_DIVIDER_RE.exec(line)
     if (divider) {
-      parsedItems.push([indentWidth(divider[1]), { text: '', marks: [] }, 'divider', null])
+      parsedItems.push([indentWidth(divider[1]), { text: '', marks: [] }, 'divider', null, null])
       idx += 1
       continue
     }
@@ -1703,7 +1710,7 @@ export function parseMarkdown(
     if (heading) {
       const level = Math.min(3, heading[2].length)
       const doc = parseMarkdownInline(heading[3].replace(/[ \t]+$/, ''))
-      parsedItems.push([indentWidth(heading[1]), doc, `h${level}` as LayoutMode, null])
+      parsedItems.push([indentWidth(heading[1]), doc, `h${level}` as LayoutMode, null, null])
       idx += 1
       continue
     }
@@ -1712,7 +1719,7 @@ export function parseMarkdown(
     if (todo) {
       const done = todo[2].toLowerCase() === 'x'
       const doc = parseMarkdownInline(todo[3].replace(/[ \t]+$/, ''))
-      parsedItems.push([indentWidth(todo[1]), doc, 'todo', done ? timestamp : null])
+      parsedItems.push([indentWidth(todo[1]), doc, 'todo', done ? timestamp : null, null])
       idx += 1
       continue
     }
@@ -1720,7 +1727,7 @@ export function parseMarkdown(
     const ul = MD_UL_RE.exec(line)
     if (ul) {
       const doc = parseMarkdownInline(ul[2].replace(/[ \t]+$/, ''))
-      parsedItems.push([indentWidth(ul[1]), doc, 'list', null])
+      parsedItems.push([indentWidth(ul[1]), doc, 'list', null, null])
       idx += 1
       continue
     }
@@ -1728,7 +1735,7 @@ export function parseMarkdown(
     const ol = MD_OL_RE.exec(line)
     if (ol) {
       const doc = parseMarkdownInline(ol[2].replace(/[ \t]+$/, ''))
-      parsedItems.push([indentWidth(ol[1]), doc, 'numbered', null])
+      parsedItems.push([indentWidth(ol[1]), doc, 'numbered', null, null])
       idx += 1
       continue
     }
@@ -1736,7 +1743,7 @@ export function parseMarkdown(
     const quote = MD_QUOTE_RE.exec(line)
     if (quote) {
       const doc = parseMarkdownInline(quote[2].replace(/[ \t]+$/, ''))
-      parsedItems.push([indentWidth(quote[1]), doc, 'quote', null])
+      parsedItems.push([indentWidth(quote[1]), doc, 'quote', null, null])
       idx += 1
       continue
     }
@@ -1747,7 +1754,7 @@ export function parseMarkdown(
     }
     const width = indentWidth(line.slice(0, leadLen))
     const doc = parseMarkdownInline(line.slice(leadLen).replace(/[ \t]+$/, ''))
-    parsedItems.push([width, doc, 'paragraph', null])
+    parsedItems.push([width, doc, 'paragraph', null, null])
     idx += 1
   }
 
@@ -1767,7 +1774,7 @@ export function parseMarkdown(
   const edges: PlanEdge[] = []
   const placements: PlanPlacement[] = []
 
-  for (const [rawWidth, doc, layoutMode, completedAt] of parsedItems) {
+  for (const [rawWidth, doc, layoutMode, completedAt, codeLanguage] of parsedItems) {
     const width = rawWidth - minimum
     while (stack.length > 0 && width < stack[stack.length - 1]) {
       stack.pop()
@@ -1802,6 +1809,7 @@ export function parseMarkdown(
       completedAt,
       layoutMode,
       columnWidth: null,
+      codeLanguage,
     })
 
     let childEdgeId: string | null = null
@@ -1853,6 +1861,7 @@ async function loadSnapshotFromDb(db: SqliteDriver): Promise<Workspace> {
     completed_at: string | null
     layout_mode: LayoutMode
     column_width: number | null
+    code_language: string | null
     created_at: string
     updated_at: string
   }>('SELECT * FROM nodes ORDER BY id')
@@ -1864,6 +1873,7 @@ async function loadSnapshotFromDb(db: SqliteDriver): Promise<Workspace> {
     completedAt: row.completed_at,
     layoutMode: row.layout_mode,
     columnWidth: row.column_width,
+    codeLanguage: row.code_language ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }))
@@ -2067,8 +2077,8 @@ export async function insertCleanPlanInDb(
 
   await bulkInsert(
     db,
-    'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)',
-    8,
+    'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at)',
+    9,
     plan.nodes.map((node) => [
       node.id,
       JSON.stringify(node.text),
@@ -2076,6 +2086,7 @@ export async function insertCleanPlanInDb(
       node.completedAt,
       node.layoutMode,
       node.columnWidth ?? null,
+      node.codeLanguage ?? null,
       node.createdAt ?? ts,
       node.updatedAt ?? ts,
     ]),
@@ -2283,8 +2294,8 @@ async function executeImport(
         if (remapped.nodes.length > 0) {
           await bulkInsert(
             db,
-            'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, created_at, updated_at)',
-            8,
+            'INSERT INTO nodes(id, text_json, note_json, completed_at, layout_mode, column_width, code_language, created_at, updated_at)',
+            9,
             remapped.nodes.map((node) => [
               node.id,
               JSON.stringify(node.text),
@@ -2292,6 +2303,7 @@ async function executeImport(
               node.completedAt,
               node.layoutMode,
               node.columnWidth ?? null,
+              node.codeLanguage ?? null,
               node.createdAt ?? timestamp,
               node.updatedAt ?? timestamp,
             ]),
@@ -2802,6 +2814,9 @@ export function formatOpml(
     if (node.columnWidth !== null && node.columnWidth !== undefined) {
       attrs += xmlAttr(COLUMN_WIDTH_ATTR, String(node.columnWidth))
     }
+    if (node.codeLanguage) {
+      attrs += xmlAttr(CODE_LANGUAGE_ATTR, node.codeLanguage)
+    }
     const marks = node.text.marks ?? []
     if (marks.length > 0) {
       attrs += xmlAttr(TEXT_MARKS_ATTR, JSON.stringify(marks))
@@ -2998,7 +3013,8 @@ export function formatMarkdown(data: Workspace, opts: ExportOptions = {}): strin
       const indent = '  '.repeat(depth)
       const rawText = node.text.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
       if (mode === 'code') {
-        lines.push(`${indent}\`\`\``)
+        const lang = node.codeLanguage && node.codeLanguage !== 'auto' && node.codeLanguage !== 'plaintext' ? node.codeLanguage : ''
+        lines.push(`${indent}\`\`\`${lang}`)
         for (const codeLine of rawText.split('\n')) {
           lines.push(`${indent}${codeLine}`)
         }
@@ -3228,7 +3244,10 @@ export function formatHtml(data: Workspace, opts: ExportOptions = {}): string {
         parts.push(`<hr />${noteHtml}${kidsHtml}`)
       } else if (mode === 'code') {
         const escapedCode = escapeHtml(node.text.text, false)
-        parts.push(`<pre><code>${escapedCode}</code></pre>${noteHtml}${kidsHtml}`)
+        const langAttr = node.codeLanguage && node.codeLanguage !== 'auto' && node.codeLanguage !== 'plaintext'
+          ? ` class="language-${escapeHtml(node.codeLanguage, true)}"`
+          : ''
+        parts.push(`<pre><code${langAttr}>${escapedCode}</code></pre>${noteHtml}${kidsHtml}`)
       } else {
         const inline = renderHtmlInline(node.text)
         parts.push(`<p>${inline}</p>${noteHtml}${kidsHtml}`)

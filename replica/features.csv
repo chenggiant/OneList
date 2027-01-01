@@ -19,7 +19,7 @@ Node types (11 modes),node-types,must,yes,yes,list numbered todo h1 h2 h3 paragr
 Dynamic numbered lists,node-types,must,yes,yes,Contiguous run numbering computed per parent and reset by non-numbered siblings
 To-do checkboxes,node-types,must,yes,yes,Explicit todo layoutMode with checkbox distinct from regular bullets in is:todo search
 Headings and paragraphs,node-types,must,yes,yes,H1 H2 H3 and paragraph typography with hover bullets and type-aware Enter and Backspace transitions
-Code blocks,node-types,should,yes,yes,Multi-line monospace code mode with multi-select combine slash revert line-split newline fidelity and search highlight
+Code blocks,node-types,should,yes,yes,Multi-line monospace code mode with line numbers syntax highlighting persisted language picker gutter region and whole-block folding copy button multi-select combine slash revert and search highlight
 Quote blocks and dividers,node-types,should,yes,yes,Quote mode with live Markdown and double-Enter exit plus Divider mode with optional title
 Completion state and visibility,editor,must,yes,yes,Cmd+Enter toggle Cmd+O visibility toggle top-bar check button and hidden-completion toast
 Rich notes and zoomed headers,editor,must,yes,yes,Shift+Enter NoteEditor and EditablePageHeading with formatting SelectionToolbar links tag autocomplete date tags and color triggers
@@ -37,6 +37,7 @@ Search tree pruning and parity,search,must,yes,yes,Read-only projection shared b
 Search operators,search,must,yes,yes,Word-prefix quoted phrase AND OR negation nesting tags is has in text highlight color created changed completed and date operators
 Tags mentions and Tag Manager,search,should,yes,yes,Unicode and emoji tags with non-underlined sigil left color trigger click-to-filter frequency autocomplete and undoable global renameTag modal
 Date tags time and formats,links,should,yes,yes,Date picker with No date HH:mm time 12h and 24h formats custom Date Format weekStart Found Dates and semantic date search
+Plan with Calendar,calendar,should,yes,yes,Daily notes under Calendar root (Year/Month/Week/Day) Today shortcut Ctrl+T/Alt+T horizontal strip mini-calendar dots inline Found Dates /Move to date and Calendar Layout migration
 Internal links and backlinks,links,must,yes,yes,Double-bracket LINK TO picker parent memory bracket-free refs Copy internal link smart URL paste and editable backlinks across text and notes
 Mirrors,mirrors,must,yes,yes,Double-paren MIRROR FROM picker create copy paste detach remove delete-all Shift+Drag MirrorLocationsModal zoomed badge sidebar diamond and multi-select Mirror
 Templates,templates,should,yes,yes,#template tag collapsed New button slash template picker and 6 profile and date variables with one-step undo

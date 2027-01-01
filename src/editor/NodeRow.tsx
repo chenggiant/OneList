@@ -8,7 +8,8 @@ const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navig
 import { EditorSuggestions } from '../SearchControls'
 import { formatDateRange, type TimeFormat } from '../dates'
 import { referenceTitle, type FormatKind } from './richText'
-import { CodeSearchPreview, RichPreview } from './RichPreview'
+import { RichPreview } from './RichPreview'
+import { CodeBlockView } from './CodeBlockView'
 import { PlainTextEditor, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './PlainTextEditor'
 import { NoteEditor } from './NoteEditor'
 import { AttachmentsView } from './AttachmentsView'
@@ -88,9 +89,12 @@ type Props = {
   onToggleLayout: (row: Row) => void
   onToggleCodeBlock: (row: Row) => void
   onSetLayoutMode?: (row: Row, mode: LayoutMode) => void
+  onChangeCodeLanguage?: (nodeId: NodeId, codeLanguage: string | null) => void
   onRequestDatePicker?: (row: Row) => void
   onAddNote: (row: Row) => void
   onOpenMovePicker: (row: Row) => void
+  onMoveToDateQuick?: (row: Row, kind: 'today' | 'tomorrow' | 'next-week') => void
+  onOpenMoveToDatePicker?: (row: Row, rect: { left: number; bottom: number }) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   onUploadFileRequest: (nodeId: NodeId) => void
   onDropFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
@@ -225,7 +229,8 @@ function propsEqual(prev: Props, next: Props): boolean {
   if (!samePlacement(prev.row.placement, next.row.placement) || prev.row.depth !== next.row.depth) return false
   if (prev.row.node.id !== next.row.node.id
     || prev.row.node.completedAt !== next.row.node.completedAt
-    || prev.row.node.layoutMode !== next.row.node.layoutMode) return false
+    || prev.row.node.layoutMode !== next.row.node.layoutMode
+    || prev.row.node.codeLanguage !== next.row.node.codeLanguage) return false
   if (!sameRichText(prev.displayDoc, next.displayDoc) || !sameRichText(prev.row.node.note, next.row.node.note)) return false
   if (!sameReferenceTitles(prev.displayDoc, prev.nodes, next.displayDoc, next.nodes)) return false
   if (prev.hasChildren !== next.hasChildren
@@ -259,9 +264,12 @@ function propsEqual(prev: Props, next: Props): boolean {
     && prev.onToggleLayout === next.onToggleLayout
     && prev.onToggleCodeBlock === next.onToggleCodeBlock
     && prev.onSetLayoutMode === next.onSetLayoutMode
+    && prev.onChangeCodeLanguage === next.onChangeCodeLanguage
     && prev.onRequestDatePicker === next.onRequestDatePicker
     && prev.onAddNote === next.onAddNote
     && prev.onOpenMovePicker === next.onOpenMovePicker
+    && prev.onMoveToDateQuick === next.onMoveToDateQuick
+    && prev.onOpenMoveToDatePicker === next.onOpenMoveToDatePicker
     && prev.onBulletPointerDown === next.onBulletPointerDown
     && prev.onUploadFileRequest === next.onUploadFileRequest
     && prev.onDropFiles === next.onDropFiles
@@ -358,9 +366,12 @@ export const NodeRow = memo(function NodeRow({
   onToggleLayout,
   onToggleCodeBlock,
   onSetLayoutMode,
+  onChangeCodeLanguage,
   onRequestDatePicker,
   onAddNote,
   onOpenMovePicker,
+  onMoveToDateQuick,
+  onOpenMoveToDatePicker,
   onBulletPointerDown,
   onUploadFileRequest,
   onDropFiles,
@@ -445,7 +456,6 @@ export const NodeRow = memo(function NodeRow({
     : (layoutMode !== 'list' && layoutMode !== 'board' ? layoutMode : undefined)
   const existingDateRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'date' }> => m.kind === 'date')
   const existingReferenceRanges = node.text.marks.filter((m): m is Extract<Mark, { kind: 'reference' }> => m.kind === 'reference')
-  const hasCodeSearchHighlight = isCodeBlock && searchHit && searchQuery.text.length > 0
   const hasPreview = !isCodeBlock && (displayDoc.marks.length > 0 || (searchHit && searchQuery.text.length > 0))
   const hasBracketedReference = !isCodeBlock && displayDoc.marks.some(mark => {
     if (mark.kind === 'reference') {
@@ -787,61 +797,82 @@ export const NodeRow = memo(function NodeRow({
               className={'editor' + (hasPreview ? ' has-preview' : '') + (hasBracketedReference ? ' has-reference' : '') + (isCodeBlock ? ' code-block' : '') + (node.text.text.length === 0 ? ' is-empty' : '')}
               data-placeholder={chrome.placeholder}
             >
-              <PlainTextEditor
-                placementId={placement.id}
-                nodeId={node.id}
-                text={node.text.text}
-                isCodeBlock={isCodeBlock}
-                existingDateRanges={existingDateRanges}
-                existingReferenceRanges={existingReferenceRanges}
-                onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
-                onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
-                onLinkQuery={onLinkQuery}
-                onMirrorQuery={onMirrorQuery}
-                onSlashQuery={onSlashQuery}
-                onDateQuery={onDateQuery}
-                onPasteFiles={files => onPasteFiles(node.id, files)}
-                onPasteClipboard={onPasteClipboard ? (clipboard, sel) => onPasteClipboard(placement.id, node, clipboard, sel) : undefined}
-                onPasteStructured={onPasteStructured ? (items) => onPasteStructured(placement.id, node, items) : undefined}
-                onPasteLines={lines => onPasteLines(placement.id, node, lines)}
-                onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
-                onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
-                onBlur={() => onTextBlur(placement.id)}
-              />
-              {isCodeBlock && (
-                <button
-                  type="button"
-                  className="code-block-copy"
-                  data-testid="code-block-copy"
-                  aria-label="Copy code"
-                  title="Copy code"
-                  onMouseDown={event => event.preventDefault()}
-                  onClick={handleCopyCode}
-                >
-                  {copiedCode ? 'Copied' : 'Copy'}
-                </button>
-              )}
-              {hasCodeSearchHighlight && (
-                <CodeSearchPreview text={node.text.text} searchQuery={searchQuery} />
-              )}
-              {hasPreview && (
-                <RichPreview
-                  doc={displayDoc}
-                  nodes={nodes}
-                  placementByNode={placementByNode}
-                  tagColors={tagColors}
-                  searchQuery={searchHit ? searchQuery : undefined}
-                  dateFormat={dateFormat}
-                  timeFormat={timeFormat}
-                  onNavigate={onNavigate}
-                  onNavigateDeepLink={onNavigateDeepLink}
-                  onToggleTag={onToggleTag}
-                  onOpenTagColor={onOpenTagColor}
-                  onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
-                  onSearchDate={onSearchDate}
-                  onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
-                  onOpenLinkPopover={onOpenLinkPopover ? (mark, rect) => onOpenLinkPopover(placement.id, node.id, mark, rect) : undefined}
+              {isCodeBlock ? (
+                <CodeBlockView
+                  text={node.text.text}
+                  codeLanguage={node.codeLanguage}
+                  searchQuery={searchQuery}
+                  searchHit={searchHit}
+                  copied={copiedCode}
+                  onCopy={handleCopyCode}
+                  onChangeLanguage={onChangeCodeLanguage ? lang => onChangeCodeLanguage(node.id, lang) : undefined}
+                  editorElement={
+                    <PlainTextEditor
+                      placementId={placement.id}
+                      nodeId={node.id}
+                      text={node.text.text}
+                      isCodeBlock={true}
+                      existingDateRanges={existingDateRanges}
+                      existingReferenceRanges={existingReferenceRanges}
+                      onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
+                      onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
+                      onLinkQuery={onLinkQuery}
+                      onMirrorQuery={onMirrorQuery}
+                      onSlashQuery={onSlashQuery}
+                      onDateQuery={onDateQuery}
+                      onPasteFiles={files => onPasteFiles(node.id, files)}
+                      onPasteClipboard={onPasteClipboard ? (clipboard, sel) => onPasteClipboard(placement.id, node, clipboard, sel) : undefined}
+                      onPasteStructured={onPasteStructured ? (items) => onPasteStructured(placement.id, node, items) : undefined}
+                      onPasteLines={lines => onPasteLines(placement.id, node, lines)}
+                      onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
+                      onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
+                      onBlur={() => onTextBlur(placement.id)}
+                    />
+                  }
                 />
+              ) : (
+                <>
+                  <PlainTextEditor
+                    placementId={placement.id}
+                    nodeId={node.id}
+                    text={node.text.text}
+                    isCodeBlock={false}
+                    existingDateRanges={existingDateRanges}
+                    existingReferenceRanges={existingReferenceRanges}
+                    onInput={(value, before, after) => onTextInput(placement.id, node, value, before, after)}
+                    onKeyDown={(event, composing, currentText) => onTextKeyDown(event, row, composing, currentText)}
+                    onLinkQuery={onLinkQuery}
+                    onMirrorQuery={onMirrorQuery}
+                    onSlashQuery={onSlashQuery}
+                    onDateQuery={onDateQuery}
+                    onPasteFiles={files => onPasteFiles(node.id, files)}
+                    onPasteClipboard={onPasteClipboard ? (clipboard, sel) => onPasteClipboard(placement.id, node, clipboard, sel) : undefined}
+                    onPasteStructured={onPasteStructured ? (items) => onPasteStructured(placement.id, node, items) : undefined}
+                    onPasteLines={lines => onPasteLines(placement.id, node, lines)}
+                    onPasteText={(value, sel) => onPasteText(placement.id, node, value, sel)}
+                    onSuggest={(text, caret) => onSuggest(placement.id, text, caret)}
+                    onBlur={() => onTextBlur(placement.id)}
+                  />
+                  {hasPreview && (
+                    <RichPreview
+                      doc={displayDoc}
+                      nodes={nodes}
+                      placementByNode={placementByNode}
+                      tagColors={tagColors}
+                      searchQuery={searchHit ? searchQuery : undefined}
+                      dateFormat={dateFormat}
+                      timeFormat={timeFormat}
+                      onNavigate={onNavigate}
+                      onNavigateDeepLink={onNavigateDeepLink}
+                      onToggleTag={onToggleTag}
+                      onOpenTagColor={onOpenTagColor}
+                      onEditDate={(mark, rect) => onEditDate(placement.id, node.id, mark, rect)}
+                      onSearchDate={onSearchDate}
+                      onRemoveDate={mark => onRemoveDate(placement.id, node.id, mark)}
+                      onOpenLinkPopover={onOpenLinkPopover ? (mark, rect) => onOpenLinkPopover(placement.id, node.id, mark, rect) : undefined}
+                    />
+                  )}
+                </>
               )}
             </div>
             {isDivider && (
@@ -1026,6 +1057,64 @@ export const NodeRow = memo(function NodeRow({
             <span>File</span>
           </button>
         </div>
+        {(onMoveToDateQuick || onOpenMoveToDatePicker) && (
+          <>
+            <div className="wf-rm-section-label">Move to calendar</div>
+            <div className="wf-rm-schedule-row" role="group" aria-label="Move to calendar date">
+              {onMoveToDateQuick && (
+                <>
+                  <button
+                    type="button"
+                    className="wf-rm-sched-btn"
+                    data-testid="row-menu-move-today"
+                    onClick={() => {
+                      onToggleMirrorMenu(placement.id)
+                      onMoveToDateQuick(row, 'today')
+                    }}
+                  >
+                    Today
+                  </button>
+                  <button
+                    type="button"
+                    className="wf-rm-sched-btn"
+                    data-testid="row-menu-move-tomorrow"
+                    onClick={() => {
+                      onToggleMirrorMenu(placement.id)
+                      onMoveToDateQuick(row, 'tomorrow')
+                    }}
+                  >
+                    Tmrw
+                  </button>
+                  <button
+                    type="button"
+                    className="wf-rm-sched-btn"
+                    data-testid="row-menu-move-next-week"
+                    onClick={() => {
+                      onToggleMirrorMenu(placement.id)
+                      onMoveToDateQuick(row, 'next-week')
+                    }}
+                  >
+                    Next wk
+                  </button>
+                </>
+              )}
+              {onOpenMoveToDatePicker && (
+                <button
+                  type="button"
+                  className="wf-rm-sched-btn"
+                  data-testid="row-menu-move-date"
+                  onClick={event => {
+                    const rect = event.currentTarget.getBoundingClientRect()
+                    onToggleMirrorMenu(placement.id)
+                    onOpenMoveToDatePicker(row, { left: rect.left, bottom: rect.bottom })
+                  }}
+                >
+                  Date…
+                </button>
+              )}
+            </div>
+          </>
+        )}
         <div className="wf-rm-section-label">Turn into</div>
         <div className="wf-rm-turn-into-grid" role="group" aria-label="Turn into">
           <button

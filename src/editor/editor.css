@@ -549,96 +549,6 @@
   color: #b91c4a;
 }
 
-.row .editor.code-block {
-  margin: 2px 0 4px;
-  background: #f6f7f9;
-  border: 1px solid var(--wf-border-secondary);
-  border-radius: 6px;
-  padding: 10px 56px 10px 12px;
-}
-
-.row .editor.code-block:focus-within {
-  border-color: var(--wf-text-tint);
-  box-shadow: 0 0 0 2px rgba(0, 122, 184, 0.16);
-}
-
-.row .editor.code-block > .plain-content {
-  position: relative;
-  z-index: 1;
-  font-family: var(--wf-font-mono);
-  font-size: 13.5px;
-  line-height: 21px;
-  min-height: 21px;
-  font-weight: 400;
-  letter-spacing: 0;
-  color: var(--wf-text-primary);
-  background: transparent;
-  tab-size: 2;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-}
-
-.row .editor.code-block > .code-search-preview {
-  grid-area: 1 / 1;
-  position: relative;
-  z-index: 0;
-  font-family: var(--wf-font-mono);
-  font-size: 13.5px;
-  line-height: 21px;
-  min-height: 21px;
-  font-weight: 400;
-  letter-spacing: 0;
-  tab-size: 2;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  color: transparent;
-  pointer-events: none;
-  user-select: none;
-}
-
-.row .editor.code-block > .code-search-preview mark.wf-inline-match {
-  background: var(--wf-bg-found);
-  color: transparent;
-  border-radius: 2px;
-}
-
-:root[data-theme='dark'] .row .editor.code-block {
-  background: var(--wf-bg-secondary);
-}
-
-.row .editor.code-block .code-block-copy {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  font-size: 11px;
-  line-height: 16px;
-  font-family: var(--wf-font-family);
-  color: var(--wf-text-tertiary);
-  background: var(--wf-bg-primary);
-  border: 1px solid var(--wf-border-secondary);
-  opacity: 0;
-  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
-}
-
-.row .editor.code-block:hover .code-block-copy,
-.row .editor.code-block:focus-within .code-block-copy,
-.row .editor.code-block .code-block-copy:focus {
-  opacity: 1;
-}
-
-.row .editor.code-block .code-block-copy:hover {
-  background: var(--wf-gray-200);
-  color: var(--wf-text-primary);
-}
-
-@media (hover: none) {
-  .row .editor.code-block .code-block-copy {
-    opacity: 1;
-  }
-}
-
 .row.code-block-row .line {
   align-items: flex-start;
 }
@@ -651,8 +561,7 @@
   margin-top: 8px;
 }
 
-.row.done .editor > .rich-preview,
-.row.done .editor.code-block > .plain-content {
+.row.done .editor > .rich-preview {
   text-decoration: line-through;
 }
 

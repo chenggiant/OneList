@@ -138,7 +138,7 @@ LoomTree supports 11 `layoutMode` values:
 | `paragraph` | `Opt+Cmd+4` | `/paragraph` | None | Body paragraph with hover bullet |
 | `quote` | `Opt+Cmd+7` | `/quote` | `> ` | Left-bordered blockquote; double `Enter` exits |
 | `divider` | None | `/divider` | `---` | Horizontal rule with optional title |
-| `code` | `Opt+Cmd+6` | `/code` | Triple backticks | Monospace block preserving newlines, search highlights, multi-select combine, and slash revert line-split |
+| `code` | `Opt+Cmd+6` | `/code` | Triple backticks | Monospace block with line numbers, syntax highlighting (`Auto` + 16 languages persisted via `codeLanguage`), gutter region & whole-block folding, header Copy button, search highlights, multi-select combine, and slash revert line-split |
 | `board` | None | `/board` | None | Kanban board projection |
 
 Typing `/` at the start of a line or after whitespace opens the filterable slash menu (24 commands): `/complete`, `/bullet`, `/numbered`, `/todo`, `/h1`, `/h2`, `/h3`, `/paragraph`, `/quote`, `/divider`, `/link`, `/move`, `/duplicate`, `/template`, `/shortcut`, `/sort`, `/board`, `/code`, `/date`, `/note`, `/upload`, `/mirror`, `/tags`, and `/delete`.
@@ -210,6 +210,16 @@ Every operator accepts a leading `-` for negation. The filter popover groups **S
 - **Found Dates** lists live dated nodes fetched from `GET /api/dates/found`.
 - Inline date phrases support autocomplete and accept on `Enter`. Date tags also work inside `NoteEditor`.
 - `Alt+Click` filters search to that date. `Cmd+Click` (macOS) or `Ctrl+Click` / `Alt+Click` (other OS) removes the date tag.
+
+### Plan with Calendar (Daily Notes)
+
+- A dedicated `📆 Calendar` root node organizes daily notes chronologically (default **Year → Month → Day**, configurable via **Calendar Layout** with **Year**, **Month**, and **Week** checkboxes plus migration of loose dated bullets moved under `📆 Calendar`).
+- Jump directly to **Today** via the top bar calendar icon (`calendar-today-button`), the pinned left sidebar **Today** button (`sidebar-today-button`, which also accepts dragged items), or `Ctrl+T` (macOS) / `Alt+T` (Windows/Linux).
+- Zoomed calendar pages show `CalendarBar` with previous/next arrows, a mini-calendar popover (`Type date` jump input, `Today` / `Tomorrow` / `Next week` shortcuts, month grid, **Found Dates** toggle, **Friendly day names** toggle, and **Calendar Layout** entry), and a scrollable horizontal day/month strip supporting drag-and-drop onto any day pill.
+- **Friendly day names** prepends `Today,`, `Tomorrow,`, or `Yesterday,` beside the zoomed date pill heading.
+- **Dots on the Calendar** mark days whose Calendar node contains child bullets or was opened while containing Found Dates.
+- **Found Dates** renders a collapsible section below a daily note's `+` button, grouping externally date-tagged bullets by parent breadcrumb with one-click **Move here** and drag-and-drop into the daily note or day strip.
+- Move single or multi-selected bullets into any calendar day via `/Move to today`, `/Move to tomorrow`, `/Move to next week`, `/Move to date…` (slash menu, 3-dots menu, or multi-select menu) with a confirmation toast offering **View** and **Undo**.
 
 ### Internal links, backlinks, and deep links
 

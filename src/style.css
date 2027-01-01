@@ -600,12 +600,12 @@ aside.wf-sidebar {
 }
 
 .wf-sidebar-arrow.leaf {
-  opacity: 0.15;
+  opacity: 0;
   cursor: default;
 }
 
 .wf-sidebar-node:hover .wf-sidebar-arrow.leaf {
-  opacity: 0.45;
+  opacity: 0;
 }
 
 .wf-sidebar-arrow.parent {
@@ -1330,6 +1330,7 @@ h1.wf-page-title[contenteditable='true']:focus,
   height: var(--wf-body-line-height);
   display: flex;
   align-items: center;
+  padding-left: 4px;
   padding-right: 3px;
 }
 
@@ -1340,15 +1341,30 @@ h1.wf-page-title[contenteditable='true']:focus,
   width: 20px;
   height: var(--wf-body-line-height);
   padding: 0;
-  color: var(--wf-text-quinary);
+  color: var(--wf-text-tertiary);
   background: transparent;
   border-radius: 4px;
   flex: none;
+  opacity: 0;
+  transition: opacity 160ms ease, color 160ms ease;
 }
 
-button.expand:hover {
+.row:hover > .line .expand,
+.row.menu-open > .line .expand,
+button.expand:focus-visible {
+  opacity: 1;
+}
+
+button.expand:hover,
+button.expand:focus-visible {
   color: var(--wf-text-quaternary);
   background: transparent;
+}
+
+@media (hover: none) {
+  .expand {
+    opacity: 0.55;
+  }
 }
 
 .wf-triangle {
@@ -1386,11 +1402,16 @@ button.expand:hover {
 
 .row.folded > .line > .dot .bullet-halo,
 .row.mirrored > .line > .dot .bullet-halo {
+  background-color: #dce0e2;
+}
+
+:root[data-theme='dark'] .row.folded > .line > .dot .bullet-halo,
+:root[data-theme='dark'] .row.mirrored > .line > .dot .bullet-halo {
   background-color: var(--wf-gray-300);
 }
 
 .dot:hover .bullet-halo {
-  background-color: #bbc0c2;
+  background-color: #bbbec0;
 }
 
 .row.done > .line > .dot {

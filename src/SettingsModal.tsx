@@ -35,6 +35,9 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
   const timeFormat = settings.timeFormat ?? '24h'
   const weekStart = settings.weekStart ?? 'sunday'
   const imageThumbSize = settings.imageThumbnailSize ?? settings.imageThumbSize ?? 'big'
+  const calendarEnabled = settings.calendarEnabled !== 'false'
+  const calendarFoundDates = settings.calendarFoundDates !== 'false'
+  const calendarFriendlyNames = settings.calendarFriendlyNames !== 'false'
 
   return (
     <ModalFrame
@@ -181,6 +184,45 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
                 <option value="sunday">Sunday</option>
                 <option value="monday">Monday</option>
               </select>
+            </label>
+          </div>
+        </section>
+
+        <section className="wf-settings-group" aria-labelledby="settings-calendar-label">
+          <div className="wf-settings-label-row">
+            <span id="settings-calendar-label" className="wf-settings-label">Calendar</span>
+            <span className="wf-settings-desc">Plan, journal, and take daily notes with a Calendar node and Today button.</span>
+          </div>
+          <div className="wf-settings-checks">
+            <label className="wf-settings-check-row" htmlFor="setting-calendar-enabled">
+              <span>Enable Calendar &amp; Today button</span>
+              <input
+                id="setting-calendar-enabled"
+                type="checkbox"
+                data-testid="setting-calendar-enabled"
+                checked={calendarEnabled}
+                onChange={(event) => onUpdate({ calendarEnabled: event.target.checked ? 'true' : 'false' })}
+              />
+            </label>
+            <label className="wf-settings-check-row" htmlFor="setting-calendar-found-dates">
+              <span>Show Found Dates inside daily notes</span>
+              <input
+                id="setting-calendar-found-dates"
+                type="checkbox"
+                data-testid="setting-calendar-found-dates"
+                checked={calendarFoundDates}
+                onChange={(event) => onUpdate({ calendarFoundDates: event.target.checked ? 'true' : 'false' })}
+              />
+            </label>
+            <label className="wf-settings-check-row" htmlFor="setting-calendar-friendly-names">
+              <span>Friendly day names (Yesterday, Today, Tomorrow)</span>
+              <input
+                id="setting-calendar-friendly-names"
+                type="checkbox"
+                data-testid="setting-calendar-friendly-names"
+                checked={calendarFriendlyNames}
+                onChange={(event) => onUpdate({ calendarFriendlyNames: event.target.checked ? 'true' : 'false' })}
+              />
             </label>
           </div>
         </section>

@@ -90,6 +90,9 @@ export const SETTING_ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
   sidebarOpen: new Set(['true', 'false']),
   timeFormat: new Set(['12h', '24h']),
   homeLayoutMode: new Set(['list', 'board']),
+  calendarEnabled: new Set(['true', 'false']),
+  calendarFoundDates: new Set(['true', 'false']),
+  calendarFriendlyNames: new Set(['true', 'false']),
 }
 
 export const SETTING_STRINGS: ReadonlySet<string> = new Set([
@@ -97,6 +100,8 @@ export const SETTING_STRINGS: ReadonlySet<string> = new Set([
   'userName',
   'userEmail',
   'userInitials',
+  'calendarRootPlacementId',
+  'calendarLevels',
 ])
 
 export const ALLOWED_SETTING_KEYS: ReadonlySet<string> = new Set([
@@ -202,6 +207,7 @@ interface NodeRow {
   completed_at: string | null
   layout_mode: string
   column_width: number | null
+  code_language: string | null
   created_at: string
   updated_at: string
 }
@@ -1572,6 +1578,7 @@ export async function searchWorkspace(
     completedAt: row.completed_at,
     layoutMode: (row.layout_mode || 'list') as LayoutMode,
     columnWidth: row.column_width ?? null,
+    codeLanguage: row.code_language ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }))

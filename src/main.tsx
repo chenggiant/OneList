@@ -56,9 +56,29 @@ import { SelectionToolbar, type ToolbarSelection, type ToolbarSelectionTarget } 
 import { InternalLinkPicker, linkCandidates, pickerItemCount } from './editor/InternalLinkPicker'
 import { BacklinksPanel } from './editor/BacklinksPanel'
 import { ImageLightbox } from './editor/AttachmentsView'
-import { DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, formatIsoDate, type TimeFormat, type WeekStart } from './dates'
+import { DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, formatDateWithPattern, formatIsoDate, type TimeFormat, type WeekStart } from './dates'
+import {
+  buildCalendarMigrationPlan,
+  buildEnsureCalendarDayPlan,
+  computeCalendarDotDates,
+  findCalendarFoundDates,
+  findCalendarRoot,
+  getCalendarContext,
+  parseCalendarLevels,
+  resolveCalendarQuickDate,
+  serializeCalendarLevels,
+  type CalendarLayoutConfig,
+} from './calendar'
+import {
+  CALENDAR_DRAG_MIME,
+  CalendarBar,
+  CalendarFoundDatesPanel,
+  CalendarLayoutModal,
+  MoveToDatePopover,
+} from './editor/CalendarBar'
 import { activeColorInRange, applyInlineMarkdownTrigger, applyInternalLink, applyLink, applyTextEdit, diffText, hasActiveFormat, insertDateMark, insertExternalLink, insertReference, mergeRichText, normalizeMarks, parseExternalUrl, parseInternalLinkTarget, reconcileExternalLinks, reconcileReferences, reformatDocDates, removeDateMark, replaceDateMark, replaceLinkLabel, safeHref, setFormat, setTextColor, splitRichText, toggleFormat, type FormatKind } from './editor/richText'
 import { renderInlineRichText, RichPreview } from './editor/RichPreview'
+import { CodeBlockView } from './editor/CodeBlockView'
 import { TypingGroupTracker } from './editor/typing'
 import { linkQuery, mirrorQuery, slashQuery, syncPlainContentDom, type DateQueryState, type LinkQueryState, type MirrorQueryState, type ParsedPasteItem, type PastedLine, type SlashQueryState } from './editor/PlainTextEditor'
 import { DatePickerPopover, DateSuggestionPopup } from './editor/DatePicker'
@@ -100,8 +120,44 @@ const EMPTY_BACKLINKS: readonly BacklinkEntry[] = []
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 const LAST_LINK_PARENT_KEY = 'onelist:lastLinkParent'
 const LAST_HIGHLIGHT_COLOR_KEY = 'onelist:lastHighlightColor'
+const SIDEBAR_EXPANDED_KEY = 'onelist:sidebarExpanded'
+const SIDEBAR_HOME_OPEN_KEY = 'onelist:sidebarHomeOpen'
+const SIDEBAR_STARRED_OPEN_KEY = 'onelist:sidebarStarredOpen'
 const MIRROR_CLIPBOARD_PREFIX = 'onelist-mirror://'
 const MIRROR_SESSION_KEY = 'onelist:copiedMirror'
+
+function loadSidebarExpanded(): Set<PlacementId> {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_EXPANDED_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is PlacementId => typeof v === 'string' && v.length > 0))
+    }
+  } catch { /* ignore */ }
+  return new Set()
+}
+
+function saveSidebarExpanded(ids: ReadonlySet<PlacementId>) {
+  try {
+    window.localStorage.setItem(SIDEBAR_EXPANDED_KEY, JSON.stringify([...ids]))
+  } catch { /* ignore */ }
+}
+
+function loadSidebarBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+  } catch { /* ignore */ }
+  return fallback
+}
+
+function saveSidebarBool(key: string, value: boolean) {
+  try {
+    window.localStorage.setItem(key, value ? 'true' : 'false')
+  } catch { /* ignore */ }
+}
 
 function currentLocalDateTime(): { localDate: string; localTime: string } {
   const now = new Date()
@@ -283,7 +339,8 @@ function syncUrlQuery(next: string) {
 type PendingField = { version: number; doc: RichText }
 type PendingLayout = { version: number; value: LayoutMode }
 type PendingColumnWidth = { version: number; value: number | null }
-type PendingNode = { text?: PendingField; note?: PendingField; layoutMode?: PendingLayout; columnWidth?: PendingColumnWidth }
+type PendingCodeLanguage = { version: number; value: string | null }
+type PendingNode = { text?: PendingField; note?: PendingField; layoutMode?: PendingLayout; columnWidth?: PendingColumnWidth; codeLanguage?: PendingCodeLanguage }
 type PendingMap = Record<string, PendingNode>
 type PendingFocus = { placementId: PlacementId; start?: number; end?: number; target: 'content' | 'note'; paneId?: string }
 type PickerState = Omit<LinkQueryState, 'placementId' | 'nodeId'> & {
@@ -363,6 +420,7 @@ type QueueMeta = {
   splitPlacementId?: PlacementId
   refreshMeta?: boolean
   focusFirstCreated?: boolean
+  onDone?: (nextWorkspace: Workspace) => void
 }
 type OptimisticSplit = {
   newPlacementId: PlacementId
@@ -401,9 +459,12 @@ type RowHandlers = {
   onToggleLayout: (row: Row) => void
   onToggleCodeBlock: (row: Row) => void
   onSetLayoutMode: (row: Row, mode: LayoutMode) => void
+  onChangeCodeLanguage: (nodeId: NodeId, codeLanguage: string | null) => void
   onRequestDatePicker: (row: Row) => void
   onAddNote: (row: Row) => void
   onOpenMovePicker: (row: Row) => void
+  onMoveToDateQuick: (row: Row, kind: 'today' | 'tomorrow' | 'next-week') => void
+  onOpenMoveToDatePicker: (row: Row, rect: { left: number; bottom: number }) => void
   onBulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   onUploadFileRequest: (nodeId: NodeId) => void
   onDropFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
@@ -489,10 +550,13 @@ type AppActions = {
   toggleLayoutRow: (row: Row) => void
   toggleCodeBlockRow: (row: Row) => void
   setRowLayoutMode: (row: Row, mode: LayoutMode) => void
+  setCodeLanguage: (nodeId: NodeId, codeLanguage: string | null) => void
   openDatePickerForRow: (row: Row) => void
   addNoteRow: (row: Row) => void
   openMovePicker: (row: Row) => void
   openMovePickerForFocused: () => void
+  moveToDateQuick: (row: Row, kind: 'today' | 'tomorrow' | 'next-week') => void
+  openMoveToDatePicker: (row: Row, rect: { left: number; bottom: number }) => void
   bulletPointerDown: (event: ReactPointerEvent<HTMLAnchorElement>, placementId: PlacementId) => void
   uploadFileRequest: (nodeId: NodeId) => void
   uploadFiles: (nodeId: NodeId, files: File[], position?: 'before' | 'inside' | 'after', placementId?: PlacementId) => void
@@ -570,6 +634,7 @@ type AppActions = {
   toggleShowCompleted: () => void
   toggleStarPage: () => void
   toggleSidebar: () => void
+  openCalendarToday: () => void
   splitNewPane: () => void
   focusOrOpenPane: (paneNumber: number) => void
   openFocusedInPane: (paneNumber: number) => void
@@ -590,6 +655,7 @@ function mergeNode(node: Node, pending: PendingMap): Node {
     note: entry.note?.doc ?? node.note,
     layoutMode: entry.layoutMode?.value ?? node.layoutMode,
     columnWidth: entry.columnWidth ? entry.columnWidth.value : node.columnWidth,
+    codeLanguage: entry.codeLanguage ? entry.codeLanguage.value : node.codeLanguage,
   }
 }
 
@@ -797,6 +863,41 @@ function withInlineTokenMarks(doc: RichText): RichText {
   return { text: doc.text, marks: normalizeMarks([...doc.marks, ...extra], doc.text.length) }
 }
 
+function singleLineNodeTitle(node: Node | undefined): string {
+  if (!node) return 'Untitled'
+  if (node.layoutMode === 'code') {
+    const first = node.text.text.split('\n').map(l => l.trim()).find(Boolean)
+    return first || 'Code block'
+  }
+  return node.text.text || 'Untitled'
+}
+
+function setHeadingCaret(el: HTMLElement, offset: number) {
+  const sel = window.getSelection()
+  if (!sel) return
+  let remaining = Math.max(0, offset)
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let textNode = walker.nextNode() as Text | null
+  while (textNode) {
+    const len = textNode.data.length
+    if (remaining <= len) {
+      const range = document.createRange()
+      range.setStart(textNode, remaining)
+      range.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(range)
+      return
+    }
+    remaining -= len
+    textNode = walker.nextNode() as Text | null
+  }
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  range.collapse(false)
+  sel.removeAllRanges()
+  sel.addRange(range)
+}
+
 function EditablePageHeading({
   placementId,
   node,
@@ -830,6 +931,7 @@ function EditablePageHeading({
   onEditDate,
   onSearchDate,
   onRemoveDate,
+  onChangeCodeLanguage,
 }: {
   placementId: PlacementId
   node: Node
@@ -863,14 +965,24 @@ function EditablePageHeading({
   onEditDate?: (mark: Extract<Mark, { kind: 'date' }>, rect: { left: number; bottom: number }) => void
   onSearchDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
   onRemoveDate?: (mark: Extract<Mark, { kind: 'date' }>) => void
+  onChangeCodeLanguage?: (codeLanguage: string | null) => void
 }) {
   const titleRef = useRef<HTMLHeadingElement>(null)
+  const codeTitleRef = useRef<HTMLDivElement>(null)
   const noteRef = useRef<HTMLParagraphElement>(null)
   const titleComposing = useRef(false)
   const noteComposing = useRef(false)
   const [noteOpen, setNoteOpen] = useState(false)
+  const [copiedCode, setCopiedCode] = useState(false)
+  const isCodeBlock = node.layoutMode === 'code'
 
   useLayoutEffect(() => {
+    if (isCodeBlock) {
+      const el = codeTitleRef.current
+      if (!el || titleComposing.current) return
+      syncPlainContentDom(el, node.text.text, true)
+      return
+    }
     const el = titleRef.current
     if (!el || titleComposing.current) return
     const display = node.text.text || 'Untitled'
@@ -879,7 +991,13 @@ function EditablePageHeading({
     } else if (document.activeElement === el && el.textContent !== node.text.text) {
       el.textContent = node.text.text
     }
-  }, [node.id, node.text.text])
+  }, [node.id, node.text.text, isCodeBlock])
+
+  function handleCopyZoomedCode() {
+    navigator.clipboard?.writeText(node.text.text).catch(() => {})
+    setCopiedCode(true)
+    window.setTimeout(() => setCopiedCode(false), 1500)
+  }
 
   useLayoutEffect(() => {
     const el = noteRef.current
@@ -969,6 +1087,108 @@ function EditablePageHeading({
           </button>
         </div>
       )}
+      {isCodeBlock ? (
+        <div
+          className={'wf-page-code-block editor code-block' + (node.text.text.length === 0 ? ' is-empty' : '')}
+          data-testid="zoomed-code-block"
+        >
+          <CodeBlockView
+            text={node.text.text}
+            codeLanguage={node.codeLanguage}
+            searchQuery={searchQuery}
+            searchHit={Boolean(searchQuery?.text.length)}
+            copied={copiedCode}
+            onCopy={handleCopyZoomedCode}
+            onChangeLanguage={onChangeCodeLanguage}
+            editorElement={
+              <div
+                ref={codeTitleRef}
+                className="plain-content"
+                data-testid="page-title"
+                data-placement-id={placementId}
+                data-node-id={node.id}
+                contentEditable
+                suppressContentEditableWarning
+                role="textbox"
+                aria-label="Code block"
+                spellCheck={false}
+                onCompositionStart={() => { titleComposing.current = true }}
+                onCompositionEnd={event => {
+                  titleComposing.current = false
+                  const value = event.currentTarget.textContent ?? ''
+                  const sel = headingSelectionOffset(event.currentTarget)
+                  onEditTitle(value, undefined, sel)
+                }}
+                onInput={event => {
+                  if (titleComposing.current) return
+                  const value = event.currentTarget.textContent ?? ''
+                  const sel = headingSelectionOffset(event.currentTarget)
+                  onEditTitle(value, undefined, sel)
+                }}
+                onPaste={event => {
+                  const pasted = event.clipboardData?.getData('text/plain')
+                  if (!pasted) return
+                  event.preventDefault()
+                  const el = event.currentTarget
+                  const current = el.textContent ?? ''
+                  const sel = headingSelectionOffset(el)
+                  const normalized = pasted.replace(/\r\n?/g, '\n')
+                  const next = current.slice(0, sel.start) + normalized + current.slice(sel.end)
+                  const caret = sel.start + normalized.length
+                  syncPlainContentDom(el, next, true)
+                  setHeadingCaret(el, caret)
+                  onEditTitle(next, sel, { start: caret, end: caret })
+                }}
+                onKeyDown={event => {
+                  if (titleComposing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+                  if (event.key === 'Enter' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+                    event.preventDefault()
+                    setNoteOpen(true)
+                    onShiftEnterTitle()
+                    requestAnimationFrame(() => noteRef.current?.focus())
+                    return
+                  }
+                  if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+                    event.preventDefault()
+                    const el = event.currentTarget
+                    const current = el.textContent ?? ''
+                    const sel = headingSelectionOffset(el)
+                    const next = current.slice(0, sel.start) + '\n' + current.slice(sel.end)
+                    const caret = sel.start + 1
+                    syncPlainContentDom(el, next, true)
+                    setHeadingCaret(el, caret)
+                    onEditTitle(next, sel, { start: caret, end: caret })
+                    return
+                  }
+                  if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+                    event.preventDefault()
+                    const el = event.currentTarget
+                    const current = el.textContent ?? ''
+                    const sel = headingSelectionOffset(el)
+                    if (event.shiftKey) {
+                      const lineStart = current.lastIndexOf('\n', Math.max(0, sel.start - 1)) + 1
+                      const remove = current.startsWith('  ', lineStart) ? 2 : current[lineStart] === ' ' || current[lineStart] === '\t' ? 1 : 0
+                      if (remove > 0) {
+                        const next = current.slice(0, lineStart) + current.slice(lineStart + remove)
+                        const caret = Math.max(lineStart, sel.start - remove)
+                        syncPlainContentDom(el, next, true)
+                        setHeadingCaret(el, caret)
+                        onEditTitle(next, sel, { start: caret, end: caret })
+                      }
+                    } else {
+                      const next = current.slice(0, sel.start) + '  ' + current.slice(sel.end)
+                      const caret = sel.start + 2
+                      syncPlainContentDom(el, next, true)
+                      setHeadingCaret(el, caret)
+                      onEditTitle(next, sel, { start: caret, end: caret })
+                    }
+                  }
+                }}
+              />
+            }
+          />
+        </div>
+      ) : (
       <div className={'wf-page-title-wrap' + (hasTitlePreview ? ' has-preview' : '')}>
         <h1
           ref={titleRef}
@@ -1064,6 +1284,7 @@ function EditablePageHeading({
           />
         )}
       </div>
+      )}
       {showNote && (
         <div className={'wf-page-note-wrap' + (hasNotePreview ? ' has-preview' : '')}>
           <p
@@ -1292,7 +1513,18 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     target?: ToolbarSelectionTarget
   } | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void; showUndo?: boolean } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const [calendarLayoutOpen, setCalendarLayoutOpen] = useState(false)
+  const [moveToDateTarget, setMoveToDateTarget] = useState<{
+    placementIds: PlacementId[]
+    rect: { left: number; bottom: number }
+    editCmd?: Command | null
+    beforeCursor?: Cursor
+  } | null>(null)
+  const [openedFoundDateDays, setOpenedFoundDateDays] = useState<Set<string>>(() => new Set())
+  const [sidebarTodayDragOver, setSidebarTodayDragOver] = useState(false)
+  const [outlineCalDropOver, setOutlineCalDropOver] = useState(false)
   const [editorSuggestions, setEditorSuggestions] = useState<EditorSuggestion | null>(null)
   const [mirrorMenuFor, setMirrorMenuFor] = useState<PlacementId | null>(null)
   const mirrorMenuForRef = useRef(mirrorMenuFor)
@@ -1308,10 +1540,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   })
   const sidebarOpenRef = useRef(sidebarOpen)
   sidebarOpenRef.current = sidebarOpen
-  const [sidebarHomeOpen, setSidebarHomeOpen] = useState(true)
-  const [sidebarStarredOpen, setSidebarStarredOpen] = useState(true)
-  const [sidebarExpanded, setSidebarExpanded] = useState<Set<PlacementId>>(() => new Set())
-  const sidebarCollapsedRef = useRef<Set<PlacementId>>(new Set())
+  const [sidebarHomeOpen, setSidebarHomeOpen] = useState<boolean>(() => loadSidebarBool(SIDEBAR_HOME_OPEN_KEY, true))
+  const [sidebarStarredOpen, setSidebarStarredOpen] = useState<boolean>(() => loadSidebarBool(SIDEBAR_STARRED_OPEN_KEY, true))
+  const [sidebarExpanded, setSidebarExpanded] = useState<Set<PlacementId>>(() => loadSidebarExpanded())
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [allBacklinks, setAllBacklinks] = useState<BacklinkEntry[]>([])
   const [allBacklinksLoaded, setAllBacklinksLoaded] = useState(false)
@@ -1369,9 +1600,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     onToggleLayout: row => actionsRef.current!.toggleLayoutRow(row),
     onToggleCodeBlock: row => actionsRef.current!.toggleCodeBlockRow(row),
     onSetLayoutMode: (row, mode) => actionsRef.current!.setRowLayoutMode(row, mode),
+    onChangeCodeLanguage: (nodeId, codeLanguage) => actionsRef.current!.setCodeLanguage(nodeId, codeLanguage),
     onRequestDatePicker: row => actionsRef.current!.openDatePickerForRow(row),
     onAddNote: row => actionsRef.current!.addNoteRow(row),
     onOpenMovePicker: row => actionsRef.current!.openMovePicker(row),
+    onMoveToDateQuick: (row, kind) => actionsRef.current!.moveToDateQuick(row, kind),
+    onOpenMoveToDatePicker: (row, rect) => actionsRef.current!.openMoveToDatePicker(row, rect),
     onBulletPointerDown: (event, placementId) => actionsRef.current!.bulletPointerDown(event, placementId),
     onUploadFileRequest: nodeId => actionsRef.current!.uploadFileRequest(nodeId),
     onDropFiles: (nodeId, files, position, placementId) => actionsRef.current!.uploadFiles(nodeId, files, position, placementId),
@@ -1704,6 +1938,12 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     publishPending({ ...previous, [nodeId]: { ...entry, columnWidth: { version, value } } })
   }
 
+  function setPendingCodeLanguage(nodeId: NodeId, value: string | null, version: number) {
+    const previous = pendingRef.current
+    const entry = previous[nodeId] ?? {}
+    publishPending({ ...previous, [nodeId]: { ...entry, codeLanguage: { version, value } } })
+  }
+
   function clearPendingUpTo(version: number) {
     let changed = false
     const next: PendingMap = {}
@@ -1717,7 +1957,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       else if (entry.layoutMode) changed = true
       if (entry.columnWidth && entry.columnWidth.version > version) kept.columnWidth = entry.columnWidth
       else if (entry.columnWidth) changed = true
-      if (kept.text || kept.note || kept.layoutMode || kept.columnWidth) next[id] = kept
+      if (entry.codeLanguage && entry.codeLanguage.version > version) kept.codeLanguage = entry.codeLanguage
+      else if (entry.codeLanguage) changed = true
+      if (kept.text || kept.note || kept.layoutMode || kept.columnWidth || kept.codeLanguage) next[id] = kept
     }
     if (changed) publishPending(next)
   }
@@ -1745,6 +1987,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           const nextWorkspace = applyCommandResult(current.current, result)
           current.current = nextWorkspace
           setWorkspace(nextWorkspace)
+          if (job.meta.onDone) job.meta.onDone(nextWorkspace)
           if (job.meta.splitPlacementId && workspaceIndex(nextWorkspace).placements.has(job.meta.splitPlacementId)) {
             removeOptimisticSplit(job.meta.splitPlacementId)
           }
@@ -2100,8 +2343,8 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }, [])
 
   useEffect(() => {
-    document.title = rootNode ? `${rootNode.text.text || 'Untitled'} - OneList` : 'OneList'
-  }, [rootNode?.text.text])
+    document.title = rootNode ? `${singleLineNodeTitle(rootNode)} - OneList` : 'OneList'
+  }, [rootNode?.text.text, rootNode?.layoutMode])
 
   useEffect(() => {
     const bridge = window.onelistDesktop
@@ -2219,7 +2462,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     const onPointerDown = (event: globalThis.PointerEvent) => {
       const target = event.target
       if (target instanceof Element) {
-        if (target.closest('.wf-selection-menu') || target.closest('.dot') || target.closest('[data-testid="mirror-menu"]')) return
+        if (target.closest('.wf-selection-menu') || target.closest('.dot') || target.closest('[data-testid="mirror-menu"]') || target.closest('[data-testid="move-to-date-popover"]')) return
         if (target.closest('[data-testid="mirror-menu-button"]')) {
           const pid = target.closest<HTMLElement>('[data-placement-id]')?.dataset.placementId as PlacementId | undefined
           if (pid && selectedIdsRef.current.has(pid)) return
@@ -2542,6 +2785,17 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         ) {
           event.preventDefault()
           actionsRef.current?.toggleSidebar()
+          return
+        }
+        // Calendar Today jump: Ctrl+T (Mac) / Alt+T (Win/Linux)
+        if (
+          !event.defaultPrevented
+          && !event.shiftKey
+          && ((event.ctrlKey && !event.metaKey && !event.altKey) || (event.altKey && !event.metaKey && !event.ctrlKey))
+          && (key === 't' || event.code === 'KeyT')
+        ) {
+          event.preventDefault()
+          actionsRef.current?.openCalendarToday()
           return
         }
         // Multi-pane: Ctrl+R / Alt+R opens a new pane (GAP-01-10)
@@ -3013,14 +3267,249 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
   }
 
-  function showToast(message: string, variant: 'default' | 'success' = 'default') {
+  function showToast(
+    message: string,
+    variant: 'default' | 'success' = 'default',
+    action?: { label: string; onClick: () => void; showUndo?: boolean } | null,
+  ) {
     setToastVariant(variant)
     setToastMessage(message)
+    setToastAction(action ?? null)
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null
       setToastMessage(null)
-    }, 2000)
+      setToastAction(null)
+    }, action ? 4500 : 2000)
+  }
+
+  const calendarEnabled = settings.calendarEnabled !== 'false'
+  const calendarFoundDates = settings.calendarFoundDates !== 'false'
+  const calendarFriendlyNames = settings.calendarFriendlyNames !== 'false'
+  const calendarLayout = useMemo(() => parseCalendarLevels(settings.calendarLevels), [settings.calendarLevels])
+  const calendarRootPlacement = useMemo(
+    () => findCalendarRoot(effectiveWorkspace, effectiveNodes, settings.calendarRootPlacementId),
+    [effectiveWorkspace, effectiveNodes, settings.calendarRootPlacementId],
+  )
+  const calendarDotDates = useMemo(
+    () => computeCalendarDotDates(effectiveWorkspace, effectiveNodes, calendarRootPlacement?.id ?? null, openedFoundDateDays),
+    [effectiveWorkspace, effectiveNodes, calendarRootPlacement?.id, openedFoundDateDays],
+  )
+
+  const activePaneCalContext = useMemo(
+    () => (
+      calendarEnabled
+        ? getCalendarContext(effectiveWorkspace, effectiveNodes, root, calendarRootPlacement?.id ?? null, new Date(), activeWeekStart)
+        : null
+    ),
+    [calendarEnabled, effectiveWorkspace, effectiveNodes, root, calendarRootPlacement?.id, activeWeekStart],
+  )
+
+  useEffect(() => {
+    if (activePaneCalContext?.kind !== 'day' || !calendarFoundDates) return
+    const groups = findCalendarFoundDates(effectiveWorkspace, effectiveNodes, activePaneCalContext.date, {
+      calendarRootId: activePaneCalContext.calendarRootId,
+      dayPlacementId: root,
+      showCompleted,
+    })
+    if (groups.length > 0 && !openedFoundDateDays.has(activePaneCalContext.date)) {
+      setOpenedFoundDateDays(prev => {
+        if (prev.has(activePaneCalContext.date)) return prev
+        const next = new Set(prev)
+        next.add(activePaneCalContext.date)
+        return next
+      })
+    }
+  }, [activePaneCalContext, calendarFoundDates, effectiveWorkspace, effectiveNodes, root, showCompleted, openedFoundDateDays])
+
+  function openCalendarDay(isoDate: string, paneId: string = activePaneIdRef.current) {
+    const plan = buildEnsureCalendarDayPlan(effectiveWorkspace, effectiveNodes, isoDate, {
+      preferredRootId: settings.calendarRootPlacementId,
+      layout: calendarLayout,
+      dateFormat: activeDateFormat,
+      weekStart: activeWeekStart,
+    })
+    if (!plan.created) {
+      if (settings.calendarRootPlacementId !== plan.calendarRootId) {
+        void handleUpdateSettings({ calendarRootPlacementId: plan.calendarRootId })
+      }
+      goInPane(paneId, plan.dayPlacementId)
+      return
+    }
+    const batchCmd: Command = plan.commands.length === 1
+      ? plan.commands[0]
+      : { op: 'batch', commands: plan.commands }
+    const upTo = localVersion.current
+    const focusVersion = ++focusVersionRef.current
+    const caret: Cursor = { placementId: plan.dayPlacementId, start: 0, end: 0, target: 'content' }
+    enqueueJob({
+      request: () => saveCommand(batchCmd, caret),
+      command: batchCmd,
+      cursor: caret,
+      meta: {
+        upTo,
+        focusVersion,
+        restore: false,
+        refreshMeta: true,
+        onDone: () => {
+          if (plan.createdCalendarRoot || settings.calendarRootPlacementId !== plan.calendarRootId) {
+            void handleUpdateSettings({ calendarRootPlacementId: plan.calendarRootId })
+          }
+          goInPane(paneId, plan.dayPlacementId)
+        },
+      },
+    })
+  }
+
+  function openCalendarToday(paneId: string = activePaneIdRef.current) {
+    if (!calendarEnabled) return
+    openCalendarDay(formatIsoDate(new Date()), paneId)
+  }
+
+  function openCalendarMonth(year: number, monthIndex: number, paneId: string = activePaneIdRef.current) {
+    const firstIso = `${String(year).padStart(4, '0')}-${String(monthIndex + 1).padStart(2, '0')}-01`
+    if (calendarRootPlacement) {
+      const targetYearStr = String(year)
+      const shortNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+      const targetShort = shortNames[monthIndex]
+      const targetWithYear = `${targetShort} ${year}`
+      // Look for existing month container under year or directly under calendar root
+      const yearChild = children(effectiveWorkspace, calendarRootPlacement.id).find(
+        p => p.nodeId && effectiveNodes.get(p.nodeId)?.text.text.trim() === targetYearStr,
+      )
+      const searchParent = yearChild ? yearChild.id : calendarRootPlacement.id
+      const monthChild = children(effectiveWorkspace, searchParent).find(p => {
+        const t = p.nodeId ? effectiveNodes.get(p.nodeId)?.text.text.trim() : ''
+        return t === targetShort || t === targetWithYear
+      })
+      if (monthChild) {
+        goInPane(paneId, monthChild.id)
+        return
+      }
+    }
+    openCalendarDay(firstIso, paneId)
+  }
+
+  function openCalendarYear(year: number, paneId: string = activePaneIdRef.current) {
+    if (calendarRootPlacement) {
+      const yearChild = children(effectiveWorkspace, calendarRootPlacement.id).find(
+        p => p.nodeId && effectiveNodes.get(p.nodeId)?.text.text.trim() === String(year),
+      )
+      if (yearChild) {
+        goInPane(paneId, yearChild.id)
+        return
+      }
+    }
+    openCalendarDay(`${String(year).padStart(4, '0')}-01-01`, paneId)
+  }
+
+  function movePlacementsToCalendarDate(
+    placementIds: readonly PlacementId[],
+    isoDate: string,
+    extraEditCmd?: Command | null,
+    beforeCursor?: Cursor,
+  ) {
+    const plan = buildEnsureCalendarDayPlan(effectiveWorkspace, effectiveNodes, isoDate, {
+      preferredRootId: settings.calendarRootPlacementId,
+      layout: calendarLayout,
+      dateFormat: activeDateFormat,
+      weekStart: activeWeekStart,
+    })
+    const targetDayId = plan.dayPlacementId
+    const targetTrail = plan.created ? new Set<PlacementId>() : new Set(path(effectiveWorkspace, targetDayId))
+
+    const uniqueValid = placementIds.filter((pid, idx, arr) => {
+      if (arr.indexOf(pid) !== idx) return false
+      if (pid === workspace.rootPlacementId || pid === targetDayId) return false
+      if (targetTrail.has(pid)) return false
+      const p = derived.index.placements.get(pid)
+      if (!p) return false
+      if (p.parentPlacementId === targetDayId) return false
+      return true
+    })
+
+    if (uniqueValid.length === 0) {
+      if (extraEditCmd) {
+        commit(extraEditCmd, beforeCursor, { restore: false })
+      }
+      return
+    }
+
+    const existingDayChildren = plan.created ? [] : children(effectiveWorkspace, targetDayId)
+    let lastRank = existingDayChildren.length > 0 ? existingDayChildren[existingDayChildren.length - 1].rank : undefined
+    const moveCmds: Command[] = uniqueValid.map(pid => {
+      const rank = rankBetween(lastRank, undefined)
+      lastRank = rank
+      return {
+        op: 'movePlacement',
+        placementId: pid,
+        parentPlacementId: targetDayId,
+        rank,
+      }
+    })
+
+    const allCommands: Command[] = [
+      ...(extraEditCmd ? [extraEditCmd] : []),
+      ...plan.commands,
+      ...moveCmds,
+    ]
+    const batchCmd: Command = allCommands.length === 1
+      ? allCommands[0]
+      : { op: 'batch', commands: allCommands, beforeCursor }
+
+    clearSelection()
+    setMoveToDateTarget(null)
+
+    const label = formatDateWithPattern(isoDate, activeDateFormat)
+    const upTo = localVersion.current
+    const focusVersion = ++focusVersionRef.current
+    const caret: Cursor = { placementId: null, start: 0, end: 0, target: 'content' }
+    enqueueJob({
+      request: () => saveCommand(batchCmd, caret),
+      command: batchCmd,
+      cursor: caret,
+      meta: {
+        upTo,
+        focusVersion,
+        restore: false,
+        refreshMeta: true,
+        onDone: () => {
+          if (plan.createdCalendarRoot || settings.calendarRootPlacementId !== plan.calendarRootId) {
+            void handleUpdateSettings({ calendarRootPlacementId: plan.calendarRootId })
+          }
+          showToast(
+            uniqueValid.length > 1 ? `Moved ${uniqueValid.length} items to '${label}'` : `Moved to '${label}'`,
+            'success',
+            {
+              label: 'View',
+              onClick: () => {
+                setToastMessage(null)
+                setToastAction(null)
+                go(targetDayId)
+              },
+              showUndo: true,
+            },
+          )
+        },
+      },
+    })
+  }
+
+  function handleSaveCalendarLayout(nextLayout: CalendarLayoutConfig) {
+    const serialized = serializeCalendarLevels(nextLayout)
+    void handleUpdateSettings({ calendarLevels: serialized })
+    const migration = buildCalendarMigrationPlan(effectiveWorkspace, effectiveNodes, nextLayout, {
+      preferredRootId: settings.calendarRootPlacementId,
+      dateFormat: activeDateFormat,
+      weekStart: activeWeekStart,
+    })
+    if (migration.commands.length > 0) {
+      const batchCmd: Command = migration.commands.length === 1
+        ? migration.commands[0]
+        : { op: 'batch', commands: migration.commands }
+      commit(batchCmd, { placementId: root, start: 0, end: 0, target: 'content' }, { restore: false, refreshMeta: true })
+    }
+    showToast('Calendar layout updated', 'success')
   }
 
   function writeClipboardText(text: string): Promise<boolean> {
@@ -3170,7 +3659,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     selectionAnchorRef.current = null
     setLightboxAttachment(null)
     setSidebarExpanded(new Set())
-    sidebarCollapsedRef.current = new Set()
+    saveSidebarExpanded(new Set())
     setOpenNotes(new Set())
     updateQuery('')
     setEditingPlacementId(null)
@@ -3713,9 +4202,14 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   function openSidebarInlineCreate(parentId: PlacementId) {
     if (parentId === workspace.rootPlacementId) {
       setSidebarHomeOpen(true)
+      saveSidebarBool(SIDEBAR_HOME_OPEN_KEY, true)
     } else {
-      setSidebarExpanded(previous => new Set(previous).add(parentId))
-      sidebarCollapsedRef.current.delete(parentId)
+      setSidebarExpanded(previous => {
+        if (previous.has(parentId)) return previous
+        const next = new Set(previous).add(parentId)
+        saveSidebarExpanded(next)
+        return next
+      })
     }
     setSidebarInlineCreateParent(parentId)
     setSidebarInlineCreateText('')
@@ -3728,19 +4222,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     if (!trimmed) return
     const existing = children(current.current, parentId)
     const rank = rankBetween(existing.at(-1)?.rank, undefined)
-    const parentPlacement = current.current.placements.find(p => p.id === parentId)
-    const commands: Command[] = []
-    if (parentPlacement?.collapsed && parentId !== current.current.rootPlacementId) {
-      commands.push({ op: 'setCollapsed', placementId: parentId, value: false })
-    }
-    commands.push({
-      op: 'createPlacement',
-      parentPlacementId: parentId,
-      rank,
-      text: { text: trimmed, marks: [] },
-    })
     commit(
-      commands.length > 1 ? { op: 'batch', commands } : commands[0],
+      {
+        op: 'createPlacement',
+        parentPlacementId: parentId,
+        rank,
+        text: { text: trimmed, marks: [] },
+      },
       { placementId: null, start: 0, end: 0 },
       { restore: false },
     )
@@ -3852,6 +4340,42 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }
       : null
 
+    if (commandId === 'moveToday' && sourceRow) {
+      movePlacementsToCalendarDate(
+        [trigger.placementId],
+        resolveCalendarQuickDate('today', new Date(), activeWeekStart),
+        editCmd,
+        slashBeforeCursor,
+      )
+      return
+    }
+    if (commandId === 'moveTomorrow' && sourceRow) {
+      movePlacementsToCalendarDate(
+        [trigger.placementId],
+        resolveCalendarQuickDate('tomorrow', new Date(), activeWeekStart),
+        editCmd,
+        slashBeforeCursor,
+      )
+      return
+    }
+    if (commandId === 'moveNextWeek' && sourceRow) {
+      movePlacementsToCalendarDate(
+        [trigger.placementId],
+        resolveCalendarQuickDate('next-week', new Date(), activeWeekStart),
+        editCmd,
+        slashBeforeCursor,
+      )
+      return
+    }
+    if (commandId === 'moveDate' && sourceRow) {
+      setMoveToDateTarget({
+        placementIds: [trigger.placementId],
+        rect: { left: trigger.rect.left, bottom: trigger.rect.bottom },
+        editCmd,
+        beforeCursor: slashBeforeCursor,
+      })
+      return
+    }
     if (commandId === 'duplicate' && sourceRow) {
       const commands: Command[] = [
         ...(editCmd ? [editCmd] : []),
@@ -4310,7 +4834,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
           },
         ]
         if (only.layoutMode !== effective.layoutMode) {
-          commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: only.layoutMode })
+          commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: only.layoutMode, ...(only.codeLanguage ? { codeLanguage: only.codeLanguage } : {}) })
+        } else if (only.codeLanguage) {
+          commands.push({ op: 'setCodeLanguage', nodeId: node.id, codeLanguage: only.codeLanguage })
         }
         if (Boolean(only.completed) !== Boolean(effective.completedAt)) {
           commands.push({ op: 'toggleCompleted', nodeId: node.id })
@@ -4348,7 +4874,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (first.layoutMode !== effective.layoutMode) setPendingLayoutMode(node.id, first.layoutMode, version)
       commands.push({ op: 'editText', nodeId: node.id, text: firstDoc, placementId })
       if (first.layoutMode !== effective.layoutMode) {
-        commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: first.layoutMode })
+        commands.push({ op: 'setLayoutMode', nodeId: node.id, layoutMode: first.layoutMode, ...(first.codeLanguage ? { codeLanguage: first.codeLanguage } : {}) })
+      } else if (first.codeLanguage) {
+        commands.push({ op: 'setCodeLanguage', nodeId: node.id, codeLanguage: first.codeLanguage })
       }
       if (Boolean(first.completed) !== Boolean(effective.completedAt)) {
         commands.push({ op: 'toggleCompleted', nodeId: node.id })
@@ -4392,6 +4920,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         parentPlacementId: targetParentId,
         rank,
         text: itemDoc,
+        ...(item.codeLanguage ? { codeLanguage: item.codeLanguage } : {}),
         newNodeId,
         newPlacementId,
       })
@@ -4710,8 +5239,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   }
 
   function hoverExpandCollapsed(targetId: PlacementId) {
-    setSidebarExpanded(previous => (previous.has(targetId) ? previous : new Set(previous).add(targetId)))
-    sidebarCollapsedRef.current.delete(targetId)
     const targetPlacement = current.current.placements.find(p => p.id === targetId)
     if (targetPlacement?.collapsed) {
       commit(
@@ -8139,6 +8666,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     },
     toggleCodeBlockRow,
     setRowLayoutMode,
+    setCodeLanguage: (nodeId, codeLanguage) => {
+      const version = ++localVersion.current
+      setPendingCodeLanguage(nodeId, codeLanguage, version)
+      commit(
+        { op: 'setCodeLanguage', nodeId, codeLanguage },
+        { placementId: null, start: 0, end: 0, target: 'content' },
+        { restore: false },
+      )
+    },
     openDatePickerForRow,
     addNoteRow: row => {
       setMirrorMenuFor(null)
@@ -8156,6 +8692,13 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       if (!activePid) return
       const focusedRow = displayRows.find(r => r.placement.id === activePid)
       if (focusedRow) setMovePicker(focusedRow)
+    },
+    moveToDateQuick: (row, kind) => {
+      const iso = resolveCalendarQuickDate(kind, new Date(), activeWeekStart)
+      movePlacementsToCalendarDate([row.placement.id], iso)
+    },
+    openMoveToDatePicker: (row, rect) => {
+      setMoveToDateTarget({ placementIds: [row.placement.id], rect })
     },
     bulletPointerDown: startBulletDrag,
     uploadFileRequest: requestUploadForNode,
@@ -8300,6 +8843,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     },
     toggleStarPage: () => { void toggleStarPage() },
     toggleSidebar: () => setSidebarOpenPersisted(!sidebarOpenRef.current),
+    openCalendarToday: () => openCalendarToday(activePaneIdRef.current),
     splitNewPane: () => splitNewPane(),
     focusOrOpenPane: paneNumber => focusOrOpenPaneByNumber(paneNumber),
     openFocusedInPane: paneNumber => openFocusedInPaneByNumber(paneNumber),
@@ -8314,11 +8858,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       }
     },
   }
-
-  const activePath = useMemo(
-    () => (root === workspace.rootPlacementId ? [] : path(effectiveWorkspace, root)),
-    [effectiveWorkspace, root, workspace.rootPlacementId],
-  )
 
   const templateOptions = useMemo<TemplateOption[]>(() => {
     if (!templatePicker) return []
@@ -8396,31 +8935,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       ? { label: rootNode.text.text.trim() || 'Untitled', placementId: root }
       : null)
 
-  useEffect(() => {
-    if (!activePath.length) return
-    setSidebarExpanded(previous => {
-      let changed = false
-      const next = new Set(previous)
-      for (const id of activePath) {
-        if (!sidebarCollapsedRef.current.has(id) && !next.has(id)) {
-          next.add(id)
-          changed = true
-        }
-      }
-      return changed ? next : previous
-    })
-  }, [activePath])
-
   function toggleSidebarNode(placementId: PlacementId) {
     setSidebarExpanded(previous => {
       const next = new Set(previous)
       if (next.has(placementId)) {
         next.delete(placementId)
-        sidebarCollapsedRef.current.add(placementId)
       } else {
         next.add(placementId)
-        sidebarCollapsedRef.current.delete(placementId)
       }
+      saveSidebarExpanded(next)
       return next
     })
   }
@@ -8482,7 +9005,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       const isCreatingHere = sidebarInlineCreateParent === child.id
       const isExpanded = (hasVisibleChildren && sidebarExpanded.has(child.id)) || isCreatingHere
       const isActive = root === child.id
-      const text = childNode.text.text || 'Untitled'
+      const text = singleLineNodeTitle(childNode)
       const isMirrored = (derived.occurrenceCounts.get(childNode.id) ?? 0) > 1
       const isBoldTitle = childNode.text.marks.some(
         mark => mark.kind === 'bold' && mark.end > mark.start && (mark.end - mark.start) >= text.trim().length * 0.5,
@@ -8715,6 +9238,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       commit({ op: 'setLayoutMode', nodeId: paneRootNode.id, layoutMode: next }, { placementId: paneRoot, start: 0, end: 0 })
     }
 
+    const paneTodayIso = formatIsoDate(new Date())
+    const paneCalContext = calendarEnabled
+      ? getCalendarContext(effectiveWorkspace, effectiveNodes, paneRoot, calendarRootPlacement?.id ?? null, new Date(), activeWeekStart)
+      : null
+    const paneIsToday = paneCalContext?.kind === 'day' && paneCalContext.date === paneTodayIso
+    const paneFoundDateGroups = paneCalContext?.kind === 'day' && calendarFoundDates && !paneFiltered
+      ? findCalendarFoundDates(effectiveWorkspace, effectiveNodes, paneCalContext.date, {
+          calendarRootId: paneCalContext.calendarRootId,
+          dayPlacementId: paneRoot,
+          showCompleted: paneShowCompleted,
+        })
+      : []
+
     const mainContent = (
       <>
         <header className="toolbar">
@@ -8782,7 +9318,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                         else goInPane(pane.id, id)
                       }}
                     >
-                      {crumbNode?.text.marks.length ? renderInlineRichText(crumbNode.text, effectiveNodes) : (crumbNode?.text.text || 'Untitled')}
+                      {crumbNode?.layoutMode === 'code'
+                        ? singleLineNodeTitle(crumbNode)
+                        : crumbNode?.text.marks.length
+                          ? renderInlineRichText(crumbNode.text, effectiveNodes)
+                          : (crumbNode?.text.text || 'Untitled')}
                     </a>
                   </span>
                 )
@@ -8825,6 +9365,19 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 })
               }}
             />
+            {calendarEnabled && (
+              <button
+                type="button"
+                className={'wf-icon-btn wf-cal-today-btn' + (paneIsToday ? ' active' : '')}
+                data-testid="calendar-today-button"
+                aria-pressed={paneIsToday}
+                aria-label="Today"
+                title={IS_MAC ? 'Today (⌃T)' : 'Today (Alt+T)'}
+                onClick={() => openCalendarToday(pane.id)}
+              >
+                <Icon name="calendarDay" size={16} />
+              </button>
+            )}
             <button
               type="button"
               className={'wf-icon-btn wf-star-btn' + (panePageStar ? ' starred' : '')}
@@ -9069,9 +9622,20 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         )}
         <article className={paneIsBoard ? 'wf-page wf-page-board' : 'wf-page'}>
           {paneRootNode ? (
-            <EditablePageHeading
-              placementId={paneRoot}
-              node={paneRootNode}
+            <div
+              className={
+                'wf-cal-heading-row'
+                + (paneCalContext?.kind === 'day' && calendarFriendlyNames && paneCalContext.friendlyPrefix ? ' has-friendly' : '')
+              }
+            >
+              {paneCalContext?.kind === 'day' && calendarFriendlyNames && paneCalContext.friendlyPrefix && (
+                <span className="wf-cal-friendly-prefix" data-testid="calendar-friendly-prefix">
+                  {paneCalContext.friendlyPrefix}
+                </span>
+              )}
+              <EditablePageHeading
+                placementId={paneRoot}
+                node={paneRootNode}
               displayDoc={derived.displayDocs.get(paneRootNode.id) ?? paneRootNode.text}
               nodes={effectiveNodes}
               placementByNode={placementByNode}
@@ -9127,11 +9691,56 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               }}
               onSearchDate={searchDateTag}
               onRemoveDate={mark => removeDateTag(paneRoot, paneRootNode.id, mark)}
+              onChangeCodeLanguage={lang => actionsRef.current!.setCodeLanguage(paneRootNode.id, lang)}
             />
+            </div>
           ) : (
             <h1 className="sr-only">Home</h1>
           )}
-          <div className={paneIsBoard ? 'outline board' : 'outline'}>
+          {paneCalContext && !paneFiltered && (
+            <CalendarBar
+              context={paneCalContext}
+              dotDates={calendarDotDates}
+              weekStart={activeWeekStart}
+              showFoundDates={calendarFoundDates}
+              friendlyNames={calendarFriendlyNames}
+              onNavigateDay={iso => openCalendarDay(iso, pane.id)}
+              onNavigateMonth={(y, m) => openCalendarMonth(y, m, pane.id)}
+              onNavigateYear={y => openCalendarYear(y, pane.id)}
+              onToggleFoundDates={value => void handleUpdateSettings({ calendarFoundDates: value ? 'true' : 'false' })}
+              onToggleFriendlyNames={value => void handleUpdateSettings({ calendarFriendlyNames: value ? 'true' : 'false' })}
+              onOpenLayoutModal={() => setCalendarLayoutOpen(true)}
+              onDropPlacementOnDay={(pid, iso) => movePlacementsToCalendarDate([pid], iso)}
+            />
+          )}
+          <div
+            className={
+              (paneIsBoard ? 'outline board' : 'outline')
+              + (paneCalContext?.kind === 'day' && outlineCalDropOver ? ' wf-cal-outline-drop-active' : '')
+            }
+            onDragOver={event => {
+              if (paneCalContext?.kind !== 'day') return
+              if (event.dataTransfer.types.includes(CALENDAR_DRAG_MIME)) {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                if (!outlineCalDropOver) setOutlineCalDropOver(true)
+              }
+            }}
+            onDragLeave={event => {
+              if (!event.currentTarget.contains(event.relatedTarget as globalThis.Node | null)) {
+                if (outlineCalDropOver) setOutlineCalDropOver(false)
+              }
+            }}
+            onDrop={event => {
+              if (paneCalContext?.kind !== 'day') return
+              const rawId = event.dataTransfer.getData(CALENDAR_DRAG_MIME)
+              setOutlineCalDropOver(false)
+              if (!rawId) return
+              event.preventDefault()
+              event.stopPropagation()
+              movePlacementsToCalendarDate([rawId as PlacementId], paneCalContext.date)
+            }}
+          >
             {paneRootPlacement && <Board
               derived={derived}
               boardPlacement={paneRootPlacement}
@@ -9154,7 +9763,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
               <button type="button" onClick={() => updatePaneQuery(pane.id, '')}>Clear search</button>
             </div>
           )}
-          {!paneFiltered && !paneIsBoard && paneRootNode && paneDisplayRows.length === 0 && (
+          {!paneFiltered && !paneIsBoard && paneRootNode && paneRootNode.layoutMode !== 'code' && paneDisplayRows.length === 0 && (
             <div className="wf-empty-state" data-testid="empty-page-state">
               <p className="wf-empty-state-text">This page has no items yet.</p>
             </div>
@@ -9169,6 +9778,15 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             >
               <Icon name="plus" size={16} />
             </button>
+          )}
+          {paneCalContext?.kind === 'day' && calendarFoundDates && !paneFiltered && paneFoundDateGroups.length > 0 && (
+            <CalendarFoundDatesPanel
+              isoDate={paneCalContext.date}
+              groups={paneFoundDateGroups}
+              dateFormat={activeDateFormat}
+              onZoom={id => goInPane(pane.id, id)}
+              onMoveToDay={(pid, iso) => movePlacementsToCalendarDate([pid], iso)}
+            />
           )}
           {paneRootNode && (
             <BacklinksPanel
@@ -9287,6 +9905,46 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         </button>
       </div>
       <nav className="wf-sidebar-nav" aria-label="Workspace tree">
+        {calendarEnabled && (
+          <button
+            type="button"
+            className={
+              'wf-sidebar-today-row'
+              + (activePaneCalContext?.kind === 'day' && activePaneCalContext.date === formatIsoDate(new Date()) ? ' active' : '')
+              + (sidebarTodayDragOver ? ' drag-over' : '')
+            }
+            data-testid="sidebar-today-button"
+            title={IS_MAC ? 'Today (⌃T)' : 'Today (Alt+T)'}
+            onClick={() => openCalendarToday(activePaneIdRef.current)}
+            onDragOver={event => {
+              if (
+                event.dataTransfer.types.includes(CALENDAR_DRAG_MIME)
+                || event.dataTransfer.types.includes('text/plain')
+              ) {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+                if (!sidebarTodayDragOver) setSidebarTodayDragOver(true)
+              }
+            }}
+            onDragLeave={() => {
+              if (sidebarTodayDragOver) setSidebarTodayDragOver(false)
+            }}
+            onDrop={event => {
+              const rawId = event.dataTransfer.getData(CALENDAR_DRAG_MIME) || event.dataTransfer.getData('text/plain')
+              setSidebarTodayDragOver(false)
+              if (!rawId || !derived.index.placements.has(rawId as PlacementId)) return
+              event.preventDefault()
+              event.stopPropagation()
+              movePlacementsToCalendarDate([rawId as PlacementId], formatIsoDate(new Date()))
+            }}
+          >
+            <span className="wf-sidebar-today-icon" aria-hidden="true">
+              <Icon name="calendarDay" size={14} />
+            </span>
+            <span>Today</span>
+            <span className="wf-sidebar-today-kbd" aria-hidden="true">{IS_MAC ? '⌃T' : 'Alt+T'}</span>
+          </button>
+        )}
         {starred.length > 0 && (
           <div className="wf-sidebar-section" data-testid="sidebar-starred">
             <div className="wf-sidebar-home-row">
@@ -9294,7 +9952,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                 type="button"
                 className="wf-sidebar-toggle-caret"
                 aria-label={sidebarStarredOpen ? 'Collapse Starred' : 'Expand Starred'}
-                onClick={() => setSidebarStarredOpen(previous => !previous)}
+                onClick={() => setSidebarStarredOpen(previous => {
+                  const next = !previous
+                  saveSidebarBool(SIDEBAR_STARRED_OPEN_KEY, next)
+                  return next
+                })}
               >
                 <ExpandTriangle open={sidebarStarredOpen} />
               </button>
@@ -9456,7 +10118,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
             type="button"
             className="wf-sidebar-toggle-caret"
             aria-label={sidebarHomeOpen ? 'Collapse Home' : 'Expand Home'}
-            onClick={() => setSidebarHomeOpen(previous => !previous)}
+            onClick={() => setSidebarHomeOpen(previous => {
+              const next = !previous
+              saveSidebarBool(SIDEBAR_HOME_OPEN_KEY, next)
+              return next
+            })}
           >
             <ExpandTriangle open={sidebarHomeOpen} />
           </button>
@@ -9637,6 +10303,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onConvertToCodeBlock={batchConvertToCodeBlock}
       onSetLayoutMode={batchSetLayoutMode}
       onMove={() => setBatchMoveOpen(true)}
+      onMoveToday={() => movePlacementsToCalendarDate([...selectedIds], resolveCalendarQuickDate('today', new Date(), activeWeekStart))}
+      onMoveTomorrow={() => movePlacementsToCalendarDate([...selectedIds], resolveCalendarQuickDate('tomorrow', new Date(), activeWeekStart))}
+      onMoveNextWeek={() => movePlacementsToCalendarDate([...selectedIds], resolveCalendarQuickDate('next-week', new Date(), activeWeekStart))}
+      onMoveDate={rect => setMoveToDateTarget({ placementIds: [...selectedIds], rect })}
       onDuplicate={batchDuplicateSelected}
       onMirror={batchMirrorSelected}
       onExpandAll={batchExpandAllSelected}
@@ -9741,6 +10411,29 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }}
       />
     )}
+    {calendarLayoutOpen && (
+      <CalendarLayoutModal
+        layout={calendarLayout}
+        onSave={handleSaveCalendarLayout}
+        onOpenDateOptions={() => setSettingsOpen(true)}
+        onClose={() => setCalendarLayoutOpen(false)}
+      />
+    )}
+    {moveToDateTarget && (
+      <MoveToDatePopover
+        rect={moveToDateTarget.rect}
+        dotDates={calendarDotDates}
+        weekStart={activeWeekStart}
+        count={moveToDateTarget.placementIds.length}
+        onSelectDate={iso => movePlacementsToCalendarDate(
+          moveToDateTarget.placementIds,
+          iso,
+          moveToDateTarget.editCmd,
+          moveToDateTarget.beforeCursor,
+        )}
+        onClose={() => setMoveToDateTarget(null)}
+      />
+    )}
     {lightboxAttachment && (
       <ImageLightbox
         attachment={lightboxAttachment}
@@ -9842,7 +10535,31 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         role="status"
         aria-live="polite"
       >
-        {toastMessage}
+        <span>{toastMessage}</span>
+        {toastAction && (
+          <button
+            type="button"
+            className="wf-toast-action-btn"
+            data-testid="toast-view-btn"
+            onClick={toastAction.onClick}
+          >
+            {toastAction.label}
+          </button>
+        )}
+        {toastAction?.showUndo && (
+          <button
+            type="button"
+            className="wf-toast-action-btn"
+            data-testid="toast-undo-btn"
+            onClick={() => {
+              setToastMessage(null)
+              setToastAction(null)
+              enqueue(() => historyCommand('undo'), { restore: false, refreshMeta: true })
+            }}
+          >
+            Undo
+          </button>
+        )}
       </div>
     )}
     {confirmDelete && <ConfirmDelete
