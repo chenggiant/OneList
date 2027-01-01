@@ -252,10 +252,15 @@
 }
 
 .code-gutter-fold:hover,
+.code-gutter-fold:focus-visible,
 .code-gutter-fold.is-folded {
   opacity: 1;
   background: var(--wf-gray-200);
   color: var(--wf-text-primary);
+}
+
+.code-gutter-fold:focus-visible {
+  transition-duration: 0s;
 }
 
 /* Editing surface: pixel-aligned transparent editable text over syntax overlay */

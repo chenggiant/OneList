@@ -7,6 +7,7 @@ type Props = {
   settings: AppSettings
   onUpdate: (patch: Partial<AppSettings>) => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }
 
 const THEME_OPTIONS: ReadonlyArray<{ value: NonNullable<AppSettings['theme']>; label: string }> = [
@@ -27,7 +28,7 @@ const DENSITY_OPTIONS: ReadonlyArray<{ value: NonNullable<AppSettings['density']
   { value: 'comfortable', label: 'Comfortable' },
 ]
 
-export function SettingsModal({ settings, onUpdate, onClose }: Props) {
+export function SettingsModal({ settings, onUpdate, onClose, fallbackFocus }: Props) {
   const theme = settings.theme ?? 'light'
   const font = settings.font ?? 'sans'
   const density = settings.density ?? 'default'
@@ -46,6 +47,7 @@ export function SettingsModal({ settings, onUpdate, onClose }: Props) {
       testId="settings-modal"
       className="confirm-dialog wf-settings-modal"
       onClose={onClose}
+      fallbackFocus={fallbackFocus}
     >
       <header className="wf-settings-header">
         <span>Settings</span>

@@ -577,9 +577,13 @@
 }
 
 .row.wf-hover-bullet:hover > .line > .dot,
-.row.wf-hover-bullet.menu-open > .line > .dot,
+.row.wf-hover-bullet.menu-open > .line > .dot {
+  opacity: 1;
+}
+
 .row.wf-hover-bullet > .line > .dot:focus-visible {
   opacity: 1;
+  transition-duration: 0s;
 }
 
 .wf-todo-checkbox {

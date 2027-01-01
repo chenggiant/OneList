@@ -3,6 +3,7 @@ import type { Attachment, BacklinkEntry, LayoutMode, Mark, Node, NodeId, Placeme
 import type { Row } from '../workspace'
 import type { Query } from '../search'
 import { BulletMark, ExpandTriangle, Icon, RowDotsIcon } from '../icons'
+import { focusFirstFocusable, trapTabKey } from '../Modal'
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
 import { EditorSuggestions } from '../SearchControls'
@@ -540,6 +541,14 @@ export const NodeRow = memo(function NodeRow({
     }
   }, [mirrorMenuOpen])
 
+  const menuPositioned = Boolean(menuPos)
+  useLayoutEffect(() => {
+    if (!mirrorMenuOpen || !menuPositioned) return
+    if (menuRef.current && !menuRef.current.contains(document.activeElement)) {
+      focusFirstFocusable(menuRef.current)
+    }
+  }, [mirrorMenuOpen, menuPositioned])
+
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])]
     if (!items.length) return
@@ -565,6 +574,8 @@ export const NodeRow = memo(function NodeRow({
       event.stopPropagation()
       onToggleMirrorMenu(placement.id)
       menuTriggerRef.current?.focus()
+    } else if (event.key === 'Tab') {
+      trapTabKey(event, menuRef.current)
     }
   }
 

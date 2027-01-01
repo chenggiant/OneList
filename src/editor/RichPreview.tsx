@@ -1,4 +1,4 @@
-import type { KeyboardEvent, MouseEvent, ReactNode } from 'react'
+import type { MouseEvent, ReactNode } from 'react'
 import type { Mark, Node, NodeId, PlacementId, RichText } from '../domain'
 import {
   dateMarkMatchesQuery,
@@ -15,7 +15,7 @@ import { formatDateRange, type TimeFormat } from '../dates'
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
 type VElement = {
-  tag: 'b' | 'i' | 'u' | 's' | 'code' | 'a' | 'span' | 'mark' | 'time'
+  tag: 'b' | 'i' | 'u' | 's' | 'code' | 'a' | 'span' | 'mark' | 'time' | 'button'
   props: Record<string, unknown>
   children: VChild[]
 }
@@ -115,6 +115,7 @@ function toReact(children: VChild[], prefix: string): ReactNode[] {
     if (child.tag === 'code') return <code key={key} {...props}>{toReact(child.children, key)}</code>
     if (child.tag === 'time') return <time key={key} {...props}>{toReact(child.children, key)}</time>
     if (child.tag === 'mark') return <mark key={key} {...props}>{toReact(child.children, key)}</mark>
+    if (child.tag === 'button') return <button key={key} {...props}>{toReact(child.children, key)}</button>
     return <span key={key} {...props}>{toReact(child.children, key)}</span>
   })
 }
@@ -224,26 +225,18 @@ function tagElement(
   ]
   if (onOpenTagColor) {
     children.push({
-      tag: 'span',
+      tag: 'button',
       props: {
+        type: 'button',
         className: 'tag-color-trigger',
         'data-testid': 'tag-color-trigger',
-        role: 'button',
-        tabIndex: 0,
         'aria-label': `Colorize ${raw}`,
         title: `Colorize ${raw}`,
-        onMouseDown: (event: MouseEvent<HTMLSpanElement>) => {
+        onMouseDown: (event: MouseEvent<HTMLButtonElement>) => {
           event.preventDefault()
           event.stopPropagation()
         },
-        onClick: (event: MouseEvent<HTMLSpanElement>) => {
-          event.preventDefault()
-          event.stopPropagation()
-          const rect = event.currentTarget.getBoundingClientRect()
-          onOpenTagColor(raw, { left: rect.left, bottom: rect.bottom })
-        },
-        onKeyDown: (event: KeyboardEvent<HTMLSpanElement>) => {
-          if (event.key !== 'Enter' && event.key !== ' ') return
+        onClick: (event: MouseEvent<HTMLButtonElement>) => {
           event.preventDefault()
           event.stopPropagation()
           const rect = event.currentTarget.getBoundingClientRect()
@@ -511,26 +504,18 @@ export function buildPreviewNodes(
             }
         if (!staticOnly && onOpenLinkPopover) {
           const editBtn: VElement = {
-            tag: 'span',
+            tag: 'button',
             props: {
+              type: 'button',
               className: 'external-link-edit',
               'data-testid': 'external-link-edit',
-              role: 'button',
-              tabIndex: 0,
               'aria-label': 'Edit link',
               title: 'Edit link',
-              onMouseDown: (event: MouseEvent<HTMLSpanElement>) => {
+              onMouseDown: (event: MouseEvent<HTMLButtonElement>) => {
                 event.preventDefault()
                 event.stopPropagation()
               },
-              onClick: (event: MouseEvent<HTMLSpanElement>) => {
-                event.preventDefault()
-                event.stopPropagation()
-                const rect = event.currentTarget.getBoundingClientRect()
-                onOpenLinkPopover(linkMark, { left: rect.left, bottom: rect.bottom })
-              },
-              onKeyDown: (event: KeyboardEvent<HTMLSpanElement>) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return
+              onClick: (event: MouseEvent<HTMLButtonElement>) => {
                 event.preventDefault()
                 event.stopPropagation()
                 const rect = event.currentTarget.getBoundingClientRect()

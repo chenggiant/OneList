@@ -515,11 +515,15 @@ aside.wf-sidebar {
 }
 
 .wf-sidebar-node:hover .wf-sidebar-add-btn,
+.wf-sidebar-home-row:hover .wf-sidebar-add-btn {
+  opacity: 1;
+}
+
 .wf-sidebar-node:focus-within .wf-sidebar-add-btn,
-.wf-sidebar-home-row:hover .wf-sidebar-add-btn,
 .wf-sidebar-home-row:focus-within .wf-sidebar-add-btn,
 .wf-sidebar-add-btn:focus-visible {
   opacity: 1;
+  transition-duration: 0s;
 }
 
 .wf-sidebar-add-btn:hover {
@@ -1362,9 +1366,13 @@ h1.wf-page-title[contenteditable='true']:focus,
 }
 
 .row:hover > .line .expand,
-.row.menu-open > .line .expand,
+.row.menu-open > .line .expand {
+  opacity: 1;
+}
+
 button.expand:focus-visible {
   opacity: 1;
+  transition-duration: 0s;
 }
 
 button.expand:hover,

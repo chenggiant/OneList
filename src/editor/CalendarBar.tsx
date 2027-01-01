@@ -523,11 +523,13 @@ export function CalendarLayoutModal({
   onSave,
   onOpenDateOptions,
   onClose,
+  fallbackFocus,
 }: {
   layout: CalendarLayoutConfig
   onSave: (next: CalendarLayoutConfig) => void
   onOpenDateOptions: () => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const [year, setYear] = useState(layout.year)
   const [month, setMonth] = useState(layout.month)
@@ -540,6 +542,7 @@ export function CalendarLayoutModal({
       testId="calendar-layout-modal"
       className="confirm-dialog wf-cal-layout-modal"
       onClose={onClose}
+      fallbackFocus={fallbackFocus}
     >
       <header className="wf-settings-header">
         <span>Calendar Layout</span>

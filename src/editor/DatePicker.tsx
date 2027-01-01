@@ -463,6 +463,7 @@ export function DatePickerPopover({
           <button
             type="button"
             role="switch"
+            aria-label="Date range"
             aria-checked={rangeMode}
             className={'wf-switch' + (rangeMode ? ' on' : '')}
             data-testid="date-picker-range-toggle"

@@ -266,14 +266,14 @@ export function CodeBlockView({
 
       <div className={'code-block-body' + (blockFolded ? ' is-hidden' : '')}>
         <div className="code-block-scroller">
-          <div className="code-gutter" data-testid="code-block-gutter" aria-hidden="true">
+          <div className="code-gutter" data-testid="code-block-gutter">
             {lines.map((_, lineIdx) => {
               if (hiddenLines.has(lineIdx)) return null
               const foldEnd = foldRanges.get(lineIdx)
               const isFolded = foldedStarts.has(lineIdx)
               return (
                 <div key={lineIdx} className="code-gutter-line">
-                  <span className="code-line-num" data-testid="code-line-number">
+                  <span className="code-line-num" data-testid="code-line-number" aria-hidden="true">
                     {lineIdx + 1}
                   </span>
                   {foldEnd !== undefined ? (
@@ -284,7 +284,6 @@ export function CodeBlockView({
                       data-fold-line={lineIdx}
                       aria-expanded={!isFolded}
                       aria-label={isFolded ? `Unfold lines ${lineIdx + 1} to ${foldEnd + 1}` : `Fold lines ${lineIdx + 1} to ${foldEnd + 1}`}
-                      tabIndex={-1}
                       onMouseDown={event => {
                         event.preventDefault()
                         event.stopPropagation()
@@ -297,7 +296,7 @@ export function CodeBlockView({
                       <Icon name={isFolded ? 'right' : 'down'} size={10} />
                     </button>
                   ) : (
-                    <span className="code-gutter-fold-spacer" />
+                    <span className="code-gutter-fold-spacer" aria-hidden="true" />
                   )}
                 </div>
               )
@@ -330,13 +329,6 @@ export function CodeBlockView({
               <div
                 className="code-syntax-preview code-folded-view"
                 data-testid="code-folded-view"
-                onClick={event => {
-                  if ((event.target as HTMLElement).closest('[data-testid="code-fold-pill"]')) return
-                  setFoldedStarts(new Set())
-                  const surface = event.currentTarget.parentElement
-                  const editable = surface?.querySelector<HTMLElement>('[data-testid="node-content"]')
-                  requestAnimationFrame(() => editable?.focus())
-                }}
               >
                 {lines.map((_, lineIdx) => {
                   if (hiddenLines.has(lineIdx)) return null

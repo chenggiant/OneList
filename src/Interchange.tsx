@@ -113,12 +113,14 @@ function InterchangeDialog({
   exportScope,
   currentRootId,
   hasItems,
+  fallbackFocus,
 }: {
   close: () => void
   onImported: (workspace: Workspace) => void
   exportScope?: ExportScope | null
   currentRootId?: PlacementId
   hasItems?: boolean
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
@@ -149,6 +151,7 @@ function InterchangeDialog({
     return () => {
       if (dialog?.open) dialog.close()
       if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
     }
   }, [])
 
@@ -537,6 +540,7 @@ export function Interchange({
   openExternal,
   onCloseExternal,
   hideTrigger = false,
+  fallbackFocus,
 }: {
   onImported: (workspace: Workspace) => void
   open?: boolean
@@ -547,6 +551,7 @@ export function Interchange({
   openExternal?: boolean
   onCloseExternal?: () => void
   hideTrigger?: boolean
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const internalOpen = controlledOpen ?? uncontrolledOpen
@@ -579,6 +584,7 @@ export function Interchange({
           exportScope={exportScope}
           currentRootId={currentRootId}
           hasItems={hasItems}
+          fallbackFocus={fallbackFocus}
         />
       )}
     </>

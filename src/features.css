@@ -1266,6 +1266,12 @@
   pointer-events: auto;
 }
 
+.tag-color-trigger:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transition-duration: 0s;
+}
+
 .tag-color-trigger:hover {
   opacity: 1;
   background: var(--wf-gray-100);
@@ -1579,6 +1585,12 @@
 .external-link-edit:focus-visible {
   opacity: 0.94;
   pointer-events: auto;
+}
+
+.external-link-edit:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transition-duration: 0s;
 }
 
 .external-link-edit:hover {

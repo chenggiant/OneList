@@ -88,7 +88,7 @@ import { computeNumberedIndices, deriveWorkspace } from './derived'
 import { EditorSuggestions, SearchControls } from './SearchControls'
 import { Interchange, type ExportScope } from './Interchange'
 import { SettingsModal } from './SettingsModal'
-import { ModalFrame } from './Modal'
+import { focusFirstFocusable, ModalFrame, trapTabKey } from './Modal'
 import {
   QuickJumpModal,
   ShortcutPromptModal,
@@ -2733,6 +2733,11 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return () => mq.removeEventListener?.('change', applyTheme)
   }, [settings.theme, settings.font, settings.density])
 
+  useLayoutEffect(() => {
+    if (!moreMenuOpen) return
+    focusFirstFocusable(moreMenuRef.current)
+  }, [moreMenuOpen])
+
   useEffect(() => {
     if (!moreMenuOpen) return
     const onPointerDown = (event: globalThis.PointerEvent) => {
@@ -2857,7 +2862,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }
         if (mirrorMenuForRef.current) {
           event.preventDefault()
+          const targetId = mirrorMenuForRef.current
           setMirrorMenuFor(null)
+          mirrorMenuButton(targetId)?.focus()
           return
         }
         if (sidebarOpenRef.current && window.innerWidth <= 760) {
@@ -9592,11 +9599,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                   onOpenChange={open => {
                     setInterchangeOpen(open)
                     if (!open) {
-                      const hadScope = Boolean(exportScope)
                       setExportScope(null)
-                      if (!hadScope) requestAnimationFrame(() => moreMenuBtnRef.current?.focus())
                     }
                   }}
+                  fallbackFocus={() => exportScope?.placementId ? mirrorMenuButton(exportScope.placementId) : moreMenuBtnRef.current}
                   exportScope={effectiveExportScope}
                   currentRootId={paneRoot}
                   hasItems={workspace.placements.length > 1}
@@ -9623,6 +9629,30 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
                       role="menu"
                       aria-label="More options"
                       data-testid="more-menu"
+                      onKeyDown={event => {
+                        const items = [...(moreMenuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])]
+                        const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+                        if (event.key === 'ArrowDown') {
+                          event.preventDefault()
+                          items[(idx + 1 + items.length) % items.length]?.focus()
+                        } else if (event.key === 'ArrowUp') {
+                          event.preventDefault()
+                          items[(idx - 1 + items.length) % items.length]?.focus()
+                        } else if (event.key === 'Home') {
+                          event.preventDefault()
+                          items[0]?.focus()
+                        } else if (event.key === 'End') {
+                          event.preventDefault()
+                          items[items.length - 1]?.focus()
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          setMoreMenuOpen(false)
+                          moreMenuBtnRef.current?.focus()
+                        } else if (event.key === 'Tab') {
+                          trapTabKey(event, moreMenuRef.current)
+                        }
+                      }}
                     >
                       <button
                         type="button"
@@ -10548,28 +10578,21 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         }}
         onFilterTag={tag => updateQuery(tag)}
         onClose={() => setTagManagerOpen(false)}
+        fallbackFocus={() => moreMenuBtnRef.current}
       />
     )}
     {shortcutsOpen && (
       <ShortcutsDrawer
-        onClose={() => {
-          setShortcutsOpen(false)
-          requestAnimationFrame(() => {
-            if (!document.activeElement || document.activeElement === document.body) {
-              moreMenuBtnRef.current?.focus()
-            }
-          })
-        }}
+        onClose={() => setShortcutsOpen(false)}
+        fallbackFocus={() => moreMenuBtnRef.current}
       />
     )}
     {settingsOpen && (
       <SettingsModal
         settings={settings}
         onUpdate={patch => void handleUpdateSettings(patch)}
-        onClose={() => {
-          setSettingsOpen(false)
-          requestAnimationFrame(() => moreMenuBtnRef.current?.focus())
-        }}
+        onClose={() => setSettingsOpen(false)}
+        fallbackFocus={() => moreMenuBtnRef.current}
       />
     )}
     {calendarLayoutOpen && (
@@ -10578,6 +10601,10 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
         onSave={handleSaveCalendarLayout}
         onOpenDateOptions={() => setSettingsOpen(true)}
         onClose={() => setCalendarLayoutOpen(false)}
+        fallbackFocus={() =>
+          document.querySelector<HTMLElement>('[data-testid="calendar-picker-btn"]')
+          ?? document.querySelector<HTMLElement>('[data-testid="calendar-today-button"]')
+        }
       />
     )}
     {moveToDateTarget && (
@@ -10614,6 +10641,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
       onChoose={destinationId => moveRowToDestination(movePicker, destinationId, 'bottom')}
       onChooseWithPosition={(destinationId, pos) => moveRowToDestination(movePicker, destinationId, pos)}
       onClose={() => setMovePicker(null)}
+      fallbackFocus={() => mirrorMenuButton(movePicker.placement.id)}
     />}
     {batchMoveOpen && selectedIds.size > 0 && <MovePickerModal
       sourceTitle={`${selectedIds.size} selected ${selectedIds.size === 1 ? 'item' : 'items'}`}

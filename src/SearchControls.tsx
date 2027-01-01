@@ -9,6 +9,7 @@ import {
   type Query,
 } from './search'
 import { Icon, type Glyph } from './icons'
+import { focusFirstFocusable, trapTabKey } from './Modal'
 import { addDays, DAY_OF_WEEK_NAMES, formatIsoDate } from './dates'
 import './search-controls.css'
 
@@ -288,6 +289,7 @@ export function SearchControls({
   renderCompletedToggle = true,
 }: SearchControlsProps) {
   const container = useRef<HTMLDivElement>(null)
+  const filterBtnRef = useRef<HTMLButtonElement>(null)
   const filterMenuRef = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const pendingCaret = useRef<number | null>(null)
@@ -324,8 +326,10 @@ export function SearchControls({
         event.stopPropagation()
         setFilterMenuOpen(false)
         setMoreFiltersOpen(false)
+        filterBtnRef.current?.focus()
       }
     }
+    focusFirstFocusable(filterMenuRef.current)
     document.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown, true)
     return () => {
@@ -455,6 +459,8 @@ export function SearchControls({
       event.preventDefault()
       event.stopPropagation()
       items[items.length - 1]?.focus()
+    } else if (event.key === 'Tab') {
+      trapTabKey(event, filterMenuRef.current)
     }
   }
   const filterTokens = query.tokens
@@ -526,6 +532,7 @@ export function SearchControls({
           }}
         />
         <button
+          ref={filterBtnRef}
           type="button"
           className={
             'search-filter-toggle'

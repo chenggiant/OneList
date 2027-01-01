@@ -11,7 +11,7 @@ import {
 import type { LayoutMode, Node, NodeId, Placement, PlacementId, ShortcutItem, StarredItem, TagIndexEntry, Workspace } from './domain'
 import { safeHref } from './editor/richText'
 import { CrumbChevron, Icon, type Glyph } from './icons'
-import { trapTabKey } from './Modal'
+import { focusFirstFocusable, trapTabKey } from './Modal'
 import { path } from './workspace'
 
 function isMacPlatform(): boolean {
@@ -891,7 +891,15 @@ function buildShortcutGroups(mac: boolean): Array<{ title: string; items: Array<
   ]
 }
 
-export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
+export function ShortcutsDrawer({
+  onClose,
+  fallbackFocus,
+}: {
+  onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
+}) {
+  const drawerRef = useRef<HTMLElement>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
   const groups = useMemo(() => buildShortcutGroups(isMacPlatform()), [])
@@ -904,6 +912,7 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
     closeButtonRef.current?.focus()
     return () => {
       if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
     }
   }, [])
 
@@ -913,6 +922,26 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
         event.preventDefault()
         event.stopPropagation()
         onClose()
+        return
+      }
+      if (event.key === 'Tab') {
+        trapTabKey(event, drawerRef.current)
+        return
+      }
+      if (bodyRef.current && drawerRef.current?.contains(document.activeElement)) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          bodyRef.current.scrollBy({ top: 48 })
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          bodyRef.current.scrollBy({ top: -48 })
+        } else if (event.key === 'PageDown') {
+          event.preventDefault()
+          bodyRef.current.scrollBy({ top: 240 })
+        } else if (event.key === 'PageUp') {
+          event.preventDefault()
+          bodyRef.current.scrollBy({ top: -240 })
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
@@ -921,9 +950,11 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
 
   return (
     <aside
+      ref={drawerRef}
       className="wf-shortcuts-drawer"
       data-testid="shortcuts-drawer"
-      role="complementary"
+      role="dialog"
+      aria-modal="true"
       aria-label="Keyboard shortcuts"
     >
       <div className="wf-shortcuts-header">
@@ -939,7 +970,7 @@ export function ShortcutsDrawer({ onClose }: { onClose: () => void }) {
           <Icon name="close" size={16} />
         </button>
       </div>
-      <div className="wf-shortcuts-body">
+      <div ref={bodyRef} className="wf-shortcuts-body">
         {groups.map(group => (
           <div key={group.title} className="wf-shortcuts-group">
             <h3>{group.title}</h3>
@@ -1369,6 +1400,7 @@ export function MovePickerModal({
   onChoose,
   onChooseWithPosition,
   onClose,
+  fallbackFocus,
 }: {
   sourceTitle: string
   destinations: ReadonlyArray<{ id: PlacementId; label: string }>
@@ -1377,6 +1409,7 @@ export function MovePickerModal({
   onChoose: (destinationId: PlacementId) => void
   onChooseWithPosition?: (destId: PlacementId, position: 'top' | 'bottom') => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const [term, setTerm] = useState('')
   const [active, setActive] = useState(0)
@@ -1394,6 +1427,7 @@ export function MovePickerModal({
     inputRef.current?.focus()
     return () => {
       if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
     }
   }, [])
 
@@ -2075,6 +2109,7 @@ export function LinkPopover({
   onApply,
   onUnlink,
   onClose,
+  fallbackFocus,
 }: {
   text: string
   href: string
@@ -2082,6 +2117,7 @@ export function LinkPopover({
   onApply: (nextText: string, nextHref: string) => void
   onUnlink: () => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const [labelValue, setLabelValue] = useState(text)
   const [hrefValue, setHrefValue] = useState(href)
@@ -2089,11 +2125,20 @@ export function LinkPopover({
   const [copied, setCopied] = useState(false)
   const popoverRef = useRef<HTMLDivElement>(null)
   const textInputRef = useRef<HTMLInputElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
   const { left, top } = useClampedPopoverPosition(popoverRef, rect, 320, 210, 1)
 
   useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
     textInputRef.current?.focus()
     textInputRef.current?.select()
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
+    }
   }, [])
 
   useEffect(() => {
@@ -2107,6 +2152,10 @@ export function LinkPopover({
         event.preventDefault()
         event.stopPropagation()
         onClose()
+        return
+      }
+      if (event.key === 'Tab') {
+        trapTabKey(event, popoverRef.current)
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
@@ -2244,15 +2293,30 @@ export function TagColorMenu({
   rect,
   onSelect,
   onClose,
+  fallbackFocus,
 }: {
   tag: string
   currentColor: string | null
   rect: { left: number; bottom: number; top?: number }
   onSelect: (color: string | null) => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const menuRef = useRef<HTMLDivElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
   const { left, top } = useClampedPopoverPosition(menuRef, rect, 364, 84, 1)
+
+  useLayoutEffect(() => {
+    previousFocus.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null
+    focusFirstFocusable(menuRef.current)
+    return () => {
+      if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
+    }
+  }, [])
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -2265,6 +2329,10 @@ export function TagColorMenu({
         event.preventDefault()
         event.stopPropagation()
         onClose()
+        return
+      }
+      if (event.key === 'Tab') {
+        trapTabKey(event, menuRef.current)
       }
     }
     document.addEventListener('pointerdown', onPointerDown)
@@ -2331,12 +2399,14 @@ export function TagManagerModal({
   onSelectColor,
   onFilterTag,
   onClose,
+  fallbackFocus,
 }: {
   tags: readonly TagIndexEntry[]
   onRenameTag: (fromTag: string, toTag: string) => Promise<void> | void
   onSelectColor: (tag: string, color: string | null) => Promise<void> | void
   onFilterTag: (tag: string) => void
   onClose: () => void
+  fallbackFocus?: () => HTMLElement | null
 }) {
   const [filter, setFilter] = useState('')
   const [editingTag, setEditingTag] = useState<string | null>(null)
@@ -2357,6 +2427,7 @@ export function TagManagerModal({
     searchRef.current?.focus()
     return () => {
       if (previousFocus.current?.isConnected) previousFocus.current.focus()
+      else fallbackFocus?.()?.focus()
     }
   }, [])
 
