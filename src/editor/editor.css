@@ -586,6 +586,12 @@
   transition-duration: 0s;
 }
 
+@media (hover: none) {
+  .row.wf-hover-bullet > .line > .dot {
+    opacity: 0.45;
+  }
+}
+
 .wf-todo-checkbox {
   display: inline-flex;
   align-items: center;

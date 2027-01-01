@@ -809,6 +809,10 @@
 }
 
 @media (max-width: 760px) {
+  .row > .line .drag-handle {
+    display: none;
+  }
+
   .board-column {
     flex: 0 0 280px;
     width: 280px;

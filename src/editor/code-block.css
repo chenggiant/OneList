@@ -263,6 +263,12 @@
   transition-duration: 0s;
 }
 
+@media (hover: none) {
+  .code-gutter-fold {
+    opacity: 0.8;
+  }
+}
+
 /* Editing surface: pixel-aligned transparent editable text over syntax overlay */
 .code-surface {
   position: relative;

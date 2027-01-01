@@ -11,6 +11,7 @@ import {
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 
 import { listAllBacklinks, listBacklinksForTarget } from '../core/backlinks.ts'
 import { CoreError, type HttpFetcher } from '../core/driver.ts'
@@ -468,7 +469,10 @@ function validateSeedNode(raw: unknown): SeedNodeInput {
   }
 }
 
+const COMPRESSIBLE_STATIC_EXTS = new Set(['.js', '.css', '.html', '.svg', '.json', '.txt'])
+
 async function tryServeSpaStatic(
+  req: IncomingMessage,
   res: ServerResponse,
   pathname: string,
   distDir: string,
@@ -525,15 +529,26 @@ async function tryServeSpaStatic(
 
   const ext = path.extname(targetFile).toLowerCase()
   const contentType = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream'
-  const data = await readFile(targetFile)
+  const raw = await readFile(targetFile)
+  const acceptEncoding = String(req.headers['accept-encoding'] ?? '')
+  const shouldGzip = COMPRESSIBLE_STATIC_EXTS.has(ext) && raw.length >= 1024 && /\bgzip\b/i.test(acceptEncoding)
+  const data = shouldGzip ? gzipSync(raw, { level: 6 }) : raw
+  const headers: Record<string, string> = {
+    'Content-Type': contentType,
+    'X-Content-Type-Options': 'nosniff',
+  }
+  if (shouldGzip) {
+    headers['Content-Encoding'] = 'gzip'
+    headers['Vary'] = 'Accept-Encoding'
+  }
+  if (pathname.startsWith('/assets/')) {
+    headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+  }
   sendBytes(
     res,
     200,
     data,
-    {
-      'Content-Type': contentType,
-      'X-Content-Type-Options': 'nosniff',
-    },
+    headers,
     headOnly,
   )
   return true
@@ -1480,7 +1495,7 @@ export async function createAppServer(opts: AppServerOptions = {}): Promise<AppS
     // 14. Static SPA Serving (GET / HEAD for non-/api paths)
     // -----------------------------------------------------------------------
     if (method === 'GET') {
-      const served = await tryServeSpaStatic(res, pathname, distDir, headOnly)
+      const served = await tryServeSpaStatic(req, res, pathname, distDir, headOnly)
       if (served) return
     }
 

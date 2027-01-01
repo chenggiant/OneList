@@ -1994,6 +1994,12 @@
 @media (hover: none) {
   .external-link-edit,
   .wf-backlink-edit-btn {
-    opacity: 1;
+    opacity: 0.85;
+    pointer-events: auto;
+  }
+
+  .row:focus-within .tag-color-trigger {
+    opacity: 0.85;
+    pointer-events: auto;
   }
 }

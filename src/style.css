@@ -101,8 +101,12 @@
   --border: var(--wf-border-primary);
   --border-subtle: var(--wf-border-secondary);
   --text: var(--wf-text-primary);
+  --ink: var(--wf-text-primary);
+  --bg: var(--wf-bg-primary);
   --surface: var(--wf-bg-primary);
   --surface-subtle: var(--wf-bg-secondary);
+  --hover: var(--wf-gray-100);
+  --hover-strong: var(--wf-gray-200);
 
   font: 15px/24px var(--wf-font-family);
   color: var(--wf-text-primary);
@@ -1385,6 +1389,10 @@ button.expand:focus-visible {
   .expand {
     opacity: 0.55;
   }
+
+  .wf-sidebar-add-btn {
+    opacity: 0.72;
+  }
 }
 
 .wf-triangle {
@@ -1833,14 +1841,27 @@ dialog::backdrop {
 
 /* Responsive */
 @media (max-width: 1050px) {
+  :root {
+    --wf-sidebar-width: 244px;
+  }
+
   article.wf-page {
-    padding: 20px 48px 120px 68px;
+    padding: 20px 36px 120px 56px;
+  }
+
+  .toolbar {
+    padding: 0 10px;
+    gap: 4px;
+  }
+
+  .wf-header-left {
+    min-width: 96px;
   }
 }
 
 @media (max-width: 760px) {
   :root {
-    --wf-indent: 20px;
+    --wf-indent: 22px;
   }
 
   .app.open main,
@@ -1857,12 +1878,12 @@ dialog::backdrop {
   }
 
   article.wf-page {
-    padding: 16px 16px 100px 66px;
+    padding: 16px 16px 104px 48px;
     margin-top: 8px;
   }
 
   article.wf-page.wf-page-board {
-    padding: 12px 16px 100px 16px;
+    padding: 12px 16px 104px 16px;
     margin-top: 8px;
   }
 
@@ -1885,7 +1906,7 @@ dialog::backdrop {
     min-width: 0;
     max-width: 100%;
     margin-left: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
     gap: 2px;
   }
@@ -1906,8 +1927,8 @@ dialog::backdrop {
   }
 
   .wf-icon-btn {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
   }
 
   h1.wf-page-title,
@@ -1915,6 +1936,13 @@ dialog::backdrop {
   .wf-page-title-input {
     font-size: 22px;
     line-height: 30px;
+  }
+}
+
+@media (max-width: 540px) {
+  .wf-header-divider,
+  .wf-pane-split-btn {
+    display: none;
   }
 }
 
@@ -2075,7 +2103,7 @@ dialog::backdrop {
   position: fixed;
   right: max(18px, env(safe-area-inset-right));
   bottom: max(18px, env(safe-area-inset-bottom));
-  z-index: 40;
+  z-index: 9;
   width: 40px;
   height: 40px;
   border-radius: 999px;
