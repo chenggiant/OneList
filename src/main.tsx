@@ -1532,7 +1532,23 @@ function fallbackRowAfter(targetId: PlacementId, previousRows: Row[], nextRows: 
   return nextRows[0]
 }
 
-function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
+type InitialAppMeta = {
+  attachments: Attachment[]
+  starred: StarredItem[]
+  shortcuts: ShortcutItem[]
+  foundDates: FoundDateItem[]
+  tagColorMap: Record<string, string>
+  settings: AppSettings
+  allBacklinks: BacklinkEntry[]
+}
+
+function App({
+  db,
+  initialMeta,
+}: {
+  db: Awaited<ReturnType<typeof connect>>
+  initialMeta: InitialAppMeta
+}) {
   const [workspace, setWorkspace] = useState<Workspace>(db.initial)
   const current = useRef(workspace)
   current.current = workspace
@@ -1574,7 +1590,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   )
   const historyStateRef = useRef(historyState)
   historyStateRef.current = historyState
-  const [settings, setSettings] = useState<AppSettings>({})
+  const [settings, setSettings] = useState<AppSettings>(initialMeta.settings)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const moreMenuOpenRef = useRef(moreMenuOpen)
@@ -1599,9 +1615,9 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     rect: { left: number; bottom: number }
     target?: ToolbarSelectionTarget
   } | null>(null)
-  const [shortcuts, setShortcuts] = useState<ShortcutItem[]>([])
+  const [shortcuts, setShortcuts] = useState<ShortcutItem[]>(initialMeta.shortcuts)
   const [shortcutPrompt, setShortcutPrompt] = useState<ShortcutPromptState | null>(null)
-  const [foundDates, setFoundDates] = useState<FoundDateItem[]>([])
+  const [foundDates, setFoundDates] = useState<FoundDateItem[]>(initialMeta.foundDates)
   const [sidebarInlineCreateParent, setSidebarInlineCreateParent] = useState<PlacementId | null>(null)
   const [sidebarInlineCreateText, setSidebarInlineCreateText] = useState('')
   const sidebarInlineComposingRef = useRef(false)
@@ -1653,18 +1669,22 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
   const suppressBulletClickRef = useRef<PlacementId | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     if (typeof window !== 'undefined' && window.innerWidth <= 760) return false
-    return loadSidebarOpen() === true
+    const stored = loadSidebarOpen()
+    if (stored !== null) return stored === true
+    if (initialMeta.settings.sidebarOpen === 'true') return true
+    if (initialMeta.settings.sidebarOpen === 'false') return false
+    return false
   })
   const sidebarOpenRef = useRef(sidebarOpen)
   sidebarOpenRef.current = sidebarOpen
   const [sidebarHomeOpen, setSidebarHomeOpen] = useState<boolean>(() => loadSidebarBool(SIDEBAR_HOME_OPEN_KEY, true))
   const [sidebarStarredOpen, setSidebarStarredOpen] = useState<boolean>(() => loadSidebarBool(SIDEBAR_STARRED_OPEN_KEY, true))
   const [sidebarExpanded, setSidebarExpanded] = useState<Set<PlacementId>>(() => loadSidebarExpanded())
-  const [attachments, setAttachments] = useState<Attachment[]>([])
-  const [allBacklinks, setAllBacklinks] = useState<BacklinkEntry[]>([])
-  const [allBacklinksLoaded, setAllBacklinksLoaded] = useState(false)
-  const [starred, setStarred] = useState<StarredItem[]>([])
-  const [tagColorMap, setTagColorMap] = useState<Record<string, string>>({})
+  const [attachments, setAttachments] = useState<Attachment[]>(initialMeta.attachments)
+  const [allBacklinks, setAllBacklinks] = useState<BacklinkEntry[]>(initialMeta.allBacklinks)
+  const [allBacklinksLoaded, setAllBacklinksLoaded] = useState(true)
+  const [starred, setStarred] = useState<StarredItem[]>(initialMeta.starred)
+  const [tagColorMap, setTagColorMap] = useState<Record<string, string>>(initialMeta.tagColorMap)
   const [tagColorMenu, setTagColorMenu] = useState<{ tag: string; rect: { left: number; bottom: number } } | null>(null)
   const tagColorMenuRef = useRef(tagColorMenu)
   tagColorMenuRef.current = tagColorMenu
@@ -2469,31 +2489,6 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     return bridge.onOpenSettings(() => setSettingsOpen(true))
   }, [])
 
-  useEffect(() => {
-    let active = true
-    loadAttachments().then(items => { if (active) setAttachments(items) }).catch(() => {})
-    loadStarred().then(items => { if (active) setStarred(items) }).catch(() => {})
-    listShortcuts().then(items => { if (active) setShortcuts(items) }).catch(() => {})
-    fetchFoundDates().then(items => { if (active) setFoundDates(items) }).catch(() => {})
-    loadTagColors().then(colors => { if (active) setTagColorMap(colors) }).catch(() => {})
-    loadSettings().then(loaded => {
-      if (!active) return
-      setSettings(loaded)
-      if (typeof window !== 'undefined' && window.innerWidth > 760 && loadSidebarOpen() === null) {
-        if (loaded.sidebarOpen === 'true') setSidebarOpen(true)
-        else if (loaded.sidebarOpen === 'false') setSidebarOpen(false)
-      }
-    }).catch(() => {})
-    loadAllBacklinks().then(items => {
-      if (!active) return
-      setAllBacklinks(items)
-      setAllBacklinksLoaded(true)
-    }).catch(() => {
-      if (active) setAllBacklinksLoaded(true)
-    })
-    return () => { active = false }
-  }, [])
-
   const shareHandledRef = useRef(false)
   const initialShareRef = useRef<{ title: string; text: string; url: string } | null | undefined>(undefined)
   if (initialShareRef.current === undefined) {
@@ -2713,7 +2708,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const rootEl = document.documentElement
     const applyTheme = () => {
       const pref = settings.theme ?? 'light'
@@ -10762,7 +10757,7 @@ function App({ db }: { db: Awaited<ReturnType<typeof connect>> }) {
 function Bootstrap() {
   const [state, setState] = useState<
     | { status: 'loading' }
-    | { status: 'ready'; db: Awaited<ReturnType<typeof connect>> }
+    | { status: 'ready'; db: Awaited<ReturnType<typeof connect>>; meta: InitialAppMeta }
     | { status: 'error'; message: string }
   >({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -10770,9 +10765,24 @@ function Bootstrap() {
   useEffect(() => {
     let active = true
     setState({ status: 'loading' })
-    connect()
-      .then(db => {
-        if (active) setState({ status: 'ready', db })
+    Promise.all([
+      connect(),
+      loadAttachments().catch(() => [] as Attachment[]),
+      loadStarred().catch(() => [] as StarredItem[]),
+      listShortcuts().catch(() => [] as ShortcutItem[]),
+      fetchFoundDates().catch(() => [] as FoundDateItem[]),
+      loadTagColors().catch(() => ({} as Record<string, string>)),
+      loadSettings().catch(() => ({} as AppSettings)),
+      loadAllBacklinks().catch(() => [] as BacklinkEntry[]),
+    ])
+      .then(([db, attachments, starred, shortcuts, foundDates, tagColorMap, settings, allBacklinks]) => {
+        if (active) {
+          setState({
+            status: 'ready',
+            db,
+            meta: { attachments, starred, shortcuts, foundDates, tagColorMap, settings, allBacklinks },
+          })
+        }
       })
       .catch(caught => {
         if (active) setState({ status: 'error', message: caught instanceof Error ? caught.message : String(caught) })
@@ -10800,7 +10810,7 @@ function Bootstrap() {
       </div>
     )
   }
-  return <App db={state.db} />
+  return <App db={state.db} initialMeta={state.meta} />
 }
 
 const mount = createRoot(document.getElementById('root')!)

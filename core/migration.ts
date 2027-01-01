@@ -109,6 +109,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   size_bytes INTEGER NOT NULL DEFAULT 0,
   storage_name TEXT NOT NULL,
   display_width INTEGER NULL,
+  image_width INTEGER NULL,
+  image_height INTEGER NULL,
   created_at TEXT NOT NULL
 )`,
   `CREATE INDEX IF NOT EXISTS attachments_node_idx
@@ -286,6 +288,8 @@ async function isCurrent(db: SqliteDriver): Promise<boolean> {
   if (!nodeCols.has('code_language')) return false
   const starredCols = await getColumns(db, 'starred_items')
   if (!starredCols.has('rank')) return false
+  const attachmentCols = await getColumns(db, 'attachments')
+  if (!attachmentCols.has('image_width') || !attachmentCols.has('image_height')) return false
 
   const ver = await db.get<{ version: number }>(
     'SELECT version FROM schema_versions WHERE version = ?',
@@ -899,6 +903,13 @@ async function migrateBody(db: SqliteDriver): Promise<void> {
       for (let idx = 0; idx < rows.length; idx += 1) {
         await db.run('UPDATE starred_items SET rank = ? WHERE id = ?', [idx, rows[idx].id])
       }
+    }
+    const attachmentCols = await getColumns(db, 'attachments')
+    if (!attachmentCols.has('image_width')) {
+      await db.exec('ALTER TABLE attachments ADD COLUMN image_width INTEGER NULL')
+    }
+    if (!attachmentCols.has('image_height')) {
+      await db.exec('ALTER TABLE attachments ADD COLUMN image_height INTEGER NULL')
     }
     await ensureWorkspaceRoot(db)
     await rebuildAllBacklinks(db)

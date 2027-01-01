@@ -114,6 +114,13 @@ function ImageAttachmentCard({
         <img
           src={attachment.url}
           alt={attachment.filename}
+          width={attachment.imageWidth ?? undefined}
+          height={attachment.imageHeight ?? undefined}
+          style={
+            attachment.imageWidth && attachment.imageHeight
+              ? { aspectRatio: `${attachment.imageWidth} / ${attachment.imageHeight}` }
+              : undefined
+          }
           draggable={false}
           data-testid="attachment-image"
         />

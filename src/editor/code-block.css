@@ -116,6 +116,8 @@
 .row .editor.code-block .code-block-copy,
 .wf-page-code-block.editor.code-block .code-block-copy {
   position: static;
+  min-width: 54px;
+  justify-content: center;
   padding: 2px 7px;
   border-radius: 4px;
   font-size: 11px;

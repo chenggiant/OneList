@@ -107,6 +107,8 @@ export type Attachment = {
   mimeType: string
   sizeBytes: number
   displayWidth: number | null
+  imageWidth?: number | null
+  imageHeight?: number | null
   url: string
   createdAt: string
 }

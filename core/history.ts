@@ -57,6 +57,8 @@ export type AttachmentRecordDto = {
   sizeBytes: number
   storageName: string
   displayWidth: number | null
+  imageWidth?: number | null
+  imageHeight?: number | null
   createdAt: string
 }
 
@@ -173,6 +175,8 @@ interface AttachmentRow {
   size_bytes: number
   storage_name: string
   display_width: number | null
+  image_width?: number | null
+  image_height?: number | null
   created_at: string
 }
 
@@ -335,6 +339,8 @@ export function attachmentRecordDto(row: AttachmentRow): AttachmentRecordDto {
     sizeBytes: row.size_bytes,
     storageName: row.storage_name,
     displayWidth: row.display_width ?? null,
+    imageWidth: row.image_width ?? null,
+    imageHeight: row.image_height ?? null,
     createdAt: row.created_at,
   }
 }
@@ -645,6 +651,8 @@ const CAPTURE_SETUP: readonly string[] = [
     size_bytes INTEGER,
     storage_name TEXT,
     display_width INTEGER,
+    image_width INTEGER,
+    image_height INTEGER,
     created_at TEXT
   )`,
   `CREATE TEMP TABLE _lt_delta_starred_items (
@@ -714,12 +722,12 @@ const CAPTURE_SETUP: readonly string[] = [
     INSERT OR IGNORE INTO _lt_delta_attachments(id, existed) VALUES (NEW.id, 0);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_attachments_u BEFORE UPDATE ON main.attachments BEGIN
-    INSERT OR IGNORE INTO _lt_delta_attachments(id, existed, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at)
-    VALUES (OLD.id, 1, OLD.node_id, OLD.filename, OLD.mime_type, OLD.size_bytes, OLD.storage_name, OLD.display_width, OLD.created_at);
+    INSERT OR IGNORE INTO _lt_delta_attachments(id, existed, node_id, filename, mime_type, size_bytes, storage_name, display_width, image_width, image_height, created_at)
+    VALUES (OLD.id, 1, OLD.node_id, OLD.filename, OLD.mime_type, OLD.size_bytes, OLD.storage_name, OLD.display_width, OLD.image_width, OLD.image_height, OLD.created_at);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_attachments_d BEFORE DELETE ON main.attachments BEGIN
-    INSERT OR IGNORE INTO _lt_delta_attachments(id, existed, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at)
-    VALUES (OLD.id, 1, OLD.node_id, OLD.filename, OLD.mime_type, OLD.size_bytes, OLD.storage_name, OLD.display_width, OLD.created_at);
+    INSERT OR IGNORE INTO _lt_delta_attachments(id, existed, node_id, filename, mime_type, size_bytes, storage_name, display_width, image_width, image_height, created_at)
+    VALUES (OLD.id, 1, OLD.node_id, OLD.filename, OLD.mime_type, OLD.size_bytes, OLD.storage_name, OLD.display_width, OLD.image_width, OLD.image_height, OLD.created_at);
   END`,
   `CREATE TEMP TRIGGER _lt_trg_starred_i AFTER INSERT ON main.starred_items BEGIN
     INSERT OR IGNORE INTO _lt_delta_starred_items(id, existed) VALUES (NEW.id, 0);
@@ -1344,7 +1352,7 @@ export async function applyDelta(
   for (const att of attachmentUpserts) {
     await db.run(
       'INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, ' +
-        'storage_name, display_width, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ' +
+        'storage_name, display_width, image_width, image_height, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(id) DO UPDATE SET ' +
         'node_id = excluded.node_id, ' +
         'filename = excluded.filename, ' +
@@ -1352,6 +1360,8 @@ export async function applyDelta(
         'size_bytes = excluded.size_bytes, ' +
         'storage_name = excluded.storage_name, ' +
         'display_width = excluded.display_width, ' +
+        'image_width = excluded.image_width, ' +
+        'image_height = excluded.image_height, ' +
         'created_at = excluded.created_at',
       [
         att.id,
@@ -1361,6 +1371,8 @@ export async function applyDelta(
         att.sizeBytes,
         att.storageName,
         att.displayWidth ?? null,
+        att.imageWidth ?? null,
+        att.imageHeight ?? null,
         att.createdAt || timestamp,
       ],
     )

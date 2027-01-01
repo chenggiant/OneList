@@ -197,6 +197,8 @@ interface AttachmentRow {
   size_bytes: number
   storage_name: string
   display_width: number | null
+  image_width?: number | null
+  image_height?: number | null
   created_at: string
 }
 
@@ -288,6 +290,8 @@ function attachmentDto(row: AttachmentRow): Attachment {
     mimeType: row.mime_type,
     sizeBytes: row.size_bytes,
     displayWidth: row.display_width,
+    imageWidth: row.image_width ?? null,
+    imageHeight: row.image_height ?? null,
     url: `/api/attachments/${row.id}/content`,
     createdAt: row.created_at,
   }
@@ -1086,6 +1090,74 @@ export function sniffSafeImageMime(header: Uint8Array): string | null {
   return null
 }
 
+function extractImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20, big-endian uint32)
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+  ) {
+    const width = view.getUint32(16, false)
+    const height = view.getUint32(20, false)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // GIF87a / GIF89a: width at 6, height at 8 (little-endian uint16)
+  if (
+    bytes.length >= 10 &&
+    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46
+  ) {
+    const width = view.getUint16(6, true)
+    const height = view.getUint16(8, true)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    const tag = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15])
+    if (tag === 'VP8X') {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16))
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16))
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (tag === 'VP8L' && bytes.length >= 25) {
+      const bits = view.getUint32(21, true)
+      const width = (bits & 0x3fff) + 1
+      const height = ((bits >>> 14) & 0x3fff) + 1
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    if (tag === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = view.getUint16(26, true) & 0x3fff
+      const height = view.getUint16(28, true) & 0x3fff
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+  }
+  // JPEG: scan SOF0..SOF3 markers (0xFFC0..0xFFC3)
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2
+    while (offset + 8 < bytes.length) {
+      if (bytes[offset] !== 0xff) break
+      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1
+      if (offset >= bytes.length) break
+      const marker = bytes[offset]
+      offset += 1
+      if (marker === 0xd9 || marker === 0xda) break
+      if (offset + 2 > bytes.length) break
+      const segLen = view.getUint16(offset, false)
+      if (segLen < 2) break
+      if (marker >= 0xc0 && marker <= 0xc3 && offset + 7 <= bytes.length) {
+        const height = view.getUint16(offset + 3, false)
+        const width = view.getUint16(offset + 5, false)
+        return width > 0 && height > 0 ? { width, height } : null
+      }
+      offset += segLen
+    }
+  }
+  return null
+}
+
 function isPdfMagic(header: Uint8Array): boolean {
   return (
     header.length >= 5 &&
@@ -1176,16 +1248,23 @@ export async function uploadAttachment(
         throw new CoreError(404, 'Unknown node')
       }
       let defaultWidth: number | null = null
+      let imageWidth: number | null = null
+      let imageHeight: number | null = null
       if (mimeType.startsWith('image/')) {
         const settings = await getSettings(db)
         const imgSize = settings.imageThumbnailSize ?? settings.imageThumbSize
         defaultWidth = imgSize === 'small' ? 200 : 480
+        const dims = extractImageDimensions(rawBytes)
+        if (dims) {
+          imageWidth = dims.width
+          imageHeight = dims.height
+        }
       }
 
       const { forward, inverse } = await captureDelta(db, async () => {
         await db.run(
-          'INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, created_at) ' +
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO attachments(id, node_id, filename, mime_type, size_bytes, storage_name, display_width, image_width, image_height, created_at) ' +
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
             attachmentId,
             nodeId,
@@ -1194,6 +1273,8 @@ export async function uploadAttachment(
             rawBytes.byteLength,
             storageName,
             defaultWidth,
+            imageWidth,
+            imageHeight,
             timestamp,
           ],
         )
