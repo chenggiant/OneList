@@ -25,7 +25,7 @@ import {
 } from '../core/workspaceMeta.ts'
 import { FsBlobStore, openDatabase } from './sqliteDriver.ts'
 
-export const APP_VERSION = '0.0.3'
+export const APP_VERSION = '0.0.4'
 export const MCP_PROTOCOL_VERSION = '2024-11-05'
 export const SERVER_INFO = {
   name: 'onelist-mcp',

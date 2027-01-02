@@ -81,7 +81,7 @@ import {
   type NodeSqliteDriver,
 } from './sqliteDriver.ts'
 
-export const APP_VERSION = '0.0.3'
+export const APP_VERSION = '0.0.4'
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
 export const DEFAULT_ROOT_DIR = path.resolve(MODULE_DIR, '..')
